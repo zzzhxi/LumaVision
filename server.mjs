@@ -86,8 +86,7 @@ function cookieValue(req,name){
   }
   return null;
 }
-function serveFile(req,res,file,size,mtimeMs){
-  const mime=types[extname(file)]||'application/octet-stream';
+function serveFile(req,res,file,size,mtimeMs,mime=types[extname(file)]||'application/octet-stream'){
   const headers={'Content-Type':mime,'Accept-Ranges':'bytes','Cache-Control':res.getHeader('Cache-Control')||'no-cache','X-Content-Type-Options':'nosniff'};
   const compressible=compressibleType.test(mime);
   if(compressible)headers['Vary']='Accept-Encoding';
@@ -147,7 +146,7 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
   });
   const generations=createGenerationStore(storageRoot);
   const generationService=createGenerationService(storageRoot,generations,{fetchImpl:generationFetch,timeoutMs:generationTimeoutMs,musePollMs:museImagePollMs});
-  const videos=createVideoGeneration(storageRoot,generations,{fetchImpl:videoFetch,pollMs:videoPollMs,waitMs:videoWaitMs});
+  const videos=createVideoGeneration(storageRoot,generations,{fetchImpl:videoFetch,pollMs:videoPollMs,waitMs:videoWaitMs,ffmpeg});
   const derivatives=createDerivatives(storageRoot,{ffmpeg});
   let activeUploads=0,uploadBytes=0;
   await Promise.all([store.ready,auth.ready,generations.ready,derivatives.ready,generationService.ready,videos.ready]);
@@ -239,6 +238,11 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
         sameOrigin(req);const user=await requireUser(req);
         json(res,200,await videos.remove(videoJob[1],user.id));return;
       }
+      const videoRetry=/^\/api\/video-jobs\/(video-[0-9a-f-]{36})\/retry$/.exec(path);
+      if(videoRetry&&req.method==='POST'){
+        sameOrigin(req);const user=await requireUser(req),input=await readJson(req,1024);
+        json(res,202,{job:await videos.retry(videoRetry[1],user.id,input?.requestId)});return;
+      }
       if(path==='/api/video-jobs'&&req.method==='POST'){
         sameOrigin(req);await requireUser(req);
         const maximum=29*1024**2,reserved=Number(req.headers['content-length'])||maximum;
@@ -254,7 +258,9 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
         }finally{activeUploads--;uploadBytes-=reserved;await upload?.cleanup();}
       }
       if(path==='/api/generation/config'&&req.method==='GET'){
-        await requireUser(req);json(res,200,{...(await generationService.settings()),videoAvailable:videos.settings().available});return;
+        await requireUser(req);
+        const [settings,videoDurations]=await Promise.all([generationService.settings(),videos.durations()]);
+        json(res,200,{...settings,videoAvailable:videos.settings().available,videoDurations});return;
       }
       const museImageJob=/^\/api\/generations\/muse\/([0-9a-f-]{36})$/.exec(path);
       if(museImageJob&&req.method==='GET'){
@@ -506,6 +512,14 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
         const latest=await store.media(thumbnail[1]);
         if(latest.private){const user=await sessionUser(req);assert(user&&(!latest.privateOwnerIds.length||latest.privateOwnerIds.includes(user.id)||user.role==='admin'),'附件不存在。',404);res.setHeader('Cache-Control','private, no-store');}
         serveFile(req,res,file.path,file.size,file.mtimeMs);return;
+      }
+      const videoClip=/^\/generation-media\/(video-[0-9a-f-]{36})-clip-([1-6])$/.exec(path);
+      if(videoClip){
+        const user=await sessionUser(req);assert(user,'视频片段不存在。',404);
+        const clip=await videos.clip(videoClip[1],Number(videoClip[2]),user.id),ext=clip.mime==='video/webm'?'webm':'mp4';
+        res.setHeader('Cache-Control','private, no-store');
+        res.setHeader('Content-Disposition',`attachment; filename="muse-0${videoClip[2]}.${ext}"`);
+        serveFile(req,res,clip.path,clip.size,undefined,clip.mime);return;
       }
       if(path.startsWith('/generation-media/')){
         const media=await generations.media(path.slice('/generation-media/'.length)),user=await sessionUser(req);

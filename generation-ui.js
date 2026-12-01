@@ -8,8 +8,10 @@ const imageRatios = {
   '4:3': [1024, 768, '横图'],
   '16:9': [1536, 864, '横图']
 };
-const videoRatios = ['16:9', '9:16', '1:1', '4:3', '3:4'];
+const videoRatios = Object.keys(imageRatios);
+const ratioLabel = value => `${value} · ${imageRatios[value][2]}`;
 const videoDurations = [5, 6, 8, 10];
+const longVideoDurations = [20, 30, 40, 50, 60];
 const appPath = new URL('./', import.meta.url).pathname;
 
 export function createGenerationUI({ request, session, escape, toast, completed, videoAccepted, login }) {
@@ -151,11 +153,33 @@ export function createGenerationUI({ request, session, escape, toast, completed,
     const countField = count.closest('.field');
     const prompt = form.querySelector('#creative-prompt'), negative = form.querySelector('.creative-advanced');
     const description = form.closest('.creator-layout').querySelector('.creator-heading p:last-child');
+    for (const option of ratio.options) {
+      const value = option.value;
+      if (!Object.hasOwn(imageRatios, value)) continue;
+      option.value = value;
+      option.textContent = ratioLabel(value);
+    }
     const draftRatios = ratio.innerHTML;
     let videoRatio = videoRatios.includes(draft.ratio) && draft.type === 'video' ? draft.ratio : '16:9';
-    modelSelect.closest('.field').insertAdjacentHTML('afterend', `<label class="field" hidden>目标时长<select id="creative-duration">${videoDurations.map(seconds => `<option value="${seconds}">${seconds} 秒</option>`).join('')}</select></label>`);
+    modelSelect.closest('.field').insertAdjacentHTML('afterend', '<div class="field" hidden><label for="creative-duration">目标时长</label><select id="creative-duration" name="duration"></select></div>');
     const duration = form.querySelector('#creative-duration');
-    duration.value = videoDurations.includes(draft.requestedDuration) ? draft.requestedDuration : 5;
+    let videoDuration = [...videoDurations, ...longVideoDurations].includes(draft.requestedDuration) ? draft.requestedDuration : 5;
+    let renderedDurations = '';
+    function syncDurationOptions() {
+      const available = [...videoDurations, ...longVideoDurations.filter(seconds => config?.videoDurations?.includes(seconds))];
+      const unavailable = !available.includes(videoDuration);
+      const key = available.join(',') + (unavailable ? '/' + videoDuration : '');
+      if (key === renderedDurations) return;
+      const choices = available.map(seconds => new Option(seconds > 10 ? `${seconds} 秒（${seconds / 10} 段拼接）` : `${seconds} 秒`, seconds));
+      if (unavailable) {
+        const choice = new Option(`${videoDuration} 秒（暂不可用）`, videoDuration);
+        choice.disabled = true;
+        choices.push(choice);
+      }
+      duration.replaceChildren(...choices);
+      duration.value = videoDuration;
+      renderedDurations = key;
+    }
     ratio.addEventListener('change', () => { if (type.value === 'video' && videoRatios.includes(ratio.value)) videoRatio = ratio.value; });
     status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
     modelSelect.closest('.field').insertAdjacentHTML('afterend', '<label class="field">模型分类<select id="creative-model-category"></select></label>');
@@ -164,7 +188,7 @@ export function createGenerationUI({ request, session, escape, toast, completed,
     const savedSize = [draft.width, draft.height];
     const fallbackSize = Object.hasOwn(imageRatios, draft.ratio) ? imageRatios[draft.ratio] : imageRatios['1:1'];
     const [width, height] = savedSize.every(value => Number.isInteger(value) && value >= 1 && value <= 9999) ? savedSize : fallbackSize;
-    const options = presets.map(([value, [, , label]]) => `<option value="${value}">${value} · ${label}</option>`).join('');
+    const options = presets.map(([value]) => `<option value="${value}">${ratioLabel(value)}</option>`).join('');
     ratio.closest('.field').insertAdjacentHTML('afterend', `<div class="generation-dimensions">
       <label class="field">图片比例<select id="creative-image-ratio" aria-describedby="creative-image-ratio-help">${options}<option value="custom">自定义尺寸</option></select></label>
       <div class="generation-custom-size"><label class="field">宽度（像素）<input id="creative-width" type="number" min="1" max="9999" step="1" value="${width}"></label><label class="field">高度（像素）<input id="creative-height" type="number" min="1" max="9999" step="1" value="${height}"></label></div>
@@ -230,12 +254,12 @@ export function createGenerationUI({ request, session, escape, toast, completed,
       categorySelect.disabled = museImage;
       ratioHelp.textContent = museImage ? 'Muse 按所选比例构图，实际像素尺寸以成图为准。' : '可用比例和生成数量由所选模型决定。';
       duration.closest('.field').hidden = !videoEnabled;
+      syncDurationOptions();
       negative.hidden = videoEnabled;
-      prompt.maxLength = videoEnabled ? 2000 : 8000;
       form.querySelector('#creative-length').textContent = prompt.value.length + ' / ' + prompt.maxLength;
       description.textContent = image ? '描述你的画面，生成图片并保存到私有记录。' : videoEnabled ? '描述你的画面，生成视频并保存到私有记录。' : '保存视频提示词和参考图。';
       if (videoEnabled !== previousVideoControls) {
-        ratio.innerHTML = videoEnabled ? videoRatios.map(value => `<option>${value}</option>`).join('') : draftRatios;
+        ratio.innerHTML = videoEnabled ? options : draftRatios;
         if (image) syncSize();
         previousVideoControls = videoEnabled;
       }
@@ -270,6 +294,7 @@ export function createGenerationUI({ request, session, escape, toast, completed,
       syncCategory();
     }
     type.addEventListener('change', () => { videoError = ''; fillModels(); syncSize(); render(); });
+    duration.addEventListener('change', () => { videoDuration = Number(duration.value); videoError = ''; render(); });
     modelSelect.addEventListener('change', () => { if (type.value === 'image') { syncCategory(); render(); } });
     refreshCreator = render;
     render();
@@ -282,8 +307,11 @@ export function createGenerationUI({ request, session, escape, toast, completed,
       const referenceSnapshot = references().slice();
       const video = data.type === 'video';
       const museImage = !video && selectedModel()?.maxCount === 1;
-      if (video && (!config?.videoAvailable || data.prompt.length > 2000)) {
-        videoError = '视频生成需要已启用的服务，提示词最多 2,000 字符。'; render(); return;
+      if (video && data.prompt.length > prompt.maxLength) {
+        videoError = `视频提示词最多 ${prompt.maxLength} 字符。`; render(); return;
+      }
+      if (video && data.requestedDuration > 10 && !config?.videoDurations?.includes(data.requestedDuration)) {
+        videoError = '所选长视频时长暂不可用，请选择其他时长。'; render(); duration.focus(); return;
       }
       running.add(userId); error = ''; videoError = ''; render();
       // Capture local Files before closing the creator revokes its preview URLs.

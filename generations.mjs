@@ -77,6 +77,7 @@ export function createGenerationStore(root){
       const media={id:name,url:'/generation-media/'+name,type:'video',mime:format.mime,name:'生成视频.'+format.ext,size:file.size,hash:file.hash};
       const created=Date.now(),record={id,title:job.title,prompt:job.prompt,model:job.model,modelId:job.modelId,category:job.category,
         ratio:job.ratio,requestedDuration:job.duration,provider:'Muse',providerResultId:job.upstreamId,generated:true,type:'video',
+        ...(file.actualDuration === undefined ? {} : { actualDuration: file.actualDuration }),
         status:'succeeded',authorId:job.authorId,author:job.author,media:[media],tags:[job.category],likes:0,
         subtitle:'创作台生成视频',created,updated:created,color:'#a6b3c5'};
       try{

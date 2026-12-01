@@ -74,8 +74,8 @@ async function writePrivate(path, value) {
   try { await writeFile(temp, JSON.stringify(value, null, 2), { flag: 'wx', mode: 0o600 }); await rename(temp, path); }
   finally { await removeFile(temp); }
 }
-export function redact(value, key) {
-  return String(value || '').split(key || '\0').join('[已隐藏]').replace(/Bearer\s+[^\s"<>]+/gi, 'Bearer [已隐藏]').slice(0, 300);
+export function redact(value, key, limit = 300) {
+  return String(value || '').split(key || '\0').join('[已隐藏]').replace(/Bearer\s+[^\s"<>]+/gi, 'Bearer [已隐藏]').slice(0, limit);
 }
 export async function readBounded(response, max, service = '生图服务') {
   assert(Number(response.headers.get('content-length') || 0) <= max, service + '返回内容过大。', 502);

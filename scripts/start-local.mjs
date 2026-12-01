@@ -2,17 +2,20 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdir, open, readFile, unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const [revision, checksum] = (await readFile(join(root, 'deploy/muse2api-release'), 'utf8')).trim().split(' ');
 const engineRoot = join(root, 'upstream/muse2api');
-const release = join(engineRoot, 'releases', revision);
+const patch = join(root, 'deploy/muse2api-long-video.patch');
+const patchId = createHash('sha256').update(await readFile(patch)).digest('hex').slice(0, 12);
+const release = join(engineRoot, 'releases', revision + '-lv-' + patchId);
+const legacyRelease = join(engineRoot, 'releases', revision);
 const prepared = join(release, '.prepared');
-const python = join(release, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+const python = install => join(install, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
 const state = join(engineRoot, 'state');
 const config = join(state, '.env');
 
@@ -26,16 +29,30 @@ async function setupMuse() {
     if (createHash('sha256').update(source).digest('hex') !== checksum) {
       throw new Error('Muse 源码包 SHA-256 不匹配。');
     }
-    await mkdir(release, { recursive: true });
-    const archive = join(release, 'source.tar.gz');
-    await writeFile(archive, source);
+    const releaseRoot = dirname(release);
+    await mkdir(releaseRoot, { recursive: true });
+    const stage = await mkdtemp(join(releaseRoot, '.install-'));
     try {
-      execFileSync('tar', ['-xf', archive, '--strip-components=1', '-C', release], { stdio: 'inherit' });
+      const unpacked = join(stage, 'source');
+      const archive = join(stage, 'source.tar.gz');
+      await mkdir(unpacked);
+      await writeFile(archive, source);
+      execFileSync('tar', ['-xf', archive, '--strip-components=1', '-C', unpacked], { stdio: 'inherit' });
+      execFileSync('git', ['apply', '--no-index', patch], {
+        cwd: unpacked, env: { ...process.env, GIT_CEILING_DIRECTORIES: stage }, stdio: 'inherit',
+      });
+      const incomplete = join(stage, 'incomplete');
+      if (existsSync(release)) await rename(release, incomplete);
+      try { await rename(unpacked, release); }
+      catch (error) {
+        if (existsSync(incomplete)) await rename(incomplete, release);
+        throw error;
+      }
     } finally {
-      await unlink(archive);
+      await rm(stage, { recursive: true, force: true });
     }
     execFileSync(process.env.MUSE2API_PYTHON || 'python', ['-m', 'venv', join(release, '.venv')], { stdio: 'inherit' });
-    execFileSync(python, ['-m', 'pip', 'install', '--only-binary=:all:', '-r', join(release, 'requirements.txt')], { stdio: 'inherit' });
+    execFileSync(python(release), ['-m', 'pip', 'install', '--only-binary=:all:', '-r', join(release, 'requirements.txt')], { stdio: 'inherit' });
     await writeFile(prepared, '');
   }
   await mkdir(state, { recursive: true, mode: 0o700 });
@@ -57,7 +74,7 @@ async function museListening(port) {
   return models?.status === 401;
 }
 
-async function startMuse() {
+async function startMuse(install) {
   const port = Number(process.env.MUSE2API_PORT || 18610);
   if (await museListening(port)) {
     console.log(`Muse 引擎已在运行：127.0.0.1:${port}`);
@@ -82,8 +99,8 @@ async function startMuse() {
   const log = await open(join(state, 'server.log'), 'a', 0o600);
   let engine;
   try {
-    engine = spawn(python, ['-m', 'uvicorn', 'app:app', '--host', '127.0.0.1', '--port', String(port)], {
-      cwd: release, env, detached: true, windowsHide: true, stdio: ['ignore', log.fd, log.fd],
+    engine = spawn(python(install), ['-m', 'uvicorn', 'app:app', '--host', '127.0.0.1', '--port', String(port)], {
+      cwd: install, env, detached: true, windowsHide: true, stdio: ['ignore', log.fd, log.fd],
     });
     await once(engine, 'spawn');
     engine.unref();
@@ -103,7 +120,8 @@ async function startMuse() {
 if (process.argv[2] === '--setup') {
   await setupMuse();
 } else {
-  if (existsSync(prepared)) await startMuse().catch(error => console.warn(error.message));
+  const install = existsSync(prepared) ? release : legacyRelease;
+  if (existsSync(join(install, '.prepared'))) await startMuse(install).catch(error => console.warn(error.message));
   const site = spawn(process.execPath, [join(root, 'server.mjs')], { cwd: root, stdio: 'inherit' });
   const [code] = await once(site, 'exit');
   process.exitCode = code ?? 1;

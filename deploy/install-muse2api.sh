@@ -7,7 +7,6 @@ service=lumavision-muse2api
 unit=$service.service
 install_root=/opt/lumavision/upstream/muse2api
 state=/var/lib/$service
-release=$install_root/releases/$revision
 current=$install_root/current
 
 fail() {
@@ -16,10 +15,15 @@ fail() {
 }
 
 [ "$(id -u)" = 0 ] || fail '请以 root 身份运行此可选安装脚本。'
-for program in curl sha256sum tar python3 ss systemctl systemd-analyze; do
+for program in curl sha256sum tar git python3 ss systemctl systemd-analyze; do
   command -v "$program" >/dev/null || fail "缺少 $program，请先按部署文档安装依赖。"
 done
 [ -x /usr/bin/chromium ] && command -v ffmpeg >/dev/null || fail '请先安装 Debian 的 chromium 和 ffmpeg。'
+patch=$script_dir/muse2api-long-video.patch
+[ -r "$patch" ] || fail '缺少 Muse 多段视频补丁。'
+patch_hash=$(sha256sum "$patch")
+patch_id=$(printf '%.12s' "$patch_hash")
+release=$install_root/releases/$revision-lv-$patch_id
 
 if systemctl is-active --quiet "$unit"; then
   [ "$(readlink -f "$current")" = "$release" ] || fail '现有引擎正在使用其他版本，请先等待任务结束并停用引擎。'
@@ -38,8 +42,16 @@ if [ ! -f "$release/.prepared" ]; then
   curl --fail --silent --show-error --location --proto '=https' --output "$stage/source.tar.gz" \
     "https://codeload.github.com/czg86389-hub/muse2api/tar.gz/$revision"
   printf '%s  %s\n' "$checksum" "$stage/source.tar.gz" | sha256sum --check --status || fail 'Muse 源码包 SHA-256 不匹配。'
-  install -d -m 0755 "$release"
-  tar -xzf "$stage/source.tar.gz" --no-same-owner --no-same-permissions --strip-components=1 -C "$release"
+  install -d -m 0755 "$stage/source"
+  tar -xzf "$stage/source.tar.gz" --no-same-owner --no-same-permissions --strip-components=1 -C "$stage/source"
+  (cd "$stage/source" && GIT_CEILING_DIRECTORIES="$stage" git apply --no-index "$patch")
+  if [ -e "$release" ]; then
+    mv -T "$release" "$stage/incomplete"
+  fi
+  if ! mv -T "$stage/source" "$release"; then
+    if [ -e "$stage/incomplete" ]; then mv -T "$stage/incomplete" "$release"; fi
+    fail 'Muse 发行目录切换失败。'
+  fi
   python3 -m venv --clear "$release/.venv"
   "$release/.venv/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: -r "$release/requirements.txt"
   touch "$release/.prepared"

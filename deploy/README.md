@@ -23,9 +23,13 @@
 
 ```sh
 sudo apt-get update
-sudo apt-get install --no-install-recommends ca-certificates curl iproute2 python3 python3-venv chromium ffmpeg
+sudo apt-get install --no-install-recommends ca-certificates curl git iproute2 python3 python3-venv chromium ffmpeg
 sudo sh deploy/install-muse2api.sh
 ```
+
+本地和 Debian 安装入口都在归档校验后应用 [多段视频补丁](muse2api-long-video.patch)，并把补丁摘要记入引擎版本目录。Windows 本地安装需在 PATH 中提供 Git。已启用的视频引擎报告多段能力，且 LumaVision 的 FFmpeg 支持 H.264 和 AAC 编码时，创作台才提供 20–60 秒档。引擎报告 `video_timeline_continuation` 时，可解析的时间轴任务会锁定一个账号和一场对话，每段校验落盘后再发下一段。LumaVision 负责拼接成 MP4。旧引擎和无时间轴的长视频沿用原有派发方式。
+
+升级和回退前，先等待在途任务结束。保留当前应用版本、旧引擎版本目录，以及完整的应用和引擎状态备份。`data/video-continuations/` 位于引擎的私有状态目录，保存恢复原 Muse 对话所需的信息。回退可切回旧应用及旧引擎版本并保留两侧状态目录。多段视频部分完成时，已保存的片段可继续下载。启用前验证作者权限、媒体 Range 响应和失败回复显示。
 
 安装脚本使用固定的 [muse2api 1.6.12 发行提交](https://github.com/czg86389-hub/muse2api/commit/f7f5be5fce4d4e3a4f7240a09ac95c02ed60ff46)，校验源码包 SHA-256，将引擎和独立 venv 安装到 `/opt/lumavision/upstream/muse2api`。安装后，启动 `lumavision.service` 会同时启动独立的 [lumavision-muse2api.service](lumavision-muse2api.service)。服务账号为 `lumavision-muse2api`，API 监听 `127.0.0.1:18610`，Chromium CDP 使用回环端口 `19210`，引擎并发为 1。Nginx 只代理 Node。脚本发现端口已被其他服务占用时会退出。
 

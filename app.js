@@ -187,7 +187,7 @@ function clearPrivateSession(){
   gallerySeq++;galleryKey='';galleryLoading=false;galleryHistory=[];galleryCursor=null;galleryCurrentCursor=null;galleryTotal=0;
   state.myWorks=[];state.generations=[];state.reviewPending=[];state.reviewRejected=[];state.reviewWithdrawn=[];state.creatorPending=[];
   for(const {id} of videoJobs){cardNodes.get(id)?.remove();cardNodes.delete(id);cardMarks.delete(id);}
-  videoJobs=[];videoJobsError=false;videoJobsSeq++;clearTimeout(videoJobsTimer);
+  videoJobs=[];videoRetryRequests.clear();videoJobsError=false;videoJobsSeq++;clearTimeout(videoJobsTimer);
   state.adminUsers=[];state.adminUserTotal=0;state.adminUserPages=1;state.adminUserCounts=null;state.adminUserError='';
   state.adminUserFilters={q:'',role:'all',status:'all',creatorStatus:'all',kind:'all',page:1};state.adminTab='users';
   state.userWorks=[];state.viewUser=null;state.userViewId=null;state.generationError=false;
@@ -241,8 +241,10 @@ async function loadMyWorks(){
   if(state.view==='profile')renderPageView();
   if(location.hash.startsWith('#prompt/'))route();
 }
-const videoJobLabels={accepted:'等待提交',submitting:'正在提交',queued:'Muse 排队中',processing:'正在生成视频',saving:'正在保存成片',failed:'生成失败',submission_unknown:'提交结果待确认'};
-const videoJobActive=job=>job.status!=='failed'&&job.status!=='submission_unknown';
+const videoJobLabels={accepted:'等待提交',submitting:'正在提交',queued:'Muse 排队中',processing:'正在生成视频',saving:'正在保存成片',combining:'正在拼接片段',partial:'部分完成',timed_out:'等待超时',failed:'生成失败',submission_unknown:'提交结果待确认'};
+const videoJobActive=job=>['accepted','submitting','queued','processing','saving','combining'].includes(job.status);
+const videoClipIssues={generation_failed:'Muse 未能生成，具体原因未知',waiting_timeout:'等待超时',download_failed:'附件取回失败',content_rejected:'Muse 报告内容审核拒绝',model_refused:'Muse 拒绝按原稿生成',submission_unknown:'Muse 提交结果待确认',not_attempted:'尚未派发',thread_unavailable:'原 Muse 账号或对话无法恢复',queue_timeout:'Muse 排队超时'};
+const videoRetryRequests=new Map();
 const isVideoJobView=()=>state.view==='drafts'&&state.studioTab==='generations'&&Boolean(state.user);
 let videoJobs=[],videoJobsTimer,videoJobsSeq=0,videoJobsError=false;
 async function loadVideoJobs(){
@@ -1066,7 +1068,9 @@ function cardMarkup(p){
   const quick=`<div class="card-quick-actions">${authorControl}<div class="card-action-row"><button class="card-use" data-apply="${escape(p.id)}" data-tooltip="使用创意" aria-label="使用创意">${icon('sparkles')}使用创意</button><div class="card-controls">${likeControl}${socialControl}${management}</div></div></div>`;
   const withdrawn=p?.status==='withdrawn'&&p.withdrawnNote;
   const visual=`<div class="card-visual" style="--card-color:${/^#[0-9a-f]{6}$/i.test(p.color)?p.color:'#a6b3c5'}"><button class="card-open" data-open="${escape(p.id)}" aria-label="查看${escape(p.title)}提示词">${cardMedia(p)}</button><span class="card-tag">${p.generated?'生成记录':p.status==='withdrawn'?'已下架':p.uploaded?(p.media?.some(m=>m.type==='video')?icon('video')+' 视频作品':'上传作品'):p.type==='video'?icon('video')+' 视频分镜':p.custom?'我的创作':escape(p.category)}</span>${p.type==='video'&&(!p.custom||p.media?.some(media=>media.type==='video'))?`<span class="play-circle">${icon('play')}</span>`:''}<span class="card-model"><span class="model-dot"></span>${escape(p.model)}</span>${p.media?.length?`<span class="media-count">${p.mediaCount||p.media.length} 个附件</span>`:p.duration?`<span class="card-duration">${escape(p.duration)}</span>`:''}${withdrawn?quick:''}</div>`;
-  const meta=`<div class="card-meta"><div class="card-title-row"><h3 class="card-title"><button data-open="${escape(p.id)}">${escape(p.title)}</button></h3>${badge}</div><p class="card-subtitle">${escape(p.subtitle)}</p></div>`;
+  const subtitle = p.generated && p.type === 'video' && Number.isFinite(p.actualDuration)
+    ? `${p.subtitle} · ${p.actualDuration.toLocaleString('zh-CN', { maximumFractionDigits: 2 })} 秒` : p.subtitle;
+  const meta=`<div class="card-meta"><div class="card-title-row"><h3 class="card-title"><button data-open="${escape(p.id)}">${escape(p.title)}</button></h3>${badge}</div><p class="card-subtitle">${escape(subtitle)}</p></div>`;
   return `<article class="card${draftClass}${p.uploaded?' own-work':''}" data-id="${escape(p.id)}">${visual}${meta}${withdrawn?`<p class="withdrawn-note">下架原因：${escape(p.withdrawnNote)}</p>`:quick}</article>`;
 }
 const videoJobTime=new Intl.RelativeTimeFormat('zh-CN');
@@ -1079,16 +1083,27 @@ function videoJobCardMarkup(job){
     minutes?videoJobTime.format(-minutes,'minute'):'刚刚';
   const details=[job.duration?`目标 ${job.duration} 秒`:'',escape(job.ratio||''),
     `<time datetime="${created.toISOString()}" title="${escape(created.toLocaleString('zh-CN'))}">${escape(age)}</time>`].filter(Boolean).join(' · ');
+  const clips=job.clips||[],missing=job.missing||[],number=index=>String(index).padStart(2,'0');
+  const issues=Object.entries(videoClipIssues).flatMap(([reason,label])=>{
+    const indices=missing.filter(item=>item.reason===reason).map(item=>number(item.index));
+    return indices.length?[`第 ${indices.join('、')} 段 · ${label}`]:[];
+  });
+  const status=job.duration>10&&job.status==='saving'?'正在取回片段':
+    active&&job.phase==='recovering'?'正在核对原 Muse 回合':videoJobLabels[job.status]||job.status;
+  const clipCount=job.status==='partial'?` · 已取得 ${clips.length}/${job.duration/10} 段`:'';
   return `<article class="video-job${active?'':' is-stopped'}" data-id="${escape(job.id)}">
     <div class="video-job-preview" aria-hidden="true">${icon('video')}</div>
     <div class="video-job-body">
       <div class="video-job-heading">
-        <div><h3 class="video-job-title">${title}</h3><p class="video-job-details">${details}</p></div>
+        <div><h3 class="video-job-title" tabindex="-1">${title}</h3><p class="video-job-details">${details}</p></div>
         ${active?'':`<button type="button" class="button soft video-job-delete" data-video-job-delete="${escape(job.id)}" aria-label="删除视频任务 ${title}">删除</button>`}
       </div>
-      <div class="video-job-state"><span>${escape(videoJobLabels[job.status]||job.status)}</span>${active?`<span aria-hidden="true">${progress}%</span>`:''}</div>
+      <div class="video-job-state"><span>${escape(status+clipCount)}</span>${active?`<span aria-hidden="true">${progress}%</span>`:''}</div>
       ${active?`<progress max="100" value="${progress}" aria-label="${title}生成进度"></progress>`:''}
-      ${job.error?`<p class="video-job-error">${escape(job.error)}</p>`:''}
+      ${job.museReply?`<p class="video-job-error">Muse 回复\n${escape(job.museReply)}</p>`:job.error?`<p class="video-job-error">${escape(job.error)}</p>`:''}
+      ${!active&&issues.length?`<ul class="video-job-issues">${issues.map(label=>`<li>${escape(label)}</li>`).join('')}</ul>`:''}
+      ${clips.length?`<div class="video-job-actions">${clips.map(({index,url})=>`<a class="button soft" href="${escape(url)}" download aria-label="下载${title}的第 ${number(index)} 段">下载第 ${number(index)} 段</a>`).join('')}</div>`:''}
+      ${job.refetch&&job.canRetry?`<div class="video-job-actions"><button type="button" class="button dark" data-video-job-retry="${escape(job.id)}" aria-label="重新取回${title}已生成的片段">重新取回片段</button></div>`:''}
     </div>
   </article>`;
 }
@@ -1273,6 +1288,11 @@ async function openPrompt(id){
   const authorName=p.authorId?`<button class="detail-author-name" data-author="${escape(p.authorId)}" title="访问${escape(p.author||'创作者')}的主页">${escape(p.author||'创作者')}</button>`:escape(p.author||(p.custom?'我的作品':'Luma Studio'));
   $('#detail').innerHTML=`<div class="detail-layout"><div class="detail-viewer"><div class="viewer-tools">${p.media?.length>1?'<span class="media-position" id="media-position"></span>':''}<details class="detail-more"><summary aria-label="更多操作">${icon('more')}</summary><div><button data-action="copy-link">复制作品链接</button>${p.uploaded&&canEditWork(p)?'<button data-action="edit-work">编辑已发布作品</button>':''}</div></details>${download?'<a class="icon-button detail-download" href="'+escape(download)+'" download aria-label="下载当前图片或视频">'+icon('download')+'</a>':'<button class="icon-button" disabled aria-label="没有可下载的图片或视频">'+icon('download')+'</button>'}<button class="viewer-close" data-close="detail" aria-label="关闭详情">esc ${icon('x')}</button></div><div class="detail-image-wrap ${p.media?.length>1?'has-gallery has-multi':p.media?.length?'has-gallery':''}">${p.media?.length?attachmentGallery(p):p.custom?draftDetailMedia(p):'<img class="detail-image" src="'+escape(p.image)+'" alt="'+escape(p.title)+'的视觉参考">'}</div><div class="viewer-caption">${attribution}</div></div><div class="detail-copy"><div class="detail-author-row"><span class="author-avatar" aria-hidden="true">${escape((p.author||'我').slice(0,1))}</span><div><strong>${authorName}</strong><span>${p.generated?'生成记录':p.uploaded?'原创作品':p.custom?'创作草稿':'灵感策展'}</span></div><span class="detail-model">${icon('sparkles')}${escape(p.model)}${p.modelName&&p.modelName!==p.model?' · '+escape(p.modelName):''}</span></div><div class="detail-social"><button class="detail-favorite" data-detail-save aria-label="收藏作品">${icon('heart')}收藏</button><details class="share-menu"><summary aria-label="分享作品">${icon('share')}</summary><div><strong>分享作品</strong><button data-action="copy-link">${icon('copy')}复制链接</button></div></details><button data-action="copy-detail">${icon('copy')}复制 Prompt</button></div><div class="detail-scroll"><h2 id="detail-title">${escape(p.title)}</h2><div class="detail-tags"><span>${escape(p.ratio)}</span>${p.duration?'<span>'+escape(p.duration)+'</span>':''}${p.tags.slice(0,3).map(tag=>'<button data-related-category="'+escape(tag)+'">'+escape(tag)+'</button>').join('')}</div><div class="prompt-heading">提示词</div><p class="prompt-text" id="detail-prompt">${escape(p.prompt)}</p><button class="expand-prompt" data-action="expand-prompt" aria-expanded="false" aria-controls="detail-prompt">展开</button>${p.negative?'<details class="negative-prompt"><summary>负面提示词</summary><p>'+escape(p.negative)+'</p></details>':''}<section class="related-section" aria-label="更多相关内容"><h3>更多相关内容</h3><div class="related-grid">${relatedPrompts(p).map(item=>'<button data-open="'+escape(item.id)+'" aria-label="查看相关作品：'+escape(item.title)+'">'+cardMedia(item)+'<span>'+escape(item.title)+'</span></button>').join('')}</div></section></div><div class="detail-actions"><button class="button dark" data-action="edit-detail">${icon('sparkles')}使用 Prompt</button><button class="button dark" data-action="reference-detail" ${getPromptReference(p)?'':'disabled'}>${icon('image')}用作参考图</button></div>${p.uploaded&&canEditWork(p)?'<button class="detail-edit-link" data-action="edit-work">编辑已发布作品</button>':''}</div></div>`;
   if(p.generated){
+    if(p.type==='video'&&Number.isFinite(p.actualDuration)){
+      const actual=document.createElement('span');
+      actual.textContent=p.actualDuration.toLocaleString('zh-CN',{maximumFractionDigits:2})+' 秒';
+      $('#detail .detail-tags').appendChild(actual);
+    }
     $('#detail .detail-favorite').remove();$('#detail .share-menu').remove();
     $('#detail [data-action="reference-detail"]').outerHTML=`<button class="button dark" data-publish-generation="${escape(p.id)}">${icon('arrow-up-right')}投稿到灵感库</button>`;
     $('#detail .detail-copy').insertAdjacentHTML('beforeend',`<button class="detail-edit-link" data-generation-delete="${escape(p.id)}">删除生成记录</button>`);
@@ -1448,6 +1468,7 @@ document.addEventListener('click',event=>{
   if(button.dataset.publishGeneration){const record=state.generations.find(item=>item.id===button.dataset.publishGeneration);if(record)openPublisher(record);}
   if(button.dataset.generationDelete)removeGeneration(button.dataset.generationDelete);
   if(button.dataset.videoJobDelete)removeVideoJob(button);
+  if(button.dataset.videoJobRetry)retryVideoJob(button);
   if(button.dataset.model){state.model=button.dataset.model;render();}
   if(button.dataset.apply){const p=findWork(button.dataset.apply);if(p)openCreator(p);}
   if(button.dataset.creativeEdit){const p=state.drafts.find(item=>item.id===button.dataset.creativeEdit);if(p)openCreator(p);}
@@ -1636,7 +1657,7 @@ async function removeGeneration(id){
 async function removeVideoJob(button){
   const id=button.dataset.videoJobDelete,job=videoJobs.find(item=>item.id===id),epoch=sessionEpoch;
   if(!job||videoJobActive(job))return;
-  const description=job.status==='submission_unknown'
+  const description=job.clips?.length?'删除后，本地记录和已取得的视频片段将一并删除。':job.status==='submission_unknown'
     ?'删除后，本地记录无法恢复。如果 Muse 已接收任务，仍可在 Muse 中查看。'
     :'删除后，这条失败记录无法恢复。';
   if(!await confirmDelete({title:'删除这条视频任务？',description,label:'删除记录'})||epoch!==sessionEpoch)return;
@@ -1649,6 +1670,31 @@ async function removeVideoJob(button){
   if(isVideoJobView())render();
   toast('已删除视频任务');
   void loadVideoJobs();
+}
+async function retryVideoJob(button){
+  const id=button.dataset.videoJobRetry,job=videoJobs.find(item=>item.id===id),epoch=sessionEpoch;
+  if(button.disabled||!job?.refetch||!job.canRetry)return;
+  const requestId=videoRetryRequests.get(id)||crypto.randomUUID();
+  videoRetryRequests.set(id,requestId);button.disabled=true;
+  try{
+    const {job:updated}=await requestJson('/api/video-jobs/'+id+'/retry',{method:'POST',body:{requestId}});
+    if(epoch!==sessionEpoch)return;
+    videoRetryRequests.delete(id);
+    if(updated.status==='succeeded'){
+      videoJobs=videoJobs.filter(item=>item.id!==id);
+      void loadGenerations(false);
+    }else videoJobs=videoJobs.map(item=>item.id===id?updated:item);
+    if(isVideoJobView()){
+      const restoreFocus=document.activeElement===button||document.activeElement===document.body;
+      render();
+      if(restoreFocus)cardNodes.get(id)?.querySelector('.video-job-title')?.focus({preventScroll:true});
+    }
+    if(videoJobActive(updated))toast('正在取回已生成片段。');
+    else toast(videoJobLabels[updated.status]||'已取回视频片段。');
+    void loadVideoJobs();
+  }catch(error){
+    if(epoch===sessionEpoch){toast(error.message||'取回视频片段失败。');void loadVideoJobs();}
+  }finally{button.disabled=false;}
 }
 function openWithdrawReason(work){
   $('#reject').innerHTML=`<form id="withdraw-form" class="mini-form"><button type="button" class="icon-button close" data-close="reject" aria-label="关闭下架作品">${icon('x')}</button><p class="eyebrow">MODERATION</p><h2 id="reject-title">下架作品</h2><p>下架后仅作品创作者本人可以管理。</p><label class="field">下架原因（创作者可见）<textarea id="withdraw-note" maxlength="200" required placeholder="请说明下架原因，最多 200 字"></textarea></label><p id="withdraw-error" class="auth-error" role="alert" hidden></p><div class="mini-form-actions"><button type="button" class="button soft" data-close="reject">取消</button><button type="submit" class="button dark">确认下架</button></div></form>`;
