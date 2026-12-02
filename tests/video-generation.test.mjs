@@ -1,8 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -74,7 +73,13 @@ async function setup(t, handler, { waitMs = 2000, segments = 0, recovery = false
 }
 
 const execute = promisify(execFile);
-const ffmpeg = process.env.LUMA_FFMPEG || fileURLToPath(new URL('../tools/media/ffmpeg.exe', import.meta.url));
+const ffmpegCandidates = process.env.LUMA_FFMPEG ? [process.env.LUMA_FFMPEG] : [
+  fileURLToPath(new URL('../tools/media/ffmpeg.exe', import.meta.url)),
+  'ffmpeg',
+];
+const ffmpeg = ffmpegCandidates.find(bin =>
+  spawnSync(bin, ['-version'], { stdio: 'ignore', timeout: 5000 }).status === 0);
+const skipWithoutFfmpeg = ffmpeg ? false : 'FFmpeg unavailable; install it on PATH or set LUMA_FFMPEG';
 
 test('旧引擎保持短视频，服务端拒绝无多段能力的长视频请求', async t => {
   const env = await setup(t, () => assert.fail('没有发起生成'));
@@ -105,7 +110,7 @@ test('视频接受 8000 字符的中文提示词并完整转发，拒绝超出�
   assert.equal((await (await env.http('/api/user/generations')).json()).generations[0].prompt, prompt);
 });
 
-test('长视频只提交一次，按编号合成六段并私有保存', { skip: !existsSync(ffmpeg) }, async t => {
+test('长视频只提交一次，按编号合成六段并私有保存', { skip: skipWithoutFfmpeg }, async t => {
   const fixtures = await mkdtemp(join(tmpdir(), 'luma-long-video-fixtures-'));
   t.after(() => rm(fixtures, { recursive: true, force: true }));
   const colors = ['red', 'orange', 'yellow', 'green', 'blue', 'purple'];
@@ -155,7 +160,7 @@ test('长视频只提交一次，按编号合成六段并私有保存', { skip: 
   assert.deepEqual(env.calls.filter(url => url.includes('/media/')).map(url => Number(/clip-(\d)/.exec(url)[1])), [1, 2, 3, 4, 5, 6]);
 });
 
-test('多段任务报告缺段、错误编号、真实时长不足和引擎中断', { skip: !existsSync(ffmpeg) }, async t => {
+test('多段任务报告缺段、错误编号、真实时长不足和引擎中断', { skip: skipWithoutFfmpeg }, async t => {
   const cases = [
     { payload: { status: 'completed', result: { clips: [{ index: 1, url: '/v1/media/a.webm' }] } },
       status: 'failed', error: /数量不完整/ },
@@ -186,7 +191,7 @@ test('多段任务报告缺段、错误编号、真实时长不足和引擎中�
   }
 });
 
-test('重启后保留已校验的长视频片段，不重复下载或提交', { skip: !existsSync(ffmpeg) }, async t => {
+test('重启后保留已校验的长视频片段，不重复下载或提交', { skip: skipWithoutFfmpeg }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'luma-long-video-resume-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const clips = [];
@@ -218,7 +223,7 @@ test('重启后保留已校验的长视频片段，不重复下载或提交', { 
   assert.equal(env.calls.filter(url => url.endsWith('/resume-first.mp4')).length, 1);
 });
 
-test('部分完成保留作者私有片段，重启后不能补生成', { skip: !existsSync(ffmpeg) }, async t => {
+test('部分完成保留作者私有片段，重启后不能补生成', { skip: skipWithoutFfmpeg }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'luma-video-recovery-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const clips = [];
@@ -270,7 +275,7 @@ test('部分完成保留作者私有片段，重启后不能补生成', { skip: 
   assert.equal((await env.http(url, { actor: 'member' })).status, 200);
 });
 
-test('同对话失败时保留原回复和片段，重启后不派发补片', { skip: !existsSync(ffmpeg) }, async t => {
+test('同对话失败时保留原回复和片段，重启后不派发补片', { skip: skipWithoutFfmpeg }, async t => {
   const reply = '这段按原样做不出来。\n\n可以改为全覆盖的服装。';
   const env = await setup(t, (url, options) => {
     if (url.endsWith('/videos')) {
@@ -301,7 +306,7 @@ test('同对话失败时保留原回复和片段，重启后不派发补片', { 
 });
 
 
-test('同对话任务按引擎阶段等待，重启和轮询断连期间保持单任务限制', { skip: !existsSync(ffmpeg) }, async t => {
+test('同对话任务按引擎阶段等待，重启和轮询断连期间保持单任务限制', { skip: skipWithoutFfmpeg }, async t => {
   let phase = 'queued', queuedUntil, disconnected = false, outcome = null, submissions = 0;
   const env = await setup(t, (url, options) => {
     if (url.endsWith('/videos')) {
@@ -346,7 +351,7 @@ test('同对话任务按引擎阶段等待，重启和轮询断连期间保持�
   } finally { Date.now = originalClock; }
 });
 
-test('长视频首次提交丢失响应时，Node 进程重启后按预分配的引擎编号继续查询', { skip: !existsSync(ffmpeg) }, async t => {
+test('长视频首次提交丢失响应时，Node 进程重启后按预分配的引擎编号继续查询', { skip: skipWithoutFfmpeg }, async t => {
   const storageRoot = await mkdtemp(join(tmpdir(), 'luma-video-process-'));
   const calls = [];
   let upstreamId, outcome = false;
@@ -427,7 +432,7 @@ test('长视频首次提交丢失响应时，Node 进程重启后按预分配的
   assert.ok(calls.includes('/v1/videos/' + upstreamId));
 });
 
-test('取回原续拍任务期间可校正失效密钥，保护原任务和单任务位置', { skip: !existsSync(ffmpeg) }, async t => {
+test('取回原续拍任务期间可校正失效密钥，保护原任务和单任务位置', { skip: skipWithoutFfmpeg }, async t => {
   let engineKey = key;
   const env = await setup(t, url => url.endsWith('/videos')
     ? Response.json({ id: 'existing-continuation', continuation: { phase: 'queued' } })
@@ -447,7 +452,7 @@ test('取回原续拍任务期间可校正失效密钥，保护原任务和单�
   assert.equal(env.calls.filter(url => url.endsWith('/videos')).length, 1);
 });
 
-test('引擎已校验的片段下载失败后，从原任务重新取回且不重新派发', { skip: !existsSync(ffmpeg) }, async t => {
+test('引擎已校验的片段下载失败后，从原任务重新取回且不重新派发', { skip: skipWithoutFfmpeg }, async t => {
   const item = index => ({ index, url: '/v1/media/refetch-' + index + '.webm' });
   let mediaReady = false;
   const env = await setup(t, url => {
@@ -476,7 +481,7 @@ test('引擎已校验的片段下载失败后，从原任务重新取回且不�
   assert.equal(env.calls.filter(url => url.endsWith('/refetch-1.webm')).length, 1);
 });
 
-test('区分缺段超时和取回失败，只允许作者删除保留的片段', { skip: !existsSync(ffmpeg) }, async t => {
+test('区分缺段超时和取回失败，只允许作者删除保留的片段', { skip: skipWithoutFfmpeg }, async t => {
   const input = metadata({ duration: 30 });
   const item = index => ({ index, url: '/v1/media/mix-' + index + '.webm' });
   const env = await setup(t, url => {
@@ -499,7 +504,7 @@ test('区分缺段超时和取回失败，只允许作者删除保留的片段',
   assert.equal((await env.submit(input, false, 'member')).status, 409);
 });
 
-test('Muse 拒绝时保留已完成片段并停止补生成', { skip: !existsSync(ffmpeg) }, async t => {
+test('Muse 拒绝时保留已完成片段并停止补生成', { skip: skipWithoutFfmpeg }, async t => {
   for (const reason of ['content_rejected', 'model_refused', 'generation_failed']) await t.test(reason, async t => {
     const reply = '02 按原稿做不出来。\n\n服装说明'.repeat(25) + ` Bearer ${key}`;
     const env = await setup(t, url => {
