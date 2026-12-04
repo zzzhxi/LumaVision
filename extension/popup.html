@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>导出 muse.ai Cookie</title>
+    <style>
+      :root { color-scheme: dark; }
+      * { box-sizing: border-box; }
+      body {
+        width: 360px; margin: 0; padding: 16px;
+        background: #0a0c14; color: #e7eaf3;
+        font: 13px/1.5 -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+      }
+      h1 { margin: 0 0 4px; font-size: 14px; }
+      p.sub { margin: 0 0 12px; font-size: 11.5px; color: #7c87a3; }
+      .state {
+        padding: 9px 10px; margin-bottom: 10px;
+        border: 1px solid #1e2434; border-radius: 8px;
+        background: #121724; color: #c3cadb;
+        font-size: 11.5px; line-height: 1.55;
+      }
+      .state.ok { border-color: #059669; color: #6ee7b7; }
+      .state.err { border-color: #be123c; color: #fda4af; }
+      .row { display: flex; gap: 8px; margin-bottom: 10px; }
+      button {
+        flex: 1; padding: 9px; border: 0; border-radius: 9px;
+        background: linear-gradient(120deg, #6366f1, #a855f7);
+        color: #fff; font-size: 13px; font-weight: 600; cursor: pointer;
+      }
+      button.ghost {
+        flex: 0 0 96px; background: #141a29; color: #99a3bd;
+        border: 1px solid #252d42; font-weight: 500;
+      }
+      button:disabled { opacity: .45; cursor: default; }
+      textarea {
+        width: 100%; height: 132px; padding: 9px 10px; resize: vertical;
+        border: 1px solid #252d42; border-radius: 8px;
+        background: #0e111b; color: #b9c2d8;
+        font: 11px/1.55 ui-monospace, Consolas, monospace;
+        word-break: break-all; outline: none;
+      }
+      textarea:focus { border-color: #6366f1; }
+      #meta { margin: 8px 0 0; font-size: 10.5px; line-height: 1.6; color: #7c87a3; word-break: break-all; }
+      .hint { margin: 12px 0 0; font-size: 11px; line-height: 1.65; color: #4b5563; }
+      .hint b { color: #7c87a3; font-weight: 500; }
+      a { color: #818cf8; }
+    </style>
+  </head>
+  <body>
+    <h1>导出 muse.ai Cookie</h1>
+    <p class="sub">读出这个浏览器里 muse.ai 的登录态（含 HttpOnly），粘贴到平台「muse 导入 → 粘贴 Cookie」。</p>
+
+    <div id="state" class="state">正在读取 muse.ai 的 Cookie…</div>
+
+    <div class="row">
+      <button id="copy" disabled>复制 Cookie</button>
+      <button id="reload" class="ghost">重新读取</button>
+    </div>
+
+    <textarea id="out" readonly spellcheck="false" placeholder="读取后这里会出现 hatch_sess=...; hatch_vml=... 一行 Cookie"></textarea>
+    <p id="meta"></p>
+
+    <p class="hint">
+      请在已登录 <a href="https://muse.ai/" target="_blank" rel="noreferrer">muse.ai</a> 的<b>同一个浏览器窗口</b>打开扩展。扩展只读取 muse.ai 的 Cookie，不联网、不上传。
+    </p>
+
+    <script src="cookie.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>

@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "muse.ai Cookie 导出",
+  "version": "2.0.1",
+  "description": "读取当前浏览器里 muse.ai 的登录 Cookie（含 HttpOnly），拼成平台可直接粘贴的单行 Cookie 字符串并复制到剪贴板。",
+  "permissions": ["cookies", "clipboardWrite"],
+  "host_permissions": ["https://muse.ai/*"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "导出 muse.ai Cookie"
+  }
+}
