@@ -23,11 +23,11 @@ OpenAI 兼容:
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 import asyncio
 import copy
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import base64
 import collections
 import binascii
@@ -37,6 +37,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -54,7 +55,7 @@ from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
 from engine import MuseProxyError, MuseSessionUnavailable
-from store import Store, account_expiry, min_expiry
+from store import Store, _LOCK as STORE_LOCK, _write as write_store, account_expiry, min_expiry
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import normalize_server, request_proxy_context, split_proxy_url
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
@@ -1516,18 +1517,99 @@ async def images_edits(request: Request, _=Depends(auth)):
 
 
 # ------------------------- 生视频（异步任务） -------------------------
+VIDEO_SUBMISSION_LOCK = threading.Lock()
+VIDEO_IDEMPOTENCY_KEY = re.compile(r"[A-Za-z0-9._~:-]{1,180}")
+
+
+@contextmanager
+def _video_submissions():
+    path = os.path.join(store.cfg.data_dir, "video-submissions.sqlite3")
+    with VIDEO_SUBMISSION_LOCK, closing(sqlite3.connect(path)) as submissions:
+        submissions.execute(
+            "CREATE TABLE IF NOT EXISTS submissions ("
+            "key_hash TEXT PRIMARY KEY, request_hash TEXT NOT NULL, task_id TEXT NOT NULL)"
+        )
+        yield submissions
+
+
+def _video_request_hash(req: VideoRequest) -> str:
+    digest = hashlib.sha256()
+    encoder = json.JSONEncoder(sort_keys=True, separators=(",", ":"))
+    for chunk in encoder.iterencode(req.model_dump()):
+        digest.update(chunk.encode())
+    return digest.hexdigest()
+
+
+def _replay_video_submission(submissions, key_hash: str, request_hash: str) -> dict | None:
+    record = submissions.execute(
+        "SELECT request_hash, task_id FROM submissions WHERE key_hash = ?", (key_hash,)
+    ).fetchone()
+    if record is None:
+        return None
+    saved_hash, task_id = record
+    if saved_hash != request_hash:
+        raise HTTPException(409, "Idempotency-Key reused with different request")
+    with STORE_LOCK:
+        task = store.get_task(task_id)
+        if task is None:
+            raise HTTPException(409, f"Idempotency-Key reserved for {task_id}, but its task record is unavailable")
+        return task.copy()
+
+
+def _record_video_submission(submissions, key_hash: str, request_hash: str,
+                             prompt: str, api_prompt: str) -> dict:
+    task_id = "task_" + uuid.uuid4().hex[:20]
+    with submissions:
+        submissions.execute(
+            "INSERT INTO submissions (key_hash, request_hash, task_id) VALUES (?, ?, ?)",
+            (key_hash, request_hash, task_id),
+        )
+    now = int(time.time())
+    task = {"id": task_id, "object": "task", "kind": "video", "prompt": prompt,
+            "status": "queued", "created_at": now, "updated_at": now, "result": None,
+            "error": None, "api_prompt": api_prompt, "queue_elapsed": 0.0, "progress": 10}
+    with STORE_LOCK:
+        tasks = {**store.tasks, task_id: task}
+        write_store(store.cfg.tasks_file, tasks)
+        store.tasks[task_id] = task
+    return task
+
+
+def _video_receipt(task: dict) -> dict:
+    return {"id": task["id"], "task_id": task["id"], "object": "video.task",
+            "status": task["status"], "progress": task.get("progress", 0),
+            "created_at": task["created_at"]}
+
+
 @app.post("/v1/videos")
 @app.post("/v1/videos/generations")
-async def create_video(req: VideoRequest, _=Depends(auth)):
+async def create_video(req: VideoRequest, _=Depends(auth),
+                       idempotency_key: Annotated[str | None, Header()] = None):
+    if idempotency_key is not None:
+        if not VIDEO_IDEMPOTENCY_KEY.fullmatch(idempotency_key):
+            raise HTTPException(400, "Invalid Idempotency-Key; use 1-180 characters from [A-Za-z0-9._~:-]")
+        key_hash = hashlib.sha256(idempotency_key.encode()).hexdigest()
+        request_hash = await asyncio.to_thread(_video_request_hash, req)
+        with _video_submissions() as submissions:
+            existing = _replay_video_submission(submissions, key_hash, request_hash)
+            if existing is not None:
+                return _video_receipt(existing)
+
     ref_images = await asyncio.to_thread(
         _prepare_reference_images, _video_references(req))
 
     prompt = build_video_prompt(req, _reference_kinds(ref_images))
     timeout = req.timeout or CFG.video_timeout
-    task = store.create_task("video", req.prompt)
-    store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0)
-
-    store.update_task(task["id"], progress=10)
+    if idempotency_key is None:
+        task = store.create_task("video", req.prompt)
+        store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0)
+        store.update_task(task["id"], progress=10)
+    else:
+        with _video_submissions() as submissions:
+            existing = _replay_video_submission(submissions, key_hash, request_hash)
+            if existing is not None:
+                return _video_receipt(existing)
+            task = _record_video_submission(submissions, key_hash, request_hash, req.prompt, prompt)
 
     def worker():
         timing = TaskTiming(store, task["id"])
@@ -1552,9 +1634,9 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
             store.update_task(task["id"], status="failed",
                               **timing.finish(), error=str(exc))
 
+    receipt = _video_receipt(task)
     threading.Thread(target=worker, daemon=True).start()
-    return {"id": task["id"], "task_id": task["id"], "object": "video.task", "status": "queued",
-            "progress": 10, "created_at": task["created_at"]}
+    return receipt
 
 
 @app.get("/v1/videos/{task_id}")

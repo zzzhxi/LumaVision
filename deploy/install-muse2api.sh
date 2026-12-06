@@ -35,11 +35,13 @@ stage=$(mktemp -d "$install_root/.install.XXXXXX")
 trap 'rm -rf -- "$stage"' 0
 trap 'exit 1' HUP INT TERM
 if [ ! -f "$release/.prepared" ]; then
-  curl --fail --silent --show-error --location --proto '=https' --output "$stage/source.tar.gz" \
-    "https://codeload.github.com/czg86389-hub/muse2api/tar.gz/$revision"
-  printf '%s  %s\n' "$checksum" "$stage/source.tar.gz" | sha256sum --check --status || fail 'Muse 源码包 SHA-256 不匹配。'
-  install -d -m 0755 "$release"
-  tar -xzf "$stage/source.tar.gz" --no-same-owner --no-same-permissions --strip-components=1 -C "$release"
+  if [ ! -f "$release/app.py" ] || [ ! -f "$release/requirements.txt" ]; then
+    curl --fail --silent --show-error --location --proto '=https' --output "$stage/source.tar.gz" \
+      "https://codeload.github.com/czg86389-hub/muse2api/tar.gz/$revision"
+    printf '%s  %s\n' "$checksum" "$stage/source.tar.gz" | sha256sum --check --status || fail 'Muse 源码包 SHA-256 不匹配。'
+    install -d -m 0755 "$release"
+    tar -xzf "$stage/source.tar.gz" --no-same-owner --no-same-permissions --strip-components=1 -C "$release"
+  fi
   python3 -m venv --clear "$release/.venv"
   "$release/.venv/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: -r "$release/requirements.txt"
   touch "$release/.prepared"

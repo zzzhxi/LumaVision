@@ -1,15 +1,22 @@
 """Offline scheduling, budget, persistence and provenance regressions."""
 import json
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import replace
+import hashlib
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from test_async_images import Client
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -85,5 +92,111 @@ class GenerationQueueTests(unittest.TestCase):
         self.assertEqual(task['status'],'failed');self.assertIn(task['account'],[a['id'] for a in self.accounts])
         self.assertIn('只有文字',task['last_error']);self.assertEqual(task['attempt'],1)
         self.assertGreaterEqual(task['total_elapsed'],task['elapsed']);self.assertIn('queue_elapsed',task)
+
+class VideoSubmissionTests(unittest.TestCase):
+    def setUp(self):
+        home = self.enterContext(tempfile.TemporaryDirectory(prefix="muse-video-submission-test-"))
+        self.cfg = replace(app.CFG, base_dir=home, profile_root=home)
+        self.cfg.ensure_dirs()
+        self.engine_store = self.enterContext(patch.object(app, "store", app.Store(self.cfg)))
+        self.worker = Mock()
+        self.enterContext(patch.object(app, "threading", SimpleNamespace(Thread=self.worker)))
+        self.db_path = Path(self.cfg.data_dir) / "video-submissions.sqlite3"
+        self.client = Client(app.app, {"Authorization": f"Bearer {app.CFG.api_key}"})
+
+    def submit(self, key=None, payload=None, path="/v1/videos"):
+        headers = {} if key is None else {"Idempotency-Key": key}
+        return asyncio.run(self.client.post(
+            path, json={"prompt": "test video"} if payload is None else payload, headers=headers,
+        ))
+
+    def restart(self):
+        self.engine_store = self.enterContext(patch.object(app, "store", app.Store(self.cfg)))
+        with patch.object(app, "_keepalive_loop"):
+            asyncio.run(app._startup())
+
+    def test_concurrent_replay_across_both_routes_launches_one_worker(self):
+        barrier = threading.Barrier(2)
+        same_request = {"prompt": "test video", "duration": 6}
+
+        def prepare(references):
+            barrier.wait(timeout=5)
+            return references
+
+        with patch.object(app, "_prepare_reference_images", side_effect=prepare), \
+             ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(self.submit, "shared:key", same_request)
+            second = executor.submit(self.submit, "shared:key", dict(reversed(list(same_request.items()))),
+                                     "/v1/videos/generations")
+            first_response = first.result(timeout=10)
+            second_response = second.result(timeout=10)
+        self.assertEqual((first_response.status_code, second_response.status_code), (200, 200))
+        self.assertEqual(first_response.json(), second_response.json())
+        self.assertEqual(len(self.engine_store.tasks), 1)
+        self.worker.return_value.start.assert_called_once()
+
+    def test_replay_skips_reference_preparation_and_changed_reference_conflicts(self):
+        reference = "data:image/png;base64,YQ=="
+        payload = {"prompt": "test video", "images": [reference]}
+        with patch.object(app, "_prepare_reference_images", return_value=[reference]) as prepare:
+            first = self.submit("request.ref", payload)
+            duplicate = self.submit("request.ref", payload, "/v1/videos/generations")
+            conflict = self.submit("request.ref", {**payload, "images": ["data:image/png;base64,Yg=="]})
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(duplicate.json(), first.json())
+        self.assertEqual(conflict.status_code, 409)
+        self.assertIn("different request", conflict.json()["error"]["message"])
+        prepare.assert_called_once_with([reference])
+        self.worker.return_value.start.assert_called_once()
+        with closing(sqlite3.connect(self.db_path)) as db:
+            rows = db.execute("SELECT * FROM submissions").fetchall()
+        self.assertEqual(len(rows), 1)
+        key_hash, request_hash, task_id = rows[0]
+        self.assertEqual(key_hash, hashlib.sha256(b"request.ref").hexdigest())
+        self.assertRegex(request_hash, r"^[0-9a-f]{64}$")
+        self.assertEqual(task_id, first.json()["id"])
+        self.assertNotIn(reference, Path(self.cfg.tasks_file).read_text(encoding="utf-8"))
+
+    def test_restart_between_reservation_and_task_persistence_returns_conflict(self):
+        with patch.object(app, "write_store", side_effect=OSError("task write interrupted")):
+            with self.assertRaisesRegex(OSError, "task write interrupted"):
+                self.submit("interrupted")
+        with closing(sqlite3.connect(self.db_path)) as db:
+            task_id, = db.execute("SELECT task_id FROM submissions").fetchone()
+        self.restart()
+        replay = self.submit("interrupted")
+        self.assertEqual(replay.status_code, 409)
+        self.assertIn(task_id, replay.json()["error"]["message"])
+        self.assertEqual(self.submit("interrupted", {"prompt": "other"}).status_code, 409)
+        self.assertEqual(self.engine_store.tasks, {})
+        self.worker.assert_not_called()
+
+    def test_restart_after_acceptance_returns_original_task_without_restarting_worker(self):
+        response = self.submit("accepted")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "queued")
+        task_id = response.json()["id"]
+        self.restart()
+        replay = self.submit("accepted", path="/v1/videos/generations")
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.json()["id"], task_id)
+        self.assertEqual(replay.json()["status"], "failed")
+        queried = asyncio.run(self.client.get(f"/v1/videos/{task_id}"))
+        self.assertEqual(queried.status_code, 200)
+        self.assertIn("服务重启", queried.json()["error"])
+        self.worker.return_value.start.assert_called_once()
+
+    def test_missing_header_preserves_submissions_and_invalid_keys_are_rejected(self):
+        for key in ("", "a" * 181, "contains space", "contains/slash"):
+            with self.subTest(key=key):
+                self.assertEqual(self.submit(key).status_code, 400)
+        first = self.submit()
+        second = self.submit()
+        self.assertEqual((first.status_code, second.status_code), (200, 200))
+        self.assertNotEqual(first.json()["id"], second.json()["id"])
+        self.assertFalse(self.db_path.exists())
+        self.assertEqual(self.submit("a" * 180).status_code, 200)
+        self.assertEqual(self.worker.return_value.start.call_count, 3)
+
 
 if __name__=="__main__":unittest.main(verbosity=2)

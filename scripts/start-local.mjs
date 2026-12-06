@@ -18,21 +18,23 @@ const config = join(state, '.env');
 
 async function setupMuse() {
   if (!existsSync(prepared)) {
-    const response = await fetch(`https://codeload.github.com/czg86389-hub/muse2api/tar.gz/${revision}`, {
-      signal: AbortSignal.timeout(60_000),
-    });
-    if (!response.ok) throw new Error(`Muse 源码下载失败（HTTP ${response.status}）`);
-    const source = Buffer.from(await response.arrayBuffer());
-    if (createHash('sha256').update(source).digest('hex') !== checksum) {
-      throw new Error('Muse 源码包 SHA-256 不匹配。');
-    }
-    await mkdir(release, { recursive: true });
-    const archive = join(release, 'source.tar.gz');
-    await writeFile(archive, source);
-    try {
-      execFileSync('tar', ['-xf', archive, '--strip-components=1', '-C', release], { stdio: 'inherit' });
-    } finally {
-      await unlink(archive);
+    if (!existsSync(join(release, 'app.py')) || !existsSync(join(release, 'requirements.txt'))) {
+      const response = await fetch(`https://codeload.github.com/czg86389-hub/muse2api/tar.gz/${revision}`, {
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (!response.ok) throw new Error(`Muse 源码下载失败（HTTP ${response.status}）`);
+      const source = Buffer.from(await response.arrayBuffer());
+      if (createHash('sha256').update(source).digest('hex') !== checksum) {
+        throw new Error('Muse 源码包 SHA-256 不匹配。');
+      }
+      await mkdir(release, { recursive: true });
+      const archive = join(release, 'source.tar.gz');
+      await writeFile(archive, source);
+      try {
+        execFileSync('tar', ['-xf', archive, '--strip-components=1', '-C', release], { stdio: 'inherit' });
+      } finally {
+        await unlink(archive);
+      }
     }
     execFileSync(process.env.MUSE2API_PYTHON || 'python', ['-m', 'venv', join(release, '.venv')], { stdio: 'inherit' });
     execFileSync(python, ['-m', 'pip', 'install', '--only-binary=:all:', '-r', join(release, 'requirements.txt')], { stdio: 'inherit' });
