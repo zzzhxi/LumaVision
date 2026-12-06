@@ -35,6 +35,8 @@ export function createGenerationStore(root){
       assert(/^[1-9]\d{0,3}:[1-9]\d{0,3}$/.test(metadata.ratio),'画面比例不支持。');
       if(input.modelName)metadata.modelName=text(input.modelName,40);
       if(input.modelId)metadata.modelId=text(input.modelId,200);
+      if(input.sourceId)metadata.sourceId=text(input.sourceId,36);
+      if(input.sourceName)metadata.sourceName=text(input.sourceName,50);
       if(input.requestId){
         metadata.requestId=text(input.requestId,36);metadata.requestHash=text(input.requestHash,64);
         metadata.width=input.width;metadata.height=input.height;metadata.count=input.count;metadata.negative=input.negative||'';
@@ -75,8 +77,9 @@ export function createGenerationStore(root){
       const id=job.generationId,name=id.slice('generation-'.length)+'.'+format.ext;
       const target=join(mediaDir,name),temp=join(recordsDir,id+'.video.tmp');
       const media={id:name,url:'/generation-media/'+name,type:'video',mime:format.mime,name:'生成视频.'+format.ext,size:file.size,hash:file.hash};
-      const created=Date.now(),record={id,title:job.title,prompt:job.prompt,model:job.model,modelId:job.modelId,category:job.category,
-        ratio:job.ratio,requestedDuration:job.duration,provider:'Muse',providerResultId:job.upstreamId,generated:true,type:'video',
+      const created=Date.now(),record={id,title:job.title,prompt:job.prompt,model:job.model,modelId:job.modelId,modelName:job.modelAlias,category:job.category,
+        sourceId:job.sourceId,sourceName:job.sourceName,ratio:job.ratio,requestedDuration:job.duration,
+        provider:job.sourceType==='muse'?'Muse':'OpenAI-compatible',providerResultId:job.upstreamId,generated:true,type:'video',
         status:'succeeded',authorId:job.authorId,author:job.author,media:[media],tags:[job.category],likes:0,
         subtitle:'创作台生成视频',created,updated:created,color:'#a6b3c5'};
       try{

@@ -1,6 +1,8 @@
-const imageConfigPath = '/api/admin/generation-config';
-const imageModelsPath = '/api/admin/generation-models';
-const videoConfigPath = '/api/admin/video-generation-config';
+const sourcesPath = '/api/admin/generation-sources';
+const sourceTestPath = '/api/admin/generation-source-test';
+const accessPath = '/api/access';
+const adminAccessPath = '/api/admin/access';
+const schedulerPath = '/api/admin/generation-scheduler';
 const imageRatios = {
   '1:1': [1024, 1024, '正方形'],
   '9:16': [864, 1536, '竖图'],
@@ -8,142 +10,737 @@ const imageRatios = {
   '4:3': [1024, 768, '横图'],
   '16:9': [1536, 864, '横图']
 };
-const videoRatios = ['16:9', '9:16', '1:1', '4:3', '3:4'];
-const videoDurations = [5, 6, 8, 10];
 const appPath = new URL('./', import.meta.url).pathname;
 
-export function createGenerationUI({ request, session, escape, toast, completed, videoAccepted, login }) {
+export function createGenerationUI({ request, session, escape, toast, confirmAction, completed, videoAccepted, login, icon, onSourcesChanged }) {
+  const svgIcon = typeof icon === 'function' ? icon : name => name === 'chevron-down'
+    ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>'
+    : '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>';
   const dialog = document.querySelector('#generation-settings');
   const running = new Set();
+  const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  const mobileMotion = matchMedia('(max-width:650px)');
+  const EASE_CONT = 'cubic-bezier(.32, .72, 0, 1)';
+  const EASE_OUT = 'cubic-bezier(.22, 1, .36, 1)';
+  const motionDur = mobileMs => reduceMotion.matches ? 150 : (mobileMotion.matches ? mobileMs : Math.round(mobileMs * 0.67));
   let refreshCreator;
-  dialog.addEventListener('close', () => { dialog.replaceChildren(); });
+  let configCache = { epoch: -1, data: null, promise: null };
+  let sourcesCache = { epoch: -1, data: null, promise: null };
+  const invalidateConfig = () => { configCache = { epoch: -1, data: null, promise: null }; };
+  const invalidateSources = () => { sourcesCache = { epoch: -1, data: null, promise: null }; };
+  async function fetchConfig({ force = false } = {}) {
+    const { user, epoch } = session();
+    if (!user) return null;
+    if (!force && configCache.epoch === epoch && configCache.data) return configCache.data;
+    if (!force && configCache.epoch === epoch && configCache.promise) return configCache.promise;
+    const promise = request('/api/generation/config').then(data => {
+      if (session().epoch === epoch && configCache.promise === promise) configCache = { epoch, data, promise: null };
+      return data;
+    }).catch(err => {
+      if (configCache.promise === promise) configCache.promise = null;
+      throw err;
+    });
+    configCache = { epoch, data: force ? configCache.data : null, promise };
+    return promise;
+  }
+  async function fetchSources({ force = false } = {}) {
+    const { user, epoch } = session();
+    if (user?.role !== 'admin') return null;
+    if (!force && sourcesCache.epoch === epoch && sourcesCache.data) return sourcesCache.data;
+    if (!force && sourcesCache.epoch === epoch && sourcesCache.promise) return sourcesCache.promise;
+    const promise = request(sourcesPath).then(data => {
+      const list = data.sources;
+      if (session().epoch === epoch && sourcesCache.promise === promise) sourcesCache = { epoch, data: list, promise: null };
+      return list;
+    }).catch(err => {
+      if (sourcesCache.promise === promise) sourcesCache.promise = null;
+      throw err;
+    });
+    sourcesCache = { epoch, data: force ? sourcesCache.data : null, promise };
+    return promise;
+  }
+  const prefetchConfig = () => { void fetchConfig().catch(() => {}); };
+  const prefetchSources = () => { void fetchSources().catch(() => {}); };
+  dialog.addEventListener('close', () => {
+    dialog.classList.remove('closing', 'detail-morphing', 'continuity-dialog', 'is-js-dialog');
+    if (!dialog.open) dialog.replaceChildren();
+  });
+
+  function accessJobList(jobs, empty, canRelease = false, { compact = false } = {}) {
+    if (!jobs.length) return `<p class="generation-help">${empty}</p>`;
+    const rows = jobs.map((job, index) => {
+      const label = job.kind === 'video' ? '视频' : '生图';
+      const unit = job.kind === 'video' ? '次' : '张';
+      const status = job.status === 'pending' ? `预占 ${escape(job.amount)} ${unit}`
+        : job.status === 'released' ? `已释放 ${escape(job.amount)} ${unit}` : `已用 ${escape(job.actual)} ${unit}`;
+      return `<li${compact ? ' data-access-extra' : ''}${compact ? ' hidden' : ''}><div>
+        <div class="access-job-main"><strong>${label} · ${status}</strong></div>
+        ${canRelease ? `<span>用户 ID <code>${escape(job.userId)}</code></span>` : ''}
+        <span class="access-job-id"${canRelease ? ` id="access-job-${index}"` : ''}>任务 ID <code>${escape(job.jobId)}</code> <span class="access-job-date">${escape(job.acceptedDate)}</span></span>
+      </div>${canRelease ? `<button type="button" class="button soft" data-release-index="${index}" aria-describedby="access-job-${index}">释放预占</button>` : ''}</li>`;
+    }).join('');
+    // 最近记录默认收起，只有点击按钮才展开，避免面板被历史记录撑长。
+    const more = compact && jobs.length
+      ? `<button type="button" class="button soft access-more" data-access-more aria-expanded="false">查看最近记录（${jobs.length} 条）</button>` : '';
+    return `<ul class="access-jobs${compact ? ' compact' : ''}">${rows}</ul>${more}`;
+  }
+
+  function openAccess({ manage = false } = {}) {
+    const { user, epoch } = session();
+    if (!user) { toast('登录后可查看每日额度。'); return; }
+    if (dialog.open) return;
+    dialog.innerHTML = `<div class="mini-form generation-form access-panel">
+      <button type="button" class="icon-button close" data-close="generation-settings" aria-label="关闭每日额度"${manage && user.role === 'admin' ? '' : ' autofocus'}>${svgIcon('x')}</button>
+      <h2 id="generation-settings-title">每日额度</h2>
+      <section class="access-section" aria-labelledby="access-quota-title">
+        <div class="access-actions">
+          <h3 id="access-quota-title">每日额度</h3>
+          <button type="button" class="button soft" data-access-refresh>刷新个人额度</button>
+        </div>
+        <p class="generation-help">每日北京时间 0 点重置，仅成功生成并保存的结果计入已用额度。管理员不占用每日额度。</p>
+        <div data-access-quota></div>
+        <p class="access-feedback" role="status" data-access-personal-status></p>
+      </section>
+      <section class="access-section" aria-labelledby="access-records-title">
+        <h3 id="access-records-title">额度记录</h3>
+        <h4>待结算任务</h4>
+        <div data-access-pending></div>
+        <h4>最近记录</h4>
+        <div data-access-records></div>
+      </section>
+      ${user.role === 'admin' ? `<section class="access-section" aria-labelledby="access-admin-title">
+        <h3 id="access-admin-title" tabindex="-1"${manage ? ' autofocus' : ''}>额度与并发管理</h3>
+        <form class="access-section" data-access-defaults>
+          <h4>全局默认额度</h4>
+          <p class="generation-help" id="access-defaults-help">未单独设置额度的普通用户使用此默认值。保存后当天仍按原额度计算，次日北京时间 0 点起生效。</p>
+          <div class="access-fields">
+            <label class="field">每日生图（张）<input name="imageDaily" type="number" required min="0" max="9007199254740991" step="1" disabled aria-describedby="access-defaults-help"></label>
+            <label class="field">每日视频（次）<input name="videoDaily" type="number" required min="0" max="9007199254740991" step="1" disabled aria-describedby="access-defaults-help"></label>
+          </div>
+          <div class="access-actions">
+            <button type="submit" class="button dark" disabled>保存全局默认额度</button>
+            <button type="button" class="button soft" data-access-defaults-refresh>读取全局默认</button>
+          </div>
+          <p class="access-feedback" role="status"></p>
+        </form>
+        <form class="access-section" data-access-user-form>
+          <h4>用户单独额度</h4>
+          <label class="field">用户 ID<input name="userId" type="text" required autocomplete="off" spellcheck="false"
+            aria-describedby="access-user-help" pattern="user-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"></label>
+          <p class="generation-help" id="access-user-help">输入用户管理中的完整用户 ID。额度设为 0 表示禁止对应类型的新生成；恢复默认后跟随全局配置。</p>
+          <div class="access-fields">
+            <label class="field">每日生图（张）<input name="imageDaily" type="number" required min="0" max="9007199254740991" step="1"></label>
+            <label class="field">每日视频（次）<input name="videoDaily" type="number" required min="0" max="9007199254740991" step="1"></label>
+          </div>
+          <div class="access-actions">
+            <button type="submit" class="button dark">保存用户额度</button>
+            <button type="button" class="button soft" data-access-reset>恢复默认额度</button>
+          </div>
+          <p class="access-feedback" role="status"></p>
+        </form>
+        <form class="access-section" data-access-scheduler>
+          <h4>生成并发</h4>
+          <p class="generation-help" id="access-scheduler-help">图、视频共用总上限。小内存服务器建议保留总并发 1，完成双任务资源实测后再调高。</p>
+          <div class="access-fields">
+            <label class="field">总并发<input name="total" type="number" required min="1" max="2" step="1" disabled aria-describedby="access-scheduler-help"></label>
+            <label class="field">每用户并发<input name="perUser" type="number" required min="1" max="4" step="1" disabled></label>
+          </div>
+          <div class="access-actions">
+            <button type="submit" class="button dark" disabled>保存并发设置</button>
+            <button type="button" class="button soft" data-access-scheduler-refresh>读取并发设置</button>
+          </div>
+          <p class="access-feedback" role="status"></p>
+        </form>
+        <section class="access-section" aria-labelledby="access-reconcile-title">
+          <div class="access-actions">
+            <h4 id="access-reconcile-title">待对账预占</h4>
+            <button type="button" class="button soft" data-access-admin-refresh>刷新待对账</button>
+          </div>
+          <p class="generation-help">列表含进行中的预占。仅在核实任务未生成结果且已经停止后释放。</p>
+          <div data-access-admin-pending></div>
+          <p class="access-feedback" role="status" data-access-admin-status></p>
+        </section>
+      </section>` : ''}
+      <div class="mini-form-actions"><button type="button" class="button soft" data-close="generation-settings">关闭</button></div>
+    </div>`;
+    const panel = dialog.firstElementChild;
+    const query = selector => panel.querySelector(selector);
+    const current = () => dialog.open && !dialog.classList.contains('closing') && panel.isConnected && session().epoch === epoch;
+    const busy = new Set();
+    const run = async (status, button, activity, action, fallback) => {
+      if (!current() || busy.has(status)) return;
+      busy.add(status);
+      button.setAttribute('aria-disabled', 'true');
+      status.classList.remove('auth-error');
+      status.textContent = activity;
+      try {
+        const message = await action();
+        if (current()) status.textContent = message;
+      } catch (error) {
+        if (current()) {
+          status.classList.add('auth-error');
+          status.textContent = fallback || error.message;
+        }
+      } finally {
+        busy.delete(status);
+        button.removeAttribute('aria-disabled');
+      }
+    };
+    const personalStatus = query('[data-access-personal-status]');
+    const refreshPersonal = query('[data-access-refresh]');
+    const loadPersonal = () => run(personalStatus, refreshPersonal, '正在读取每日额度…', async () => {
+      const data = await request(accessPath);
+      if (!current()) return '';
+      const exempt = data.exempt === true;
+      query('[data-access-quota]').innerHTML = `<table class="access-quota">
+        <caption>${escape(data.date)} · 北京时间</caption>
+        <thead><tr><th scope="col">额度</th><th scope="col">生图（张）</th><th scope="col">视频（次）</th></tr></thead>
+        <tbody>${[['limit', '上限', true], ['used', '已用', false], ['reserved', '预占', false], ['remaining', '剩余', true]].map(([field, label, unlimited]) =>
+          `<tr><th scope="row">${label}</th><td>${exempt && unlimited ? '不限' : escape(data.image[field] ?? '—')}</td><td>${exempt && unlimited ? '不限' : escape(data.video[field] ?? '—')}</td></tr>`).join('')}</tbody>
+      </table>`;
+      query('[data-access-pending]').innerHTML = accessJobList(data.pending, '暂无待结算任务。');
+      query('[data-access-records]').innerHTML = accessJobList(data.records, '暂无额度记录。', false, { compact: true });
+      return exempt ? '管理员不占用每日额度。' : '每日额度已更新。';
+    });
+    refreshPersonal.addEventListener('click', loadPersonal);
+    // 最近记录默认收起，展开或收起不重新请求额度。
+    panel.addEventListener('click', event => {
+      const more = event.target.closest('[data-access-more]');
+      if (!more) return;
+      const list = more.previousElementSibling;
+      if (!list) return;
+      const expanded = more.getAttribute('aria-expanded') === 'true';
+      for (const row of list.querySelectorAll('[data-access-extra]')) row.hidden = expanded;
+      more.setAttribute('aria-expanded', String(!expanded));
+      more.textContent = expanded ? `查看最近记录（${list.children.length} 条）` : '收起最近记录';
+    });
+
+    if (user.role === 'admin') {
+      const defaultsForm = query('[data-access-defaults]');
+      const defaultsFields = defaultsForm.elements;
+      const defaultsStatus = defaultsForm.querySelector('[role="status"]');
+      const saveDefaults = defaultsForm.querySelector('[type="submit"]');
+      const refreshDefaults = query('[data-access-defaults-refresh]');
+      const showDefaults = ({ imageDaily, videoDaily, effectiveDate, pendingImageDaily, pendingVideoDaily, currentImageDaily, currentVideoDaily }) => {
+        const pending = effectiveDate && pendingImageDaily !== null && pendingImageDaily !== undefined;
+        // 有次日待生效的新值时，输入框显示新值，避免误以为保存失败。
+        defaultsFields.imageDaily.value = pending ? pendingImageDaily : imageDaily;
+        defaultsFields.videoDaily.value = pending ? pendingVideoDaily : videoDaily;
+        defaultsFields.imageDaily.disabled = defaultsFields.videoDaily.disabled = saveDefaults.disabled = false;
+        const activeImage = currentImageDaily ?? imageDaily;
+        const activeVideo = currentVideoDaily ?? videoDaily;
+        const message = pending
+          ? `待生效：${effectiveDate}（北京时间 0 点）起生图 ${pendingImageDaily} 张、视频 ${pendingVideoDaily} 次；当前仍为生图 ${activeImage} 张、视频 ${activeVideo} 次。`
+          : `当前生效：生图 ${activeImage} 张、视频 ${activeVideo} 次。`;
+        defaultsStatus.textContent = message;
+        return message;
+      };
+      const loadDefaults = () => run(defaultsStatus, refreshDefaults, '正在读取全局默认额度…', async () => {
+        const data = await request(`${adminAccessPath}/defaults`);
+        if (!current()) return '';
+        return showDefaults(data);
+      });
+      refreshDefaults.addEventListener('click', loadDefaults);
+      defaultsForm.addEventListener('submit', event => {
+        event.preventDefault();
+        const body = { imageDaily: defaultsFields.imageDaily.valueAsNumber, videoDaily: defaultsFields.videoDaily.valueAsNumber };
+        run(defaultsStatus, saveDefaults, '正在保存全局默认额度…', async () => {
+          const data = await request(`${adminAccessPath}/defaults`, { method: 'PUT', body });
+          if (current()) showDefaults({ ...data, imageDaily: data.currentImageDaily, videoDaily: data.currentVideoDaily, pendingImageDaily: data.imageDaily, pendingVideoDaily: data.videoDaily });
+          loadPersonal();
+          return `已保存全局默认额度：${data.effectiveDate} 起生图 ${data.imageDaily} 张、视频 ${data.videoDaily} 次；今天仍为生图 ${data.currentImageDaily} 张、视频 ${data.currentVideoDaily} 次。`;
+        });
+      });
+
+      const userForm = query('[data-access-user-form]');
+      const userFields = userForm.elements;
+      const userStatus = userForm.querySelector('[role="status"]');
+      const saveQuota = userForm.querySelector('[type="submit"]');
+      const resetLimits = query('[data-access-reset]');
+      const userPath = id => `${adminAccessPath}/${encodeURIComponent(id)}`;
+      userForm.addEventListener('submit', event => {
+        event.preventDefault();
+        const id = userFields.userId.value;
+        const body = { imageDaily: userFields.imageDaily.valueAsNumber, videoDaily: userFields.videoDaily.valueAsNumber };
+        run(userStatus, saveQuota, '正在保存用户额度…', async () => {
+          const data = await request(userPath(id), { method: 'PUT', body });
+          if (id === user.id) loadPersonal();
+          return `已保存 ${id} 的每日额度（生图 ${data.imageDaily} 张、视频 ${data.videoDaily} 次）。`;
+        });
+      });
+      resetLimits.addEventListener('click', () => {
+        if (!userFields.userId.reportValidity()) return;
+        const id = userFields.userId.value;
+        run(userStatus, resetLimits, '', async () => {
+          if (!await confirmAction({ title: '恢复默认额度', description: `用户 ${id} 将改为跟随全局默认额度。`, label: '确认恢复' }) || !current()) return '';
+          userStatus.textContent = '正在恢复默认额度…';
+          await request(userPath(id), { method: 'DELETE' });
+          if (current() && id === user.id) loadPersonal();
+          return `已将 ${id} 恢复为跟随全局默认额度。`;
+        });
+      });
+
+      const schedulerForm = query('[data-access-scheduler]');
+      const schedulerFields = schedulerForm.elements;
+      const saveScheduler = schedulerForm.querySelector('[type="submit"]');
+      const schedulerStatus = schedulerForm.querySelector('[role="status"]');
+      const refreshScheduler = query('[data-access-scheduler-refresh]');
+      const showScheduler = ({ total, perUser }) => {
+        schedulerFields.total.value = total;
+        schedulerFields.perUser.value = perUser;
+        schedulerFields.total.disabled = schedulerFields.perUser.disabled = saveScheduler.disabled = false;
+      };
+      const loadScheduler = () => run(schedulerStatus, refreshScheduler, '正在读取并发设置…', async () => {
+        const data = await request(schedulerPath);
+        if (current()) showScheduler(data);
+        return '并发设置已读取。';
+      });
+      refreshScheduler.addEventListener('click', loadScheduler);
+      schedulerForm.addEventListener('submit', event => {
+        event.preventDefault();
+        const body = { total: schedulerFields.total.valueAsNumber, perUser: schedulerFields.perUser.valueAsNumber };
+        run(schedulerStatus, saveScheduler, '正在保存并发设置…', async () => {
+          const data = await request(schedulerPath, { method: 'PUT', body });
+          if (current()) showScheduler(data);
+          return '并发设置已保存。';
+        });
+      });
+
+      const adminPending = query('[data-access-admin-pending]');
+      const adminStatus = query('[data-access-admin-status]');
+      const refreshAdmin = query('[data-access-admin-refresh]');
+      let pending = [];
+      const showPending = () => { adminPending.innerHTML = accessJobList(pending, '暂无待对账预占。', true); };
+      const loadPending = () => run(adminStatus, refreshAdmin, '正在读取待对账预占…', async () => {
+        const data = await request(adminAccessPath);
+        if (current()) { pending = data.pending; showPending(); }
+        return '待对账预占已更新。';
+      });
+      refreshAdmin.addEventListener('click', loadPending);
+      adminPending.addEventListener('click', event => {
+        const button = event.target.closest('[data-release-index]');
+        if (!button) return;
+        const { userId, jobId } = pending[Number(button.dataset.releaseIndex)];
+        run(adminStatus, button, '', async () => {
+          if (!await confirmAction({ title: '释放额度预占', description: `确认任务 ${jobId} 已停止且没有结果？释放后该任务的预占额度将返还。`, label: '确认释放' }) || !current()) return '';
+          adminStatus.textContent = '正在释放预占…';
+          await request(`${adminAccessPath}/release`, { method: 'POST', body: { userId, jobId } });
+          if (current()) {
+            const restoreFocus = document.activeElement === button;
+            pending = pending.filter(job => job.userId !== userId || job.jobId !== jobId);
+            showPending();
+            if (restoreFocus) refreshAdmin.focus();
+            if (userId === user.id) loadPersonal();
+          }
+          return '预占额度已释放。';
+        });
+      });
+      dialog.showModal();
+      loadDefaults();
+      loadScheduler();
+      loadPending();
+    } else {
+      dialog.showModal();
+    }
+    loadPersonal();
+  }
+
+  const sourceKinds = [{ kind: 'image', label: '图片来源' }, { kind: 'video', label: '视频来源' }];
+  const adapterLabel = type => type === 'muse' ? 'Muse' : 'OpenAI 兼容';
+  // 常用比例用下拉多选；时长只填最短和最长秒数。
+  const ratioPresets = ['1:1', '16:9', '9:16', '4:3', '3:4'];
+  const chosen = (list, value) => (Array.isArray(list) ? list : []).includes(value);
+  // 预设之外的历史比例继续显示并保持选中，避免编辑保存时被静默丢弃。
+  const ratioValues = selected => [...ratioPresets, ...(Array.isArray(selected) ? selected : []).filter(value => !ratioPresets.includes(value))];
+  const selectedRatios = selected => ratioValues(selected).filter(value => chosen(selected, value));
+  const ratioPicker = selected => {
+    const values = ratioValues(selected), picked = selectedRatios(selected);
+    const summary = picked.length ? picked.join('、') : '请选择比例';
+    return `<div class="ratio-select" data-ratio-select data-ratio-summary-text="${escape(summary)}">
+      <button type="button" class="ratio-select-toggle" data-ratio-toggle aria-expanded="false" aria-label="可选比例：${escape(summary)}" aria-haspopup="true">
+        <span data-ratio-summary>${escape(summary)}</span><span class="ratio-select-arrow" aria-hidden="true">${svgIcon('chevron-down')}</span>
+      </button>
+      <div class="ratio-select-menu" data-ratio-menu hidden role="group" aria-label="可选比例">${values.map(value =>
+        `<label class="ratio-select-option"><input type="checkbox" data-preset="ratio" value="${escape(value)}" ${chosen(selected, value) ? 'checked' : ''}>${escape(value)}</label>`).join('')}</div>
+    </div>`;
+  };
+  const durationRange = (min, max) => `<div class="duration-range">
+    <label class="generation-model-field">最短时长（秒）<input data-field="minDuration" type="number" min="1" max="60" step="1" required value="${escape(min ?? 5)}"></label>
+    <label class="generation-model-field">最长时长（秒）<input data-field="maxDuration" type="number" min="1" max="60" step="1" required value="${escape(max ?? 5)}"></label>
+  </div>`;
+
+  function sourceRow(source) {
+    const enabledModels = source.models.filter(model => model.enabled);
+    const defaultModel = source.models.find(model => model.id === source.defaultModel);
+    const modelText = source.models.length ? `启用 ${enabledModels.length} / ${source.models.length} 个模型` : '尚未读取模型';
+    return `<li class="source-row" data-source-id="${escape(source.id)}">
+      <div class="source-row-main">
+        <strong>${escape(source.name)}</strong>
+        <span class="source-chip">${adapterLabel(source.type)}</span>
+        <span class="source-chip ${source.enabled ? 'on' : 'off'}">${source.enabled ? '已启用' : '已停用'}</span>
+        ${source.hasApiKey ? '' : '<span class="source-chip warn">缺少密钥</span>'}
+      </div>
+      <p class="source-row-meta">${escape(source.baseUrl)}</p>
+      <p class="source-row-meta">${modelText}${defaultModel ? ` · 默认 ${escape(defaultModel.name)}` : ''}</p>
+      <div class="source-row-actions"><button type="button" class="button soft" data-source-edit>编辑</button></div>
+    </li>`;
+  }
+
+  function defaultModelOptions(models, selected) {
+    const enabled = models.filter(item => item.enabled);
+    if (!enabled.length) return '<option value="">暂无启用模型</option>';
+    const activeId = enabled.some(item => item.id === selected) ? selected : enabled[0].id;
+    return enabled.map(item => `<option value="${escape(item.id)}" ${item.id === activeId ? 'selected' : ''}>${escape(item.name || item.id)}</option>`).join('');
+  }
+
+  function sourceEditor(source, kind) {
+    return `<form class="source-card" data-source-id="${escape(source.id || '')}" data-source-kind="${kind}">
+      <div class="source-editor-head">
+        <h3>${source.id ? '编辑来源' : '新增来源'}</h3>
+        <span class="source-chip">${kind === 'image' ? '图片' : '视频'}</span>
+      </div>
+      <div class="access-fields">
+        <label class="field">来源名称<input name="name" required maxlength="50" value="${escape(source.name || '')}"></label>
+        <label class="field">适配器<select name="type"><option value="openai" ${source.type === 'openai' ? 'selected' : ''}>OpenAI 兼容</option><option value="muse" ${source.type === 'muse' ? 'selected' : ''}>Muse</option></select></label>
+      </div>
+      <label class="field">API Base URL<input name="baseUrl" type="url" required value="${escape(source.baseUrl || '')}" placeholder="${kind === 'image' ? 'http://127.0.0.1:38650/v1' : 'http://127.0.0.1:18610/v1'}"></label>
+      <label class="field">API Key<input name="apiKey" type="password" autocomplete="new-password" placeholder="${source.hasApiKey ? '已配置 · 留空保留原密钥' : '输入 Key 或 Bearer Key'}"></label>
+      <div class="access-actions">
+        <label class="generation-check"><input name="clearKey" type="checkbox">清除已保存的密钥</label>
+        <label class="generation-check"><input name="enabled" type="checkbox" ${source.enabled ? 'checked' : ''}>启用此来源</label>
+      </div>
+      <div class="access-actions">
+        <button type="button" class="button soft" data-source-test>测试连接并读取模型</button>
+        ${source.id ? '<button type="button" class="button soft" data-source-remove>删除来源</button>' : ''}
+      </div>
+      <div class="generation-models" data-source-models>
+        ${source.models.map((item, index) => `<div class="generation-model" data-model-index="${index}">
+          <label class="generation-check"><input type="checkbox" data-field="enabled" ${item.enabled ? 'checked' : ''}><span title="${escape(item.id)}">${escape(item.id)}</span></label>
+          <label class="generation-model-field">别称<input data-field="name" maxlength="40" value="${escape(item.name || item.id.slice(0, 40))}"></label>
+          <label class="generation-model-field">模型分类<input data-field="category" maxlength="30" value="${escape(item.category || (kind === 'image' ? 'GPT Image' : 'Muse Video'))}"></label>
+          ${kind === 'image' ? `<label class="generation-model-field">最少张数<input data-field="minCount" type="number" min="1" max="4" value="${item.minCount ?? 1}"></label>
+          <label class="generation-model-field">最多张数<input data-field="maxCount" type="number" min="1" max="4" value="${item.maxCount ?? 4}"></label>
+          <div class="generation-model-field">可选比例${ratioPicker(item.ratios ?? Object.keys(imageRatios))}</div>
+          <label class="generation-check"><input type="checkbox" data-field="customSize" ${item.customSize ?? true ? 'checked' : ''}>支持自定义尺寸</label>` : durationRange(item.minDuration, item.maxDuration) + `
+          <div class="generation-model-field">可选比例${ratioPicker(item.ratios ?? ['16:9', '9:16', '1:1', '4:3', '3:4'])}</div>`}
+          <label class="generation-check"><input type="checkbox" data-field="references" ${item.references ?? true ? 'checked' : ''}>支持参考图</label>
+          <label class="generation-model-field">最多参考图<input data-field="maxReferences" type="number" min="0" max="20" value="${item.maxReferences ?? 4}"></label>
+        </div>`).join('') || `<p class="generation-help">测试连接后选择要启用的模型。</p>`}
+      </div>
+      <label class="field">默认模型<select name="defaultModel">${defaultModelOptions(source.models, source.defaultModel)}</select></label>
+      <p class="access-feedback" role="status"></p>
+      <div class="source-editor-actions">
+        <button type="button" class="button soft" data-source-cancel>取消</button>
+        <button type="submit" class="button dark">保存来源</button>
+      </div>
+    </form>`;
+  }
+
   async function openSettings() {
     if (session().user?.role !== 'admin') return;
     const epoch = session().epoch;
-    let settings;
-    try { settings = await request(imageConfigPath); }
-    catch (error) { toast(error.message); return; }
-    if (session().epoch !== epoch) return;
-    dialog.innerHTML = `<form class="mini-form generation-form"><button type="button" class="icon-button close" data-close="generation-settings" aria-label="关闭生图服务设置">×</button><p class="eyebrow">IMAGE SERVICE</p><h2 id="generation-settings-title">生图服务</h2><p class="generation-help">由管理员统一配置，登录用户共用。模型列表可能包含不能生图的模型，请只启用已确认的图片模型。别称显示在创作台的模型选择里，模型分类决定生成结果归入灵感库的哪个模型分组。</p><label class="field">API Base URL<input name="baseUrl" type="url" required value="${escape(settings.baseUrl)}" placeholder="http://127.0.0.1:38650/v1"></label><label class="field">API Key<input name="apiKey" type="password" autocomplete="new-password" placeholder="${settings.hasApiKey ? '已配置；留空保留原密钥' : '输入 Key 或 Bearer Key'}"></label><label class="generation-check"><input name="clearKey" type="checkbox">清除已保存的密钥</label><button type="button" class="button soft" id="generation-test">测试连接并读取模型</button><div class="field"><span>已启用的模型</span><div id="generation-models" class="generation-models"></div></div><div class="generation-manual"><label class="field">手动添加模型 ID<input id="generation-model-id" maxlength="200" placeholder="精确的接口模型 ID"></label><button type="button" class="button soft" id="generation-add-model">添加</button></div><label class="field">默认模型<select name="defaultModel"></select></label><p id="generation-settings-status" role="status" aria-live="polite"></p><div class="mini-form-actions"><button type="button" class="button soft" data-close="generation-settings">取消</button><button type="submit" class="button dark">保存配置</button></div></form>`;
-    const form = dialog.querySelector('form'), status = form.querySelector('[role="status"]');
-    const models = new Map(settings.models.map(model => [model.id, model]));
-    const enabled = new Set(settings.models.map(model => model.id));
-    let preferred = settings.defaultModel;
-    const isCurrent = () => form.isConnected && session().epoch === epoch;
-    // 模型分类必须与灵感库的模型筛选一致，生成结果才能落到对应分组。
-    const categoryOptions = () => {
-      const list = (document.querySelector('.model-group[data-categories]')?.dataset.categories || '').split(',').map(item => item.trim()).filter(Boolean);
-      return list.length ? list : ['GPT Image'];
-    };
-    function renderModels() {
-      const options = categoryOptions();
-      form.querySelector('#generation-models').innerHTML = [...models.values()].map(model => {
-        const categories = options.includes(model.category) ? options : [model.category, ...options];
-        return `<div class="generation-model"><label class="generation-check"><input type="checkbox" value="${escape(model.id)}" ${enabled.has(model.id) ? 'checked' : ''}><span title="${escape(model.id)}">${escape(model.id)}</span></label><label class="generation-model-field">别称<input data-model-alias="${escape(model.id)}" maxlength="40" value="${escape(model.name)}"></label><label class="generation-model-field">模型分类<select data-model-category="${escape(model.id)}">${categories.map(category => `<option value="${escape(category)}" ${category === model.category ? 'selected' : ''}>${escape(category)}</option>`).join('')}</select></label></div>`;
-      }).join('') || '<span class="generation-help">读取列表或手动添加一个模型。</span>';
-      const select = form.elements.defaultModel;
-      const selected = [...models.values()].filter(model => enabled.has(model.id));
-      if (!enabled.has(preferred)) preferred = selected[0]?.id || '';
-      select.innerHTML = selected.map(model => `<option value="${escape(model.id)}" title="${escape(model.id)}">${escape(model.name)}</option>`).join('') || '<option value="">暂无启用模型</option>';
-      select.value = preferred;
-    }
-    function candidate() { return { baseUrl: form.elements.baseUrl.value.trim(), apiKey: form.elements.apiKey.value, clearKey: form.elements.clearKey.checked }; }
-    renderModels();
-    const modelList = form.querySelector('#generation-models');
-    modelList.addEventListener('change', event => {
-      const target = event.target;
-      if (target.matches('input[type="checkbox"]')) {
-        if (target.checked) enabled.add(target.value); else enabled.delete(target.value);
-        preferred = form.elements.defaultModel.value; renderModels(); return;
-      }
-      const model = models.get(target.dataset.modelCategory);
-      if (model) model.category = target.value;
-    });
-    modelList.addEventListener('input', event => {
-      const model = models.get(event.target.dataset.modelAlias);
-      if (model) model.name = event.target.value;
-    });
-    form.elements.defaultModel.addEventListener('change', () => { preferred = form.elements.defaultModel.value; });
-    form.querySelector('#generation-add-model').addEventListener('click', () => {
-      const input = form.querySelector('#generation-model-id'), id = input.value.trim();
-      if (!id) { input.focus(); return; }
-      models.set(id, { id, name: id.slice(0, 40), category: 'GPT Image' }); enabled.add(id); input.value = ''; renderModels();
-    });
-    async function busy(action) {
-      form.querySelectorAll('button,input,select').forEach(control => { control.disabled = true; });
-      status.textContent = '正在连接服务…';
-      try { await action(); }
-      catch (error) { if (isCurrent()) status.textContent = error.message; }
-      finally { if (isCurrent()) form.querySelectorAll('button,input,select').forEach(control => { control.disabled = false; }); }
-    }
-    form.querySelector('#generation-test').addEventListener('click', () => busy(async () => {
-      const result = await request(imageModelsPath, { method: 'POST', body: candidate() });
-      if (!isCurrent()) return;
-      for (const model of result.models) if (!models.has(model.id)) models.set(model.id, model);
-      renderModels(); status.textContent = `连接成功，读取到 ${result.models.length} 个模型。请选择可生图模型后保存。`;
-    }));
-    form.addEventListener('submit', event => {
-      event.preventDefault();
-      busy(async () => {
-        const result = await request(imageConfigPath, { method: 'PUT', body: { ...candidate(), models: [...models.values()].filter(model => enabled.has(model.id)), defaultModel: form.elements.defaultModel.value } });
-        if (!isCurrent()) return;
-        form.elements.apiKey.value = ''; form.elements.clearKey.checked = false;
-        form.elements.apiKey.placeholder = result.hasApiKey ? '已配置；留空保留原密钥' : '输入 Key 或 Bearer Key';
-        status.textContent = result.available ? '配置已保存，重新打开创作窗口即可使用。' : '配置已保存；填写密钥并启用模型后可生成。';
-      });
-    });
-    dialog.showModal();
-  }
-  async function openLocalSettings(museImage = false) {
-    if (session().user?.role !== 'admin') return;
-    const epoch = session().epoch;
-    const configPath = museImage ? imageConfigPath : videoConfigPath;
-    const testPath = museImage ? imageModelsPath : '/api/admin/video-generation-test';
-    const title = museImage ? 'Muse 生图' : '视频服务';
-    const keyHint = '所填回环服务的 API Key';
-    let settings;
-    try {
-      const result = await request(configPath);
-      settings = museImage ? result.muse : result;
-    }
-    catch (error) { toast(error.message); return; }
-    if (session().epoch !== epoch || dialog.open) return;
-    dialog.innerHTML = `<form class="mini-form generation-form">
-      <button type="button" class="icon-button close" data-close="generation-settings" aria-label="关闭${title}设置">×</button>
-      <h2 id="generation-settings-title">${title}</h2>
-      <label class="field">API Base URL<input name="baseUrl" type="url" required value="${escape(settings.baseUrl)}"></label>
-      <label class="field">API Key<input name="apiKey" type="password" autocomplete="new-password" placeholder="${settings.hasApiKey ? '已配置 · 留空保留原密钥' : keyHint}"></label>
-      <label class="generation-check"><input name="clearKey" type="checkbox">清除已保存的密钥</label>
-      <label class="generation-check"><input name="enabled" type="checkbox" ${settings.enabled ? 'checked' : ''}>为登录用户启用${museImage ? 'Muse 生图' : '视频生成'}</label>
-      <button type="button" class="button soft" data-test-service>测试连接</button>
-      <p role="status"></p>
-      <div class="mini-form-actions"><button type="button" class="button soft" data-close="generation-settings">关闭</button><button type="submit" class="button dark">保存配置</button></div>
-    </form>`;
-    const form = dialog.querySelector('form'), status = form.querySelector('[role="status"]');
-    const fields = form.elements, test = form.querySelector('[data-test-service]'), save = form.querySelector('[type="submit"]');
-    async function submit(verify) {
-      if (!form.reportValidity()) return;
-      const body = { baseUrl: fields.baseUrl.value, apiKey: fields.apiKey.value, clearKey: fields.clearKey.checked, enabled: fields.enabled.checked };
-      test.disabled = save.disabled = true;
-      status.textContent = verify ? '正在测试连接…' : '正在保存配置…';
-      try {
-        const result = await request(verify ? testPath : configPath, { method: verify ? 'POST' : 'PUT', body: museImage ? { muse: body } : body });
-        if (session().epoch !== epoch || !form.isConnected) return;
-        if (!verify) {
-          fields.apiKey.value = '';
-          fields.clearKey.checked = false;
-          fields.apiKey.placeholder = (museImage ? result.muse : result).hasApiKey ? '已配置 · 留空保留原密钥' : keyHint;
+    if (dialog.open) return;
+    const hasCached = sourcesCache.epoch === epoch && Array.isArray(sourcesCache.data);
+    dialog.innerHTML = `<div class="mini-form generation-form">
+      <button type="button" class="icon-button close" data-close="generation-settings" aria-label="关闭生成来源管理">${svgIcon('x')}</button>
+      <h2 id="generation-settings-title">生成来源</h2>
+      <p class="generation-help">每个来源保存自己的地址、密钥和模型能力。同名模型可以来自不同厂家，创作台按「来源 · 模型」区分。密钥只保存在服务端，留空表示保留原密钥。</p>
+      <p class="access-feedback" role="status" data-source-status></p>
+      <div data-source-view></div>
+      <div class="mini-form-actions"><button type="button" class="button soft" data-close="generation-settings">关闭</button></div>
+    </div>`;
+    const panel = dialog.firstElementChild;
+    const isCurrent = () => panel.isConnected && session().epoch === epoch;
+    const view = panel.querySelector('[data-source-view]');
+    const listStatus = panel.querySelector('[data-source-status]');
+    let list = hasCached ? sourcesCache.data : [];
+    let activeSourceId = '';
+    const renderList = (message = '', focusId = '', originRect = null) => {
+      view.innerHTML = sourceKinds.map(({ kind, label }) => {
+        const items = list.filter(source => source.kind === kind);
+        return `<section class="access-section" aria-labelledby="source-${kind}-title">
+          <div class="access-actions"><h3 id="source-${kind}-title">${label}</h3><button type="button" class="button soft" data-source-add="${kind}">新增来源</button></div>
+          ${items.length ? `<ul class="source-list">${items.map(sourceRow).join('')}</ul>` : '<p class="generation-help">暂无来源，点击「新增来源」开始配置。</p>'}
+        </section>`;
+      }).join('');
+      listStatus.textContent = message;
+      dialog.scrollTop = 0;
+      const targetId = focusId || activeSourceId;
+      activeSourceId = '';
+      if (originRect && originRect.width > 0) {
+        const matchRow = targetId ? view.querySelector(`.source-row[data-source-id="${CSS.escape(targetId)}"]`) : null;
+        if (reduceMotion.matches) {
+          view.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 150, easing: 'ease-out' });
+        } else {
+          const duration = motionDur(220);
+          if (matchRow) {
+            const last = matchRow.getBoundingClientRect();
+            if (last.width > 0 && last.height > 0) {
+              const dx = originRect.left - last.left, dy = originRect.top - last.top;
+              const sx = Math.max(0.65, Math.min(1.25, originRect.width / last.width));
+              const sy = Math.max(0.65, Math.min(1.5, originRect.height / last.height));
+              matchRow.animate([
+                { transformOrigin: '0 0', transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})` },
+                { transformOrigin: '0 0', transform: 'none' }
+              ], { duration, easing: EASE_OUT });
+            }
+          } else {
+            view.animate([{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }], { duration, easing: EASE_OUT });
+          }
         }
-        status.textContent = verify ? `连接成功，已找到 ${museImage ? 'Muse Image' : 'Muse Video'}。` : `${title}配置已保存。`;
-      } catch (error) {
-        if (session().epoch === epoch && form.isConnected) status.textContent = error.message;
-      } finally { test.disabled = save.disabled = false; }
-    }
-    test.addEventListener('click', () => submit(true));
-    form.addEventListener('submit', event => { event.preventDefault(); void submit(false); });
+      }
+      const focus = focusId && view.querySelector(`[data-source-id="${CSS.escape(focusId)}"] [data-source-edit]`);
+      if (focus) focus.focus();
+    };
+    const showEditor = (source, kind, originEl = null) => {
+      const originRect = originEl?.isConnected ? originEl.getBoundingClientRect() : null;
+      activeSourceId = source.id || '';
+      view.innerHTML = sourceEditor(source, kind);
+      listStatus.textContent = '';
+      dialog.scrollTop = 0;
+      const card = view.querySelector('.source-card');
+      if (card && originRect && originRect.width > 0) {
+        if (reduceMotion.matches) {
+          card.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 150, easing: 'ease-out' });
+        } else {
+          const last = card.getBoundingClientRect();
+          if (last.width > 0 && last.height > 0) {
+            const duration = motionDur(220);
+            const dy = Math.max(-24, Math.min(24, originRect.top - last.top));
+            card.animate([
+              { transformOrigin: '50% 0', transform: `translateY(${dy}px) scale(.97)`, opacity: 0.2 },
+              { transformOrigin: '50% 0', transform: 'none', opacity: 1 }
+            ], { duration, easing: EASE_OUT });
+          }
+        }
+      }
+      view.querySelector('input[name="name"]')?.focus({ preventScroll: true });
+    };
+    let cardBusy = false;
+    const setCardBusy = (card, busy) => {
+      cardBusy = busy;
+      for (const control of card.querySelectorAll('[data-source-test],[data-source-remove],[type="submit"]')) control.disabled = busy;
+    };
+    const syncDefaultSelect = card => {
+      const select = card.querySelector('select[name="defaultModel"]');
+      if (!select) return;
+      const body = readCard(card);
+      select.innerHTML = defaultModelOptions(body.models, body.defaultModel);
+    };
+    const reload = async () => {
+      list = await fetchSources({ force: true });
+      invalidateConfig();
+      prefetchConfig();
+      onSourcesChanged?.();
+    };
+    const bindRatioHighlight = menu => {
+      if (!menu || menu.dataset.highlightBound === '1') return;
+      menu.dataset.highlightBound = '1';
+      menu.classList.add('menu-panel', 'has-highlight');
+      const pill = document.createElement('span');
+      pill.className = 'menu-highlight';
+      pill.setAttribute('aria-hidden', 'true');
+      menu.prepend(pill);
+      let lastBox = null;
+      const move = opt => {
+        const mRect = menu.getBoundingClientRect(), oRect = opt.getBoundingClientRect();
+        const y = oRect.top - mRect.top + menu.scrollTop, h = oRect.height;
+        pill.getAnimations?.().forEach(a => a.cancel());
+        pill.style.height = `${h}px`;
+        pill.style.transform = `translateY(${y}px)`;
+        pill.style.opacity = '1';
+        if (lastBox && !reduceMotion.matches && Math.abs(lastBox.y - y) > 0.5) {
+          pill.animate([{ transform: `translateY(${lastBox.y}px)` }, { transform: `translateY(${y}px)` }], { duration: motionDur(220), easing: EASE_CONT });
+        }
+        lastBox = { y, h };
+      };
+      menu.addEventListener('pointerover', e => { const opt = e.target.closest('.ratio-select-option'); if (opt && menu.contains(opt)) move(opt); });
+      menu.addEventListener('focusin', e => { const opt = e.target.closest('.ratio-select-option'); if (opt && menu.contains(opt)) move(opt); });
+      menu.addEventListener('pointerleave', () => { pill.style.opacity = '0'; lastBox = null; });
+    };
+    // 比例下拉：点击按钮展开，点选项多选，点外部或按 Esc 收起。
+    const closeRatioMenus = except => {
+      for (const select of panel.querySelectorAll('[data-ratio-select]')) {
+        if (select === except) continue;
+        const menu = select.querySelector('[data-ratio-menu]');
+        select.querySelector('[data-ratio-toggle]').setAttribute('aria-expanded', 'false');
+        select.querySelector('[data-ratio-summary]').textContent = select.dataset.ratioSummaryText || '';
+        if (!menu || menu.hidden || menu.dataset.closing === '1') continue;
+        menu.dataset.closing = '1';
+        menu.getAnimations?.().forEach(a => a.cancel());
+        const anim = menu.animate(
+          reduceMotion.matches ? [{ opacity: 1 }, { opacity: 0 }] : [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(-4px) scale(.96)' }],
+          { duration: motionDur(150), easing: EASE_OUT, fill: 'forwards' }
+        );
+        const finish = () => { if (menu.dataset.closing === '1') { delete menu.dataset.closing; menu.getAnimations?.().forEach(a => a.cancel()); menu.hidden = true; } };
+        anim.onfinish = finish;
+        anim.oncancel = finish;
+      }
+    };
+    const syncRatioSummary = select => {
+      const picked = [...select.querySelectorAll('[data-preset="ratio"]:checked')].map(input => input.value);
+      const summary = picked.length ? picked.join('、') : '请选择比例';
+      select.dataset.ratioSummaryText = summary;
+      select.querySelector('[data-ratio-summary]').hidden = false;
+      select.querySelector('[data-ratio-summary]').textContent = summary;
+      select.querySelector('[data-ratio-toggle]').setAttribute('aria-label', '可选比例：' + summary);
+    };
+    const readCard = card => {
+      const kind = card.dataset.sourceKind;
+      const fields = card.elements;
+      const models = [...card.querySelectorAll('[data-model-index]')].map(row => {
+        const value = field => row.querySelector(`[data-field="${field}"]`);
+        const picked = preset => [...row.querySelectorAll(`[data-preset="${preset}"]:checked`)].map(input => input.value);
+        const base = { id: row.querySelector('span[title]').title, enabled: value('enabled').checked, name: value('name').value.trim(),
+          category: value('category').value.trim(), references: value('references').checked,
+          maxReferences: Number(value('maxReferences').value) };
+        if (kind === 'image') return { ...base, minCount: Number(value('minCount').value), maxCount: Number(value('maxCount').value),
+          ratios: picked('ratio'), customSize: value('customSize').checked };
+        return { ...base, ratios: picked('ratio'), minDuration: Number(value('minDuration').value), maxDuration: Number(value('maxDuration').value) };
+      });
+      return { id: card.dataset.sourceId || undefined, kind, name: fields.name.value.trim(), type: fields.type.value,
+        baseUrl: fields.baseUrl.value.trim(), apiKey: fields.apiKey.value, clearKey: fields.clearKey.checked,
+        enabled: fields.enabled.checked, models, defaultModel: fields.defaultModel.value };
+    };
+    panel.addEventListener('click', async event => {
+      const ratioToggle = event.target.closest('[data-ratio-toggle]');
+      const ratioSelect = event.target.closest('[data-ratio-select]');
+      if (!ratioSelect) closeRatioMenus();
+      closeRatioMenus(ratioSelect);
+      if (ratioToggle) {
+        const menu = ratioSelect.querySelector('[data-ratio-menu]');
+        const open = menu.hidden || menu.dataset.closing === '1';
+        if (open) {
+          delete menu.dataset.closing;
+          menu.hidden = false;
+          bindRatioHighlight(menu);
+          menu.getAnimations?.().forEach(a => a.cancel());
+          const duration = motionDur(180);
+          menu.animate(
+            reduceMotion.matches ? [{ opacity: 0 }, { opacity: 1 }] : [{ opacity: 0, transform: 'translateY(-4px) scale(.97)' }, { opacity: 1, transform: 'none' }],
+            { duration, easing: EASE_OUT }
+          );
+          ratioToggle.setAttribute('aria-expanded', 'true');
+        } else {
+          closeRatioMenus();
+        }
+        return;
+      }
+      const add = event.target.closest('[data-source-add]');
+      if (add) {
+        showEditor({ id: '', name: '', type: 'openai', baseUrl: '', enabled: false, models: [] }, add.dataset.sourceAdd, add);
+        return;
+      }
+      const edit = event.target.closest('[data-source-edit]');
+      if (edit) {
+        const row = edit.closest('[data-source-id]');
+        const source = list.find(item => item.id === row.dataset.sourceId);
+        if (source) showEditor(source, source.kind, row);
+        return;
+      }
+      const card = event.target.closest('.source-card');
+      if (!card) return;
+      const status = card.querySelector('[role="status"]');
+      if (event.target.closest('[data-source-cancel]')) { if (!cardBusy) renderList('', activeSourceId, card.getBoundingClientRect()); return; }
+      const action = event.target.closest('[data-source-test],[data-source-remove]');
+      if (!action || cardBusy) return;
+      const body = readCard(card);
+      if (action.dataset.sourceTest !== undefined) {
+        status.textContent = '正在测试连接…';
+        setCardBusy(card, true);
+        try {
+          const result = await request(sourceTestPath, { method: 'POST', body: { ...body, apiKey: body.apiKey || undefined } });
+          if (!isCurrent()) return;
+          const known = new Map(body.models.map(model => [model.id, model]));
+          const merged = result.models.map(model => ({ ...model, ...(known.get(model.id) || {}), enabled: known.get(model.id)?.enabled ?? true }));
+          const host = card.querySelector('[data-source-models]');
+          const temp = document.createElement('div');
+          temp.innerHTML = sourceEditor({ ...body, models: merged }, body.kind).trim();
+          host.replaceWith(temp.firstElementChild.querySelector('[data-source-models]'));
+          const select = card.querySelector('select[name="defaultModel"]');
+          select.innerHTML = defaultModelOptions(merged, body.defaultModel);
+          status.textContent = `连接成功，读取到 ${result.models.length} 个模型。`;
+        } catch (error) { if (isCurrent()) status.textContent = error.message; }
+        finally { if (card.isConnected) setCardBusy(card, false); }
+        return;
+      }
+      setCardBusy(card, true);
+      try {
+        if (!await confirmAction({ title: '删除生成来源', description: `确认删除来源「${body.name}」？停用全部模型且没有活动任务后才能删除。`, label: '确认删除' })) return;
+        status.textContent = '正在删除来源…';
+        await request(`${sourcesPath}/${encodeURIComponent(body.id)}`, { method: 'DELETE', body: { confirm: true } });
+        if (!isCurrent()) return;
+        await reload();
+        if (isCurrent()) renderList(`已删除来源「${body.name}」。`);
+      } catch (error) { if (isCurrent()) status.textContent = error.message; }
+      finally { if (card.isConnected) setCardBusy(card, false); }
+    });
+    panel.addEventListener('change', event => {
+      const select = event.target.closest('[data-ratio-select]');
+      if (select && event.target.matches('[data-preset="ratio"]')) syncRatioSummary(select);
+      const card = event.target.closest('.source-card');
+      if (!card) return;
+      if (event.target.matches('[data-field="references"]') && event.target.checked) {
+        const maxRefs = event.target.closest('[data-model-index]')?.querySelector('[data-field="maxReferences"]');
+        if (maxRefs && Number(maxRefs.value) === 0) maxRefs.value = '4';
+      }
+      if (event.target.matches('[data-field="enabled"],[data-field="name"]')) syncDefaultSelect(card);
+    });
+    panel.addEventListener('input', event => {
+      if (event.target.matches('[data-field="name"]')) {
+        const card = event.target.closest('.source-card');
+        if (card) syncDefaultSelect(card);
+      }
+    });
+    panel.addEventListener('keydown', event => {
+      if (event.key !== 'Escape') return;
+      const select = event.target.closest('[data-ratio-select]');
+      const menu = select?.querySelector('[data-ratio-menu]');
+      if (!select || !menu || (menu.hidden && menu.dataset.closing !== '1')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeRatioMenus();
+      select.querySelector('[data-ratio-toggle]')?.focus();
+    });
+    panel.addEventListener('submit', async event => {
+      const card = event.target.closest('.source-card');
+      if (!card) return;
+      event.preventDefault();
+      if (cardBusy || !card.reportValidity()) return;
+      const body = readCard(card);
+      const status = card.querySelector('[role="status"]');
+      status.textContent = '正在保存来源…';
+      setCardBusy(card, true);
+      try {
+        const result = await request(body.id ? `${sourcesPath}/${encodeURIComponent(body.id)}` : sourcesPath, { method: body.id ? 'PUT' : 'POST', body });
+        if (!isCurrent()) return;
+        await reload();
+        if (isCurrent()) renderList(`已保存来源「${body.name}」。`, result.source.id, card.getBoundingClientRect());
+      } catch (error) { if (isCurrent()) status.textContent = error.message; }
+      finally { if (card.isConnected) setCardBusy(card, false); }
+    });
+    if (hasCached) renderList();
+    else view.innerHTML = '<p class="page-loading">正在读取生成来源…</p>';
     dialog.showModal();
+    try {
+      const snapshotBefore = hasCached ? JSON.stringify(list) : '';
+      const latest = await fetchSources({ force: hasCached });
+      if (!isCurrent()) return;
+      if (!view.querySelector('.source-card')) {
+        if (!hasCached || JSON.stringify(latest) !== snapshotBefore) {
+          list = latest;
+          renderList();
+        }
+      } else {
+        list = latest;
+      }
+    } catch (error) {
+      if (!isCurrent()) return;
+      if (!hasCached) listStatus.textContent = error.message;
+    }
   }
-  async function attachCreator({ draft, getCreative, references, changed }) {
+
+  async function attachCreator({ draft, getCreative, references, changed, limits }) {
     const form = document.querySelector('#creative-form');
     const modelSelect = form.querySelector('#creative-model'), ratio = form.querySelector('#creative-ratio');
     const button = form.querySelector('#generate-button'), status = form.querySelector('.generation-status');
@@ -152,14 +749,11 @@ export function createGenerationUI({ request, session, escape, toast, completed,
     const prompt = form.querySelector('#creative-prompt'), negative = form.querySelector('.creative-advanced');
     const description = form.closest('.creator-layout').querySelector('.creator-heading p:last-child');
     const draftRatios = ratio.innerHTML;
-    let videoRatio = videoRatios.includes(draft.ratio) && draft.type === 'video' ? draft.ratio : '16:9';
-    modelSelect.closest('.field').insertAdjacentHTML('afterend', `<label class="field" hidden>目标时长<select id="creative-duration">${videoDurations.map(seconds => `<option value="${seconds}">${seconds} 秒</option>`).join('')}</select></label>`);
+    let videoRatio = draft.ratio && draft.type === 'video' ? draft.ratio : '16:9';
+    modelSelect.closest('.field').insertAdjacentHTML('afterend', '<label class="field" hidden>目标时长<select id="creative-duration"></select></label>');
     const duration = form.querySelector('#creative-duration');
-    duration.value = videoDurations.includes(draft.requestedDuration) ? draft.requestedDuration : 5;
-    ratio.addEventListener('change', () => { if (type.value === 'video' && videoRatios.includes(ratio.value)) videoRatio = ratio.value; });
+    ratio.addEventListener('change', () => { if (type.value === 'video') videoRatio = ratio.value; });
     status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
-    modelSelect.closest('.field').insertAdjacentHTML('afterend', '<label class="field">模型分类<select id="creative-model-category"></select></label>');
-    const categorySelect = form.querySelector('#creative-model-category');
     const presets = Object.entries(imageRatios);
     const savedSize = [draft.width, draft.height];
     const fallbackSize = Object.hasOwn(imageRatios, draft.ratio) ? imageRatios[draft.ratio] : imageRatios['1:1'];
@@ -177,7 +771,6 @@ export function createGenerationUI({ request, session, escape, toast, completed,
       const custom = imageRatio.value === 'custom';
       const image = type.value === 'image';
       form.querySelector('.generation-custom-size').hidden = !custom;
-      categorySelect.closest('.field').hidden = !image;
       for (const input of dimensions.querySelectorAll('input')) { input.required = custom && image; input.disabled = !custom || !image; }
       if (!image) return;
       if (!custom) {
@@ -196,48 +789,68 @@ export function createGenerationUI({ request, session, escape, toast, completed,
     syncSize();
     dimensions.addEventListener('input', () => { syncSize(); changed(); });
     const epoch = session().epoch, userId = session().user?.id;
-    let config = null, configError = '', error = '', videoError = '', loading = !!userId;
-    let previousVideoControls = false;
+    const cachedConfig = userId && configCache.epoch === epoch ? configCache.data : null;
+    let config = cachedConfig, configError = '', error = '', videoError = '', loading = !!userId && !cachedConfig;
+    let previousVideoRatioKey = '', previousImageRatioKey = '', previousCountKey = '';
     const current = () => form.isConnected && session().epoch === epoch;
-    const selectedModel = () => config?.models.find(model => model.id === modelSelect.value);
-    let categoryInitialized = false;
-    const categoryOptions = () => {
-      const options = new Set(['GPT Image']);
-      for (const model of config?.models || []) if (model.category) options.add(model.category);
-      return [...options];
-    };
-    function fillCategories(selected) {
-      const options = categoryOptions();
-      categorySelect.innerHTML = options.map(option => `<option value="${escape(option)}">${escape(option)}</option>`).join('');
-      categorySelect.value = options.includes(selected) ? selected : 'GPT Image';
-    }
-    // 生成结果归入所选模型分类，默认跟随管理员为该模型配置的分类。
-    function syncCategory() {
-      const model = selectedModel();
-      fillCategories(categoryInitialized || model?.maxCount === 1 ? model?.category : draft.modelCategory || model?.category);
-      categoryInitialized = true;
+    const modelsFor = kind => kind === 'video' ? (config?.videoModels || []) : (config?.models || []);
+    const selectedModel = () => modelsFor(type.value).find(model => model.id === modelSelect.value);
+    function syncImageRatioOptions(model) {
+      const allowed = model?.ratios?.length ? model.ratios : presets.map(([value]) => value);
+      const allowCustom = !model || model.customSize !== false;
+      const nextKey = `${allowed.join(',')}|${allowCustom}`;
+      if (nextKey === previousImageRatioKey) return;
+      previousImageRatioKey = nextKey;
+      const prevValue = imageRatio.value;
+      const allowedOptions = presets.filter(([value]) => allowed.includes(value))
+        .map(([value, [, , label]]) => `<option value="${escape(value)}">${escape(value)} · ${label}</option>`).join('');
+      imageRatio.innerHTML = allowedOptions + (allowCustom ? '<option value="custom">自定义尺寸</option>' : '');
+      const keep = (prevValue === 'custom' && allowCustom) || allowed.includes(prevValue);
+      imageRatio.value = keep ? prevValue : (allowed[0] || (allowCustom ? 'custom' : ''));
+      syncSize();
     }
     function render() {
       if (!current()) return;
       const image = type.value === 'image';
-      const videoEnabled = !image && !!config?.videoAvailable;
-      const museImage = image && selectedModel()?.maxCount === 1;
+      const model = selectedModel();
+      const videoEnabled = !image && !!config?.videoAvailable && !!model;
+      // 参考图上限跟随所选模型的后台配置；模型未知时不设上限，由服务端最终校验。
+      if (!model) delete form.dataset.maxReferences;
+      else form.dataset.maxReferences = String(model.references ? model.maxReferences : 0);
+      limits?.();
       const busy = running.has(userId);
       dimensions.hidden = !image; ratio.closest('.field').hidden = image;
       countField.hidden = videoEnabled;
-      count.disabled = museImage;
-      if (museImage) count.value = '1';
-      categorySelect.disabled = museImage;
-      ratioHelp.textContent = museImage ? 'Muse 按所选比例构图，实际像素尺寸以成图为准。' : '可用比例和生成数量由所选模型决定。';
+      count.disabled = false;
+      if (image) syncImageRatioOptions(model);
+      if (model) {
+        const nextCountKey = `${model.minCount}-${model.maxCount}`;
+        if (nextCountKey !== previousCountKey) {
+          previousCountKey = nextCountKey;
+          const prevCount = Number(count.value);
+          const counts = [];
+          for (let value = model.minCount; value <= model.maxCount; value++) counts.push(value);
+          count.innerHTML = counts.map(value => `<option value="${value}">${value}</option>`).join('');
+          count.value = String(counts.includes(prevCount) ? prevCount : model.minCount);
+        }
+      } else {
+        previousCountKey = '';
+      }
+      ratioHelp.textContent = model
+        ? `来源「${model.sourceName}」· ${model.references ? `最多 ${model.maxReferences} 张参考图` : '不支持参考图'}${model.customSize ? ' · 支持自定义尺寸' : ' · 仅支持所列比例'}。`
+        : '请选择可用模型。';
       duration.closest('.field').hidden = !videoEnabled;
       negative.hidden = videoEnabled;
       prompt.maxLength = videoEnabled ? 2000 : 8000;
       form.querySelector('#creative-length').textContent = prompt.value.length + ' / ' + prompt.maxLength;
       description.textContent = image ? '描述你的画面，生成图片并保存到私有记录。' : videoEnabled ? '描述你的画面，生成视频并保存到私有记录。' : '保存视频提示词和参考图。';
-      if (videoEnabled !== previousVideoControls) {
-        ratio.innerHTML = videoEnabled ? videoRatios.map(value => `<option>${value}</option>`).join('') : draftRatios;
+      const nextVideoRatioKey = videoEnabled && model ? `${model.id}:${(model.ratios || []).join(',')}` : '';
+      if (nextVideoRatioKey !== previousVideoRatioKey) {
+        const allowed = videoEnabled && model ? model.ratios : null;
+        ratio.innerHTML = allowed ? allowed.map(value => `<option value="${escape(value)}">${escape(value)}</option>`).join('') : draftRatios;
+        if (allowed && !allowed.includes(videoRatio)) videoRatio = allowed[0];
         if (image) syncSize();
-        previousVideoControls = videoEnabled;
+        previousVideoRatioKey = nextVideoRatioKey;
       }
       if (videoEnabled) ratio.value = videoRatio;
       status.classList.toggle('has-error', !!(configError || (image ? error : videoError)));
@@ -258,22 +871,35 @@ export function createGenerationUI({ request, session, escape, toast, completed,
         const settings = document.createElement('button'); settings.type = 'button'; settings.className = 'generation-settings-link'; settings.textContent = '配置生图服务'; settings.addEventListener('click', openSettings); status.appendChild(settings);
       }
     }
-    function fillModels() {
-      if (type.value === 'video') {
-        if (config?.videoAvailable) modelSelect.innerHTML = '<option value="muse-video">Muse Video</option>';
-        return;
-      }
+    function fillModels({ preserveCurrent = false } = {}) {
       if (!config) return;
-      if (!config.models.length) return;
-      modelSelect.innerHTML = config.models.map(model => `<option value="${escape(model.id)}" data-model-id="${escape(model.id)}">${escape(model.name)}</option>`).join('') || '<option value="">暂无可用模型</option>';
-      modelSelect.value = config.models.some(model => model.id === draft.modelId) ? draft.modelId : config.defaultModel;
-      syncCategory();
+      const currentModel = preserveCurrent ? modelSelect.value : '';
+      const currentDuration = preserveCurrent ? duration.value : undefined;
+      const list = modelsFor(type.value);
+      const preferred = type.value === 'video' ? config.videoDefaultModel : config.defaultModel;
+      const options = list.map(model => `<option value="${escape(model.id)}" data-model-id="${escape(model.id)}">${escape(model.name)} · ${escape(model.sourceName)}</option>`).join('');
+      modelSelect.innerHTML = options || '<option value="">暂无可用模型</option>';
+      const keepCurrent = currentModel && list.some(model => model.id === currentModel);
+      const saved = list.find(model => model.id === draft.modelId);
+      modelSelect.value = keepCurrent ? currentModel : saved ? saved.id : (list.some(model => model.id === preferred) ? preferred : (list[0]?.id || ''));
+      if (type.value === 'video') fillDurations(currentDuration ?? draft.requestedDuration);
+    }
+    // 目标时长完全由所选模型的后台配置决定，切换模型时同步重建选项。
+    function fillDurations(preferred) {
+      const model = selectedModel();
+      const options = model?.durations?.length ? model.durations : Array.from(
+        { length: (model?.maxDuration ?? 0) - (model?.minDuration ?? 0) + 1 },
+        (_, index) => (model?.minDuration ?? 0) + index).filter(seconds => seconds > 0);
+      const wanted = Number(preferred ?? duration.value);
+      duration.innerHTML = options.map(seconds => `<option value="${seconds}">${seconds} 秒</option>`).join('');
+      duration.value = String(options.includes(wanted) ? wanted : (options[0] ?? ''));
     }
     type.addEventListener('change', () => { videoError = ''; fillModels(); syncSize(); render(); });
-    modelSelect.addEventListener('change', () => { if (type.value === 'image') { syncCategory(); render(); } });
+    modelSelect.addEventListener('change', () => { if (type.value === 'video') fillDurations(); render(); });
     refreshCreator = render;
+    if (config) fillModels();
     render();
-    let lastVideoRequest, lastMuseRequest;
+    let lastVideoRequest, lastImageRequest;
     button.addEventListener('click', async () => {
       if (!userId) { login(); return; }
       if (running.has(userId) || !form.reportValidity()) return;
@@ -281,9 +907,16 @@ export function createGenerationUI({ request, session, escape, toast, completed,
       if (!data.prompt) { status.textContent = '先写下一段提示词。'; return; }
       const referenceSnapshot = references().slice();
       const video = data.type === 'video';
-      const museImage = !video && selectedModel()?.maxCount === 1;
+      const model = selectedModel();
       if (video && (!config?.videoAvailable || data.prompt.length > 2000)) {
         videoError = '视频生成需要已启用的服务，提示词最多 2,000 字符。'; render(); return;
+      }
+      if (!model) { const message = '请先选择可用的生成模型。'; if (video) videoError = message; else error = message; render(); return; }
+      const maxRefs = model.references ? model.maxReferences : 0;
+      if (referenceSnapshot.length > maxRefs) {
+        const message = maxRefs > 0 ? `当前模型最多支持 ${maxRefs} 张参考图，请先移除多余参考图。` : '当前模型不支持参考图，请先移除参考图。';
+        if (video) videoError = message; else error = message;
+        render(); return;
       }
       running.add(userId); error = ''; videoError = ''; render();
       // Capture local Files before closing the creator revokes its preview URLs.
@@ -302,35 +935,45 @@ export function createGenerationUI({ request, session, escape, toast, completed,
         let metadata = data, requestId = crypto.randomUUID();
         if (video) {
           if (files.reduce((total, file) => total + file.size, 0) > 28 * 1024 ** 2) throw new Error('视频参考图合计不能超过 28 MiB。');
-          metadata = { title: data.title, prompt: data.prompt, category: data.category, ratio: data.ratio, duration: data.requestedDuration };
+          metadata = { title: data.title, prompt: data.prompt, category: data.category, ratio: data.ratio, duration: data.requestedDuration, modelId: model.id };
           const fingerprint = JSON.stringify([metadata, referenceSnapshot.map(ref => ref.url)]);
           if (lastVideoRequest?.fingerprint === fingerprint) requestId = lastVideoRequest.requestId;
           else lastVideoRequest = { fingerprint, requestId };
-        } else if (museImage) {
+        } else {
+          metadata = { ...data, modelId: model.id, count: Number(count.value) };
           const fingerprint = JSON.stringify([metadata, referenceSnapshot.map(ref => ref.url)]);
-          if (lastMuseRequest?.fingerprint === fingerprint) requestId = lastMuseRequest.requestId;
-          else lastMuseRequest = { fingerprint, requestId };
+          if (lastImageRequest?.fingerprint === fingerprint) requestId = lastImageRequest.requestId;
+          else lastImageRequest = { fingerprint, requestId };
         }
         payload.set('metadata', JSON.stringify({ ...metadata, requestId }));
         for (const file of files) payload.append('files', file);
         const response = await fetch(video ? '/api/video-jobs' : '/api/generations', { method: 'POST', body: payload });
         const contentType = response.headers.get('content-type') || '';
         let result = contentType.includes('application/json') ? await response.json().catch(() => null) : null;
-        if (!response.ok) throw new Error(result?.error || `生成失败（HTTP ${response.status}），请稍后再试。`);
+        if (!response.ok) {
+          if (response.status < 500) {
+            if (video) lastVideoRequest = null; else lastImageRequest = null;
+          }
+          throw new Error(result?.error || `生成失败（HTTP ${response.status}），请稍后再试。`);
+        }
         if (!result) throw new Error('生成服务返回了无法识别的结果，请稍后再试。');
         while (!video && result.job && session().epoch === epoch) {
           if (result.job.status === 'failed') {
-            lastMuseRequest = null;
-            throw new Error(result.job.error || 'Muse 生图失败。');
+            lastImageRequest = null;
+            throw new Error(result.job.error || '生图失败。');
+          }
+          if (result.job.status === 'submission_unknown') {
+            lastImageRequest = null;
+            throw new Error(result.job.error || '提交结果待确认，请先在生成记录核对，避免重复生成。');
           }
           await new Promise(resolve => setTimeout(resolve, 3000));
           if (session().epoch !== epoch) return;
-          result = await request(`/api/generations/muse/${requestId}`, { signal: AbortSignal.timeout(15000) });
+          result = await request(`/api/generation-tasks/${requestId}`, { signal: AbortSignal.timeout(15000) });
         }
         if (session().epoch !== epoch) return;
         const show = form.isConnected && document.querySelector('#creator').open;
         if (video) { lastVideoRequest = null; videoAccepted(result.job, show); }
-        else { lastMuseRequest = null; completed(result.generation, show); }
+        else { lastImageRequest = null; completed(result.generation, show); }
       } catch (failure) {
         if (session().epoch === epoch) {
           const message = failure.message || '生成请求中断，请先检查生成记录，避免重复生成。';
@@ -339,8 +982,28 @@ export function createGenerationUI({ request, session, escape, toast, completed,
         }
       } finally { running.delete(userId); refreshCreator?.(); }
     });
-    if (userId) await request('/api/generation/config').then(result => { config = result; if (current()) fillModels(); })
-      .catch(failure => { configError = failure.message; }).finally(() => { loading = false; render(); });
+    if (userId) {
+      const catalogueSnapshot = data => data ? JSON.stringify({
+        available: data.available, models: data.models, defaultModel: data.defaultModel,
+        videoAvailable: data.videoAvailable, videoModels: data.videoModels, videoDefaultModel: data.videoDefaultModel
+      }) : '';
+      const prevJson = catalogueSnapshot(cachedConfig);
+      void fetchConfig({ force: Boolean(cachedConfig) }).then(result => {
+        if (!current()) return;
+        const nextJson = catalogueSnapshot(result);
+        config = result;
+        if (!cachedConfig || nextJson !== prevJson) {
+          fillModels({ preserveCurrent: Boolean(cachedConfig) });
+          loading = false;
+          render();
+        }
+      }).catch(failure => {
+        if (!current() || cachedConfig) return;
+        configError = failure.message;
+        loading = false;
+        render();
+      });
+    }
   }
-  return { openSettings, openVideoSettings: () => openLocalSettings(), openMuseImageSettings: () => openLocalSettings(true), attachCreator };
+  return { openAccess, openSettings, openVideoSettings: openSettings, openMuseImageSettings: openSettings, attachCreator, prefetchConfig, prefetchSources, invalidateConfig, invalidateSources };
 }

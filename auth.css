@@ -1,13 +1,18 @@
 /* A quiet welcome card connects discovery with the user's own account. */
 #auth{width:min(480px,calc(100vw - 32px));max-width:none;max-height:calc(100dvh - 32px);padding:0;border:1px solid #e5e7eb;border-radius:24px;background:#fff;color:#1b1b1b;overflow:auto;box-shadow:0 24px 90px #11182726}
-#auth::backdrop{background:#18202c66;backdrop-filter:blur(4px)}
-#auth .auth-layout{padding:24px;display:flex;flex-direction:column;gap:18px;position:relative;max-width:none}
+#auth::backdrop{background:rgba(18,20,28,.44)}
+#auth .auth-layout{padding:24px;display:flex;flex-direction:column;gap:18px;position:relative;max-width:none;overflow:hidden}
+#auth .auth-step-stage{position:relative;min-width:0}
+#auth .auth-step-pane{display:flex;flex-direction:column;gap:18px;will-change:transform,opacity}
+#auth #creator-social-wrap{will-change:transform,opacity}
 #auth .auth-topline{display:flex;align-items:center;justify-content:space-between;min-height:32px}
 #auth .auth-wordmark{font-size:15px;font-weight:650;letter-spacing:-.5px}.auth-wordmark>span{color:#5965c9}
-#auth .auth-close{width:32px;height:32px;display:grid;place-items:center;border-radius:50%;background:#f4f5f7;color:#4b5563}
-#auth .auth-close svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.8}
-#auth .auth-close:hover{background:#e9ebef}
-#auth .auth-back{padding:6px 0;color:#4b5563;font-size:13px}
+#auth .auth-close{width:34px;height:34px;display:grid;place-items:center;border-radius:50%;background:#f2f3f7;color:#3c4456}
+#auth .auth-close svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.75}
+#auth .auth-close:hover{background:#e5e7f0;color:#1b1b1b}
+#auth .auth-back{display:inline-flex;align-items:center;gap:5px;padding:6px 4px;border-radius:8px;color:#4b5563;font-size:13px;font-weight:500}
+#auth .auth-back:hover{color:#1b1b1b;background:#f2f3f7}
+#auth .auth-back svg{width:15px;height:15px}
 #auth .auth-welcome{padding:20px;border-radius:16px;background:radial-gradient(ellipse at 92% 0%,#e8e5fa 0%,transparent 65%),linear-gradient(120deg,#f3f5fc,#fcfaf8);position:relative}
 #auth .auth-brand-mark{width:32px;height:32px;fill:none;stroke:#5965c9;stroke-width:1.4;margin-bottom:10px}
 #auth .auth-welcome h2{font-size:25px;font-weight:650;line-height:1.25;letter-spacing:-.7px;margin:0}

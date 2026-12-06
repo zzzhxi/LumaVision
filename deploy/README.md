@@ -29,6 +29,10 @@ sudo sh deploy/install-muse2api.sh
 
 安装脚本使用固定的 [muse2api 1.6.12 发行提交](https://github.com/czg86389-hub/muse2api/commit/f7f5be5fce4d4e3a4f7240a09ac95c02ed60ff46)，校验源码包 SHA-256，将引擎和独立 venv 安装到 `/opt/lumavision/upstream/muse2api`。安装后，启动 `lumavision.service` 会同时启动独立的 [lumavision-muse2api.service](lumavision-muse2api.service)。服务账号为 `lumavision-muse2api`，API 监听 `127.0.0.1:18610`，Chromium CDP 使用回环端口 `19210`，引擎并发为 1。Nginx 只代理 Node。脚本发现端口已被其他服务占用时会退出。
 
+2 vCPU、约 2 GiB 内存的服务器先保持引擎和 LumaVision 总并发均为 1。只有实测两个并发任务的 Chromium、FFmpeg、内存和磁盘占用稳定后，才把 LumaVision「额度与并发管理」的总并发调到 2，并同步调整引擎 `MUSE2API_CONCURRENCY`。不同 Muse 账号才能真实并行，同一账号仍串行；账号不足时任务等待，不要用放大配置绕过账号限制。
+
+站点不提供对外 `/v1` 接口。Nginx 只需代理应用页面和 `/api/`，媒体下载继续由应用鉴权并支持 Range；共享域名子路径的改写规则保持不变。
+
 引擎 Key、登录态、任务、浏览器配置及媒体保存在私有 `/var/lib/lumavision-muse2api`，备份时保留整个目录。首次安装将生成 Key，保存到该目录权限为 `0600` 的 `.env`。通过 SSH 本地转发访问引擎管理页，命令中的用户和主机使用实际值。
 
 ```sh

@@ -621,6 +621,7 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
         return adminUser(user);
       });
     },
+    async withAuthLock(operation){return serial(operation);},
     publicUser,profileUser,adminUser
   };
 }

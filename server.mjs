@@ -1,13 +1,17 @@
 import { createServer } from 'node:http';
-import { stat } from 'node:fs/promises';
+import { stat, readFile } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
-import { createBrotliCompress, createGzip, constants as zlibConstants } from 'node:zlib';
-import { resolve, extname, isAbsolute, sep } from 'node:path';
+import { createBrotliCompress, createGzip, brotliCompress, gzip, constants as zlibConstants } from 'node:zlib';
+import { promisify } from 'node:util';
+import { resolve, extname, isAbsolute, sep, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createStore, HttpError, limits } from './storage.mjs';
 import { createGenerationStore, generatedMediaExtension } from './generations.mjs';
 import { createGenerationService } from './generation-service.mjs';
 import { createVideoGeneration } from './video-generation.mjs';
+import { createApiAccess } from './api-access.mjs';
+import { createGenerationScheduler } from './generation-scheduler.mjs';
+import { createGenerationSources } from './generation-sources.mjs';
 import { museAdminPath, serveMuseAdmin } from './muse-admin.mjs';
 import { queryWorks, workCard } from './work-query.mjs';
 import { readMultipart } from './multipart.mjs';
@@ -42,15 +46,33 @@ function acceptedEncoding(req){
   if(gzip>0)return 'gzip';
   return null;
 }
+const brotliAsync=promisify(brotliCompress);
+const gzipAsync=promisify(gzip);
+const staticCache=new Map();
 function compressorFor(encoding){
   return encoding==='br'
-    ? createBrotliCompress({params:{[zlibConstants.BROTLI_PARAM_QUALITY]:5}})
-    : createGzip({level:6});
+    ? createBrotliCompress({params:{[zlibConstants.BROTLI_PARAM_QUALITY]:4}})
+    : createGzip({level:5});
+}
+async function cachedPublicPayload(file,size,mtimeMs,encoding){
+  let entry=staticCache.get(file);
+  if(!entry||entry.size!==size||entry.mtimeMs!==mtimeMs){
+    const raw=await readFile(file);
+    entry={size,mtimeMs,raw,br:null,gzip:null};
+    staticCache.set(file,entry);
+  }
+  if(!encoding)return entry.raw;
+  if(encoding==='br'){
+    if(!entry.br)entry.br=await brotliAsync(entry.raw,{params:{[zlibConstants.BROTLI_PARAM_QUALITY]:5}});
+    return entry.br;
+  }
+  if(!entry.gzip)entry.gzip=await gzipAsync(entry.raw,{level:6});
+  return entry.gzip;
 }
 const json=(res,status,body)=>{
   const payload=JSON.stringify(body);
   const headers={'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Vary':'Accept-Encoding'};
-  const encoding=payload.length>=512?acceptedEncoding(res.req):null;
+  const encoding=payload.length>=1024?acceptedEncoding(res.req):null;
   if(encoding){
     headers['Content-Encoding']=encoding;
     res.writeHead(status,headers);
@@ -86,7 +108,7 @@ function cookieValue(req,name){
   }
   return null;
 }
-function serveFile(req,res,file,size,mtimeMs){
+async function serveFile(req,res,file,size,mtimeMs,{cacheInMemory=false}={}){
   const mime=types[extname(file)]||'application/octet-stream';
   const headers={'Content-Type':mime,'Accept-Ranges':'bytes','Cache-Control':res.getHeader('Cache-Control')||'no-cache','X-Content-Type-Options':'nosniff'};
   const compressible=compressibleType.test(mime);
@@ -109,6 +131,14 @@ function serveFile(req,res,file,size,mtimeMs){
     status=206;headers['Content-Range']=`bytes ${start}-${end}/${size}`;
   }
   const encoding=status===200&&compressible&&size>=1024?acceptedEncoding(req):null;
+  if(cacheInMemory&&status===200&&mtimeMs!==undefined){
+    const payload=await cachedPublicPayload(file,size,mtimeMs,encoding);
+    if(encoding)headers['Content-Encoding']=encoding;
+    headers['Content-Length']=payload.length;
+    res.writeHead(status,headers);
+    res.end(req.method==='HEAD'?undefined:payload);
+    return;
+  }
   if(encoding){
     headers['Content-Encoding']=encoding;
     res.writeHead(status,headers);
@@ -146,11 +176,24 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
     captchaFactory,registrationEmailDomains,seedFirstAdmin:!publicSite
   });
   const generations=createGenerationStore(storageRoot);
-  const generationService=createGenerationService(storageRoot,generations,{fetchImpl:generationFetch,timeoutMs:generationTimeoutMs,musePollMs:museImagePollMs});
-  const videos=createVideoGeneration(storageRoot,generations,{fetchImpl:videoFetch,pollMs:videoPollMs,waitMs:videoWaitMs});
+  const access=createApiAccess(storageRoot,{isActiveUser:async id=>{const user=await auth.userById(id);return user&&!user.disabledAt&&!user.deletedAt?user:null;}});
+  const scheduler=createGenerationScheduler(storageRoot);
+  const sources=createGenerationSources(storageRoot);
+  const generationService=createGenerationService(storageRoot,generations,{fetchImpl:generationFetch,timeoutMs:generationTimeoutMs,musePollMs:museImagePollMs,access,scheduler,sources});
+  const videos=createVideoGeneration(storageRoot,generations,{fetchImpl:videoFetch,pollMs:videoPollMs,waitMs:videoWaitMs,access,scheduler,sources});
   const derivatives=createDerivatives(storageRoot,{ffmpeg});
   let activeUploads=0,uploadBytes=0;
-  await Promise.all([store.ready,auth.ready,generations.ready,derivatives.ready,generationService.ready,videos.ready]);
+  await Promise.all([store.ready,auth.ready,generations.ready,derivatives.ready,sources.ready,generationService.ready,videos.ready,access.ready,scheduler.ready]);
+  for (const job of await access.pending()) {
+    const directory = job.kind === 'video' ? join(storageRoot, 'video-jobs') : join(storageRoot, 'muse-image-jobs');
+    const imageJob = join(storageRoot, 'image-jobs', job.jobId + '.json');
+    const taskJob = join(storageRoot, 'image-tasks', job.jobId + '.json');
+    const exists = await readFile(join(directory, job.jobId + '.json')).then(() => true, error => { if (error.code !== 'ENOENT') throw error; return false; });
+    const legacyImage = job.kind === 'image' && (await readFile(imageJob).then(() => true, error => { if (error.code !== 'ENOENT') throw error; return false; })
+      || await readFile(taskJob).then(() => true, error => { if (error.code !== 'ENOENT') throw error; return false; })
+      || await readFile(join(storageRoot, 'muse-image-job.json')).then(() => true, error => { if (error.code !== 'ENOENT') throw error; return false; }));
+    if (!exists && !legacyImage) await access.release(job.userId, job.kind, job.jobId);
+  }
   const assert=(condition,message,status=400)=>{if(!condition)throw new HttpError(status,message);};
   const sessionUser=async req=>auth.sessionUser(cookieValue(req,SESSION_COOKIE));
   async function withAuthors(works){
@@ -198,10 +241,98 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
       if(path===museAdminPath||path.startsWith(museAdminPath+'/')){
         const actor=await requireAdmin(req);
         if(req.method!=='GET'&&req.method!=='HEAD')sameOrigin(req);
-        await serveMuseAdmin(req,res,{path,connection:generationService.museAdminConnection()||videos.museAdminConnection(),
+        await serveMuseAdmin(req,res,{path,connection:(await generationService.museAdminConnection())||(await videos.museAdminConnection()),
           readBody:body,verifyWrite:()=>auth.assertActiveAdmin(actor.id),sendJson:json,fetchImpl:museAdminFetch});return;
       }
+      if(path==='/api/access'&&req.method==='GET'){
+        const user=await requireUser(req);json(res,200,await access.status(user.id));return;
+      }
+      if(path==='/api/admin/access/defaults'&&req.method==='GET'){
+        const actor=await requireAdmin(req);json(res,200,await access.settings(actor.id));return;
+      }
+      if(path==='/api/admin/access/defaults'&&req.method==='PUT'){
+        sameOrigin(req);const actor=await requireAdmin(req);const input=await readJson(req);
+        await auth.assertActiveAdmin(actor.id);
+        json(res,200,await auth.withAuthLock(()=>access.saveDefaults(actor.id,input)));return;
+      }
+      if(path==='/api/admin/generation-scheduler'&&req.method==='GET'){
+        await requireAdmin(req);json(res,200,scheduler.settings());return;
+      }
+      if(path==='/api/admin/generation-scheduler'&&req.method==='PUT'){
+        sameOrigin(req);const actor=await requireAdmin(req);json(res,200,await scheduler.save(await readJson(req),actor.id,id=>auth.assertActiveAdmin(id)));return;
+      }
+      if(path==='/api/admin/access'&&req.method==='GET'){
+        await requireAdmin(req);json(res,200,{pending:await access.pending()});return;
+      }
+      if(path==='/api/admin/access/release'&&req.method==='POST'){
+        sameOrigin(req);const actor=await requireAdmin(req);const input=await readJson(req);
+        await auth.assertActiveAdmin(actor.id);
+        assert(/^user-[0-9a-f-]{36}$/.test(input.userId||'')&&typeof input.jobId==='string','待对账任务不正确。');
+        json(res,200,await auth.withAuthLock(async()=>{
+          const job=await access.lookupJob(input.userId,input.jobId);
+          assert(job&&job.status==='pending','待对账任务不存在。',404);
+          if(job.kind==='video'){
+            const saved=await readFile(join(storageRoot,'video-jobs',job.jobId+'.json'),'utf8').then(text=>JSON.parse(text),error=>{if(error.code==='ENOENT')return null;throw error;});
+            assert(!saved||saved.status==='failed'||saved.status==='submission_unknown'||saved.status==='deleted','任务仍在处理中，不能释放预占。',409);
+          }else{
+            const muse=await readFile(join(storageRoot,'muse-image-jobs',job.jobId+'.json'),'utf8').then(text=>JSON.parse(text),error=>{if(error.code==='ENOENT')return null;throw error;});
+            assert(!muse||muse.status==='failed'||muse.status==='submission_unknown'||muse.status==='submitting'&&!muse.upstreamId&&muse.error,'Muse 生图任务仍在处理中，不能释放预占。',409);
+            const ordinary=await readFile(join(storageRoot,'image-jobs',job.jobId+'.json'),'utf8').then(()=>true,error=>{if(error.code==='ENOENT')return false;throw error;});
+            assert(!ordinary,'普通生图结果待确认，请先核对生成记录，不能直接释放预占。',409);
+            const task=await readFile(join(storageRoot,'image-tasks',job.jobId+'.json'),'utf8').then(text=>JSON.parse(text),error=>{if(error.code==='ENOENT')return null;throw error;});
+            // 普通生图没有上游幂等保证，待确认结果必须先核对生成记录；仅 Muse 允许人工释放。
+            assert(!task||task.status==='failed'||task.status==='completed'||task.adapter==='muse'&&task.status==='submission_unknown','生图任务仍在处理中或结果待确认，不能释放预占。',409);
+          }
+          return access.release(input.userId,job.kind,input.jobId);
+        }));return;
+      }
+      const adminAccess=/^\/api\/admin\/access\/(user-[0-9a-f-]{36})$/.exec(path);
+      if(adminAccess&&req.method==='GET'){
+        await requireAdmin(req);json(res,200,await access.status(adminAccess[1]));return;
+      }
+      if(adminAccess&&req.method==='PUT'){
+        sameOrigin(req);const actor=await requireAdmin(req);const input=await readJson(req);
+        await auth.assertActiveAdmin(actor.id);
+        json(res,200,await auth.withAuthLock(()=>access.setLimits(actor.id,adminAccess[1],input)));return;
+      }
+      if(adminAccess&&req.method==='DELETE'){
+        sameOrigin(req);const actor=await requireAdmin(req);await auth.assertActiveAdmin(actor.id);
+        json(res,200,await auth.withAuthLock(()=>access.resetLimits(actor.id,adminAccess[1])));return;
+      }
       // ---- 账号与个人资料 ----
+      if(path==='/api/admin/generation-sources'&&req.method==='GET'){
+        await requireAdmin(req);
+        const kind=new URL(req.url,'http://localhost').searchParams.get('kind');
+        assert(!kind||kind==='image'||kind==='video','来源类型不正确。');
+        json(res,200,{sources:await sources.admin(kind||undefined)});return;
+      }
+      if(path==='/api/admin/generation-sources'&&req.method==='POST'){
+        sameOrigin(req);const actor=await requireAdmin(req),input=await readJson(req,65536);
+        await auth.assertActiveAdmin(actor.id);
+        json(res,201,{source:await sources.save(input)});return;
+      }
+      const generationSource=/^\/api\/admin\/generation-sources\/([0-9a-f-]{36})$/.exec(path);
+      if(generationSource&&req.method==='PUT'){
+        sameOrigin(req);const actor=await requireAdmin(req),input=await readJson(req,65536);
+        await auth.assertActiveAdmin(actor.id);
+        json(res,200,{source:await sources.save(input,generationSource[1])});return;
+      }
+      if(generationSource&&req.method==='DELETE'){
+        sameOrigin(req);const actor=await requireAdmin(req),input=await readJson(req,4096);
+        await auth.assertActiveAdmin(actor.id);
+        assert(input.confirm===true,'删除来源需要二次确认。');
+        const source=await sources.get(generationSource[1]);
+        assert(source,'生成来源不存在。',404);
+        if(source.kind==='image')await generationService.removeSource(source.id);
+        else await videos.removeSource(source.id);
+        json(res,200,{deleted:source.id});return;
+      }
+      if(path==='/api/admin/generation-source-test'&&req.method==='POST'){
+        sameOrigin(req);const actor=await requireAdmin(req),input=await readJson(req,65536);
+        await auth.assertActiveAdmin(actor.id);
+        assert(input.kind==='image'||input.kind==='video','来源类型不正确。');
+        json(res,200,input.kind==='image'?await generationService.testSource(input):await videos.testSource(input));return;
+      }
       if(path==='/api/admin/generation-config'&&req.method==='GET'){
         await requireAdmin(req);json(res,200,await generationService.settings(true));return;
       }
@@ -254,7 +385,19 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
         }finally{activeUploads--;uploadBytes-=reserved;await upload?.cleanup();}
       }
       if(path==='/api/generation/config'&&req.method==='GET'){
-        await requireUser(req);json(res,200,{...(await generationService.settings()),videoAvailable:videos.settings().available});return;
+        const user=await requireUser(req),[image,video]=await Promise.all([generationService.catalogue(),videos.catalogue()]);
+        json(res,200,{...image,videoAvailable:video.available,videoModels:video.models,videoDefaultModel:video.defaultModel,quota:await access.status(user.id)});return;
+      }
+      // 画廊筛选标签只展示后台已配置的模型分类，未配置分类的模型不生成标签。
+      if(path==='/api/generation/categories'&&req.method==='GET'){
+        const [image,video]=await Promise.all([generationService.catalogue(),videos.catalogue()]);
+        const collect=list=>[...new Set(list.map(model=>String(model.category||'').trim()).filter(Boolean))];
+        json(res,200,{image:collect(image.models||[]),video:collect(video.models||[])});return;
+      }
+      const generationTask=/^\/api\/generation-tasks\/([0-9a-f-]{36})$/.exec(path);
+      if(generationTask&&req.method==='GET'){
+        const user=await requireUser(req),result=await generationService.taskStatus(generationTask[1],user);
+        json(res,result.job&&result.job.status!=='failed'?202:200,result);return;
       }
       const museImageJob=/^\/api\/generations\/muse\/([0-9a-f-]{36})$/.exec(path);
       if(museImageJob&&req.method==='GET'){
@@ -467,7 +610,7 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
           assert(indexes.length>0||existing?.generationMediaIds?.some(id=>metadata.media.some(item=>item?.existing===id)),'投稿需要保留创作台生成的结果。');
           if(record.type==='video')metadata.model=record.model;
           generation={id:record.id,indexes,modelId:record.modelId};
-        }else if(existing?.modelId==='muse-video'&&existing.generationId&&Array.isArray(metadata?.media)&&
+        }else if(existing?.generationId&&Array.isArray(metadata?.media)&&
           existing.generationMediaIds?.some(id=>metadata.media.some(item=>item?.existing===id))){
           const record=await generations.get(existing.generationId);
           if(record?.type==='video')metadata.model=record.model;
@@ -526,7 +669,7 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
       if(!file.startsWith(root+sep)||(!publicFiles.has(path)&&!/^\/assets\/[\w-]+\.(jpg|png|webp|svg)$/.test(path)))throw new HttpError(404,'Not found');
       // 示例素材内容固定，可以短期缓存；前端脚本与样式保持 no-cache，避免部署后前后端不一致。
       if(path.startsWith('/assets/'))res.setHeader('Cache-Control','public, max-age=604800');
-      const info=await stat(file);if(!info.isFile())throw new HttpError(404,'Not found');serveFile(req,res,file,info.size);
+      const info=await stat(file);if(!info.isFile())throw new HttpError(404,'Not found');await serveFile(req,res,file,info.size,info.mtimeMs,{cacheInMemory:publicFiles.has(path)});
     }catch(error){
       if(res.headersSent||res.destroyed){res.destroy();return;}
       const status=error.status||(error.code==='ENOENT'?404:['EMFILE','ENFILE','EIO','EBUSY'].includes(error.code)?503:500);
@@ -536,7 +679,7 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
     }
   });
   server.requestTimeout=300000;
-  server.on('listening',()=>{videos.start();generationService.start();});
+  server.on('listening',()=>{videos.start();void generationService.start();});
   server.on('close',()=>{generationService.close();videos.close();store.close();generations.close();derivatives.close();});
   return {server,store,auth,generations,metrics};
 }

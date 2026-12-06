@@ -210,3 +210,48 @@ test('an injected disk read error fails index rebuilds and media authorization w
   }finally{fsPromises.readFile=read;syncBuiltinESMExports();index.close();}
   assert.equal((await fetch(env.url+work.media[0].url)).status,200);
 });
+
+test('app.js declares every module-level binding it assigns',async()=>{
+  const source=await readFile(new URL('../app.js',import.meta.url),'utf8');
+  const declared=new Set();
+  for(const match of source.matchAll(/(?:^|\s)(?:let|const|var)\s+([^;=]+?)(?:=|;)/g)){
+    for(const name of match[1].matchAll(/([A-Za-z_$][\w$]*)\s*(?:,|$)/g))declared.add(name[1]);
+    for(const name of match[1].matchAll(/([A-Za-z_$][\w$]*)\s*=/g))declared.add(name[1]);
+  }
+  for(const match of source.matchAll(/function\s+([A-Za-z_$][\w$]*)/g))declared.add(match[1]);
+  for(const match of source.matchAll(/(?:const|let)\s*\{([^}]*)\}/g)){
+    for(const name of match[1].matchAll(/([A-Za-z_$][\w$]*)/g))declared.add(name[1]);
+  }
+  // 只检查缩进顶层的赋值：函数体内的局部变量由 JS 引擎在运行时校验。
+  const undeclared=[];
+  for(const [index,line] of source.split('\n').entries()){
+    const match=/^([A-Za-z_$][\w$]*)\s*=(?!=)/.exec(line);
+    if(match&&!declared.has(match[1]))undeclared.push(`${match[1]}@${index+1}`);
+  }
+  assert.deepEqual(undeclared,[],`app.js 顶层存在未声明赋值：${undeclared.join(', ')}`);
+});
+
+test('static assets send ETag, Last-Modified, Vary and honor 304 revalidation with no-cache for scripts',async t=>{
+  const env=await setup(t);
+  for(const path of ['/app.js','/styles.css']){
+    const first=await fetch(env.url+path);
+    assert.equal(first.status,200);
+    assert.equal(first.headers.get('cache-control'),'no-cache');
+    assert.equal(first.headers.get('vary'),'Accept-Encoding');
+    const etag=first.headers.get('etag');
+    assert.ok(etag);
+    assert.ok(first.headers.get('last-modified'));
+    const body=await first.text();
+    assert.ok(body.length>100);
+    const second=await fetch(env.url+path,{headers:{'If-None-Match':etag}});
+    assert.equal(second.status,304);
+    assert.equal(second.headers.get('cache-control'),'no-cache');
+    assert.equal(second.headers.get('vary'),'Accept-Encoding');
+  }
+  const asset=await fetch(env.url+'/assets/aurora.jpg');
+  assert.equal(asset.status,200);
+  assert.equal(asset.headers.get('cache-control'),'public, max-age=604800');
+  const assetEtag=asset.headers.get('etag');
+  assert.ok(assetEtag);
+  assert.equal((await fetch(env.url+'/assets/aurora.jpg',{headers:{'If-None-Match':assetEtag}})).status,304);
+});

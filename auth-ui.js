@@ -2,7 +2,13 @@ import { REGISTRATION_EMAIL_DOMAINS, DEFAULT_REGISTRATION_EMAIL_DOMAIN, emailDom
 
 // Verification codes, passwords, and onboarding inputs exist only while this dialog is open.
 export function createAuthDialog({ dialog, request, emailMode, onVerified, onAuthenticated, onDismiss, platforms, escape, icon }) {
-  let step = 'login', busy = false, completed = false, challenge = null, captcha = null, authenticatedUser = null, timer = null, notice = '';
+  let step = 'login', prevStep = null, busy = false, completed = false, challenge = null, captcha = null, authenticatedUser = null, timer = null, notice = '';
+  const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  const mobileMotion = matchMedia('(max-width:650px)');
+  const EASE_CONT = 'cubic-bezier(.32, .72, 0, 1)';
+  const EASE_OUT = 'cubic-bezier(.22, 1, .36, 1)';
+  const stepDepth = { login: 0, register: 1, reset: 1, 'register-verify': 2, 'reset-verify': 2, setup: 3 };
+  const motionDur = mobileMs => reduceMotion.matches ? 150 : (mobileMotion.matches ? mobileMs : Math.round(mobileMs * 0.67));
   let draft;
   const resetDraft = () => {
     draft = { email: '', emailPrefix: '', emailDomain: DEFAULT_REGISTRATION_EMAIL_DOMAIN, code: '', password: '', confirm: '', captcha: '', nickname: '', role: 'personal', social: {}, platform: 'instagram', url: '' };
@@ -106,7 +112,7 @@ export function createAuthDialog({ dialog, request, emailMode, onVerified, onAut
     return `<p class="auth-verified-email">${icon('check')}已验证 ${escape(authenticatedUser.email)}</p><div class="auth-field"><label for="auth-nickname">昵称 <span>选填</span></label><input id="auth-nickname" maxlength="20" autocomplete="nickname" placeholder="你希望大家如何称呼你" value="${escape(draft.nickname)}"></div>${creatorFields()}`;
   }
 
-  function render() {
+  function render({ animate = true } = {}) {
     clearInterval(timer);
     const meta = {
       login: ['欢迎回来', '使用邮箱和密码登录，继续你的灵感收藏。', '登录'],
@@ -117,15 +123,60 @@ export function createAuthDialog({ dialog, request, emailMode, onVerified, onAut
       setup: ['选择你的账号身份', '邮箱已验证，完成设置即可开始使用。', '完成设置']
     }[step];
     const backStep = step === 'register' || step === 'reset' ? 'login' : step === 'register-verify' ? 'register' : step === 'reset-verify' ? 'reset' : null;
+    const stepChanged = Boolean(prevStep && prevStep !== step && dialog.open);
+    const dir = stepChanged ? ((stepDepth[step] ?? 0) >= (stepDepth[prevStep] ?? 0) ? 1 : -1) : 0;
+    const beforeRect = stepChanged ? dialog.getBoundingClientRect() : null;
     dialog.dataset.authStep = step;
-    dialog.innerHTML = `<div class="auth-layout"><div class="auth-topline">${backStep ? `<button type="button" class="auth-back" data-auth-step="${backStep}">← 返回</button>` : '<span class="auth-wordmark">LumaVision<span>.</span></span>'}<button type="button" class="auth-close" aria-label="关闭登录窗口">${icon('x')}</button></div><header class="auth-welcome"><svg class="auth-brand-mark" viewBox="0 0 40 40" aria-hidden="true"><ellipse cx="20" cy="20" rx="9" ry="16" transform="rotate(-35 20 20)"/><ellipse cx="20" cy="20" rx="9" ry="16" transform="rotate(35 20 20)"/></svg><h2 id="auth-title">${meta[0]}</h2><p id="auth-description">${meta[1]}</p></header>
-      <form id="auth-form" novalidate><fieldset class="auth-controls">${notice ? `<p class="auth-notice">${escape(notice)}</p>` : ''}${fieldsForStep()}<p id="auth-error" class="auth-error" role="alert" hidden></p><button type="submit" class="auth-submit">${meta[2]}</button></fieldset></form>
-      ${step === 'login' ? `${emailMode() === 'demo' ? '<p class="auth-demo">本地演示模式：验证码显示在页面上，不会发送邮件。</p>' : emailMode() === 'unavailable' ? '<p class="auth-demo">邮箱发送尚未配置，请联系网站管理员。</p>' : ''}` : ''}</div>`;
+    const toplineLeft = backStep ? `<button type="button" class="auth-back" data-auth-step="${backStep}">${icon('arrow-left')}<span>返回</span></button>` : '<span class="auth-wordmark">LumaVision<span>.</span></span>';
+    const stageHtml = `<div class="auth-step-pane"><form id="auth-form" novalidate><fieldset class="auth-controls">${notice ? `<p class="auth-notice">${escape(notice)}</p>` : ''}${fieldsForStep()}<p id="auth-error" class="auth-error" role="alert" hidden></p><button type="submit" class="auth-submit">${meta[2]}</button></fieldset></form>${step === 'login' ? `${emailMode() === 'demo' ? '<p class="auth-demo">本地演示模式：验证码显示在页面上，不会发送邮件。</p>' : emailMode() === 'unavailable' ? '<p class="auth-demo">邮箱发送尚未配置，请联系网站管理员。</p>' : ''}` : ''}</div>`;
+    let stage = find('.auth-step-stage');
+    if (!stage) {
+      dialog.innerHTML = `<div class="auth-layout"><div class="auth-topline"><span class="auth-topline-left">${toplineLeft}</span><button type="button" class="auth-close" aria-label="关闭登录窗口">${icon('x')}</button></div><header class="auth-welcome"><svg class="auth-brand-mark" viewBox="0 0 40 40" aria-hidden="true"><ellipse cx="20" cy="20" rx="9" ry="16" transform="rotate(-35 20 20)"/><ellipse cx="20" cy="20" rx="9" ry="16" transform="rotate(35 20 20)"/></svg><h2 id="auth-title">${meta[0]}</h2><p id="auth-description">${meta[1]}</p></header><div class="auth-step-stage">${stageHtml}</div></div>`;
+      stage = find('.auth-step-stage');
+    } else {
+      const leftSlot = find('.auth-topline-left');
+      if (leftSlot) leftSlot.innerHTML = toplineLeft;
+      const titleEl = find('#auth-title'), descEl = find('#auth-description');
+      if (titleEl && titleEl.textContent !== meta[0]) {
+        titleEl.textContent = meta[0];
+        if (stepChanged && animate) {
+          titleEl.animate(reduceMotion.matches ? [{ opacity: 0.4 }, { opacity: 1 }] : [{ opacity: 0, transform: `translateX(${dir * 10}px)` }, { opacity: 1, transform: 'none' }], { duration: motionDur(200), easing: EASE_OUT });
+        }
+      }
+      if (descEl && descEl.textContent !== meta[1]) {
+        descEl.textContent = meta[1];
+        if (stepChanged && animate) {
+          descEl.animate(reduceMotion.matches ? [{ opacity: 0.4 }, { opacity: 1 }] : [{ opacity: 0, transform: `translateX(${dir * 8}px)` }, { opacity: 1, transform: 'none' }], { duration: motionDur(210), easing: EASE_OUT });
+        }
+      }
+      stage.innerHTML = stageHtml;
+    }
+    prevStep = step;
+    const pane = stage?.querySelector('.auth-step-pane');
+    if (stepChanged && animate && pane) {
+      const duration = motionDur(220);
+      if (reduceMotion.matches) {
+        pane.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 150, easing: 'ease-out' });
+      } else {
+        pane.animate([
+          { opacity: 0, transform: `translateX(${dir * 18}px)` },
+          { opacity: 1, transform: 'none' }
+        ], { duration, easing: EASE_OUT });
+        if (beforeRect && beforeRect.height > 0) {
+          const afterRect = dialog.getBoundingClientRect();
+          const dy = beforeRect.top - afterRect.top;
+          if (Math.abs(dy) > 1) {
+            dialog.getAnimations?.().forEach(a => a.cancel());
+            dialog.animate([{ transform: `translateY(${dy}px)` }, { transform: 'none' }], { duration, easing: EASE_CONT });
+          }
+        }
+      }
+    }
     find('#auth-form').addEventListener('submit', submit);
     dialog.querySelectorAll('input').forEach(input => input.addEventListener('input', () => input.removeAttribute('aria-invalid')));
     if (step === 'register-verify' || step === 'reset-verify') { updateCountdown(); timer = setInterval(updateCountdown, 1000); }
     const focusTarget = step === 'login' ? (draft.email ? '#auth-password' : '#auth-email') : step === 'setup' ? '#auth-nickname' : step === 'register' ? '#auth-email-prefix' : step === 'reset' ? '#auth-email' : '#auth-code';
-    find(focusTarget).focus();
+    find(focusTarget)?.focus({ preventScroll: true });
   }
 
   async function loadCaptcha() {
@@ -323,12 +374,38 @@ export function createAuthDialog({ dialog, request, emailMode, onVerified, onAut
     if (button?.dataset.removeSocial) { remember(); delete draft.social[button.dataset.removeSocial]; render(); }
   });
   dialog.addEventListener('change', event => {
-    if (event.target.name === 'auth-role') { draft.role = event.target.value; find('#creator-social-wrap').hidden = draft.role !== 'creator'; }
+    if (event.target.name === 'auth-role') {
+      draft.role = event.target.value;
+      const wrap = find('#creator-social-wrap');
+      const submitBtn = find('.auth-submit');
+      if (!wrap) return;
+      const beforeTop = submitBtn ? submitBtn.getBoundingClientRect().top : 0;
+      const show = draft.role === 'creator';
+      wrap.hidden = !show;
+      if (reduceMotion.matches) {
+        if (show) wrap.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 150, easing: 'ease-out' });
+        return;
+      }
+      const duration = motionDur(220);
+      if (show) {
+        wrap.animate([
+          { opacity: 0, transform: 'translateY(-8px)' },
+          { opacity: 1, transform: 'none' }
+        ], { duration, easing: EASE_CONT });
+      }
+      if (submitBtn) {
+        const dy = beforeTop - submitBtn.getBoundingClientRect().top;
+        if (Math.abs(dy) > 1) {
+          submitBtn.animate([{ transform: `translateY(${dy}px)` }, { transform: 'none' }], { duration, easing: EASE_CONT });
+        }
+      }
+    }
   });
   dialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
   dialog.addEventListener('close', () => {
     clearInterval(timer);
     resetDraft();
+    prevStep = null;
     challenge = null;
     captcha = null;
     authenticatedUser = null;
@@ -339,6 +416,7 @@ export function createAuthDialog({ dialog, request, emailMode, onVerified, onAut
   function open(user = null) {
     if (busy || dialog.open) return;
     resetDraft();
+    prevStep = null;
     completed = false;
     challenge = null;
     captcha = null;
@@ -351,9 +429,9 @@ export function createAuthDialog({ dialog, request, emailMode, onVerified, onAut
     } else {
       step = 'login';
     }
-    render();
+    render({ animate: false });
     dialog.showModal();
-    find(step === 'setup' ? '#auth-nickname' : draft.email ? '#auth-password' : '#auth-email').focus();
+    find(step === 'setup' ? '#auth-nickname' : draft.email ? '#auth-password' : '#auth-email')?.focus({ preventScroll: true });
   }
   return { get busy() { return busy; }, open: () => open(), openSetup: user => open(user) };
 }

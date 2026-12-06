@@ -1,0 +1,154 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { join, resolve, sep } from 'node:path';
+import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
+import { createApp } from '../server.mjs';
+import { modelKey } from '../generation-sources.mjs';
+
+const parent = resolve('test-results');
+await mkdir(parent, { recursive: true });
+
+const key = 'offline-video-key';
+const sourcesPath = '/api/admin/generation-sources';
+
+let videoOutcome = 'ok';
+const videoFetch = async url => {
+  if (String(url).endsWith('/videos')) {
+    if (videoOutcome === 'fail400') return Response.json({ error: '上游拒绝' }, { status: 400 });
+    if (videoOutcome === 'unknown500') return Response.json({ error: '上游异常' }, { status: 500 });
+    return Response.json({ id: 'task_access' });
+  }
+  if (String(url).endsWith('/videos/task_access')) return Response.json({ status: 'completed', url: '/v1/media/result.webm' });
+  if (String(url).endsWith('/models')) return Response.json({ data: [{ id: 'muse-video' }] });
+  return new Response(await readFile(new URL('./fixtures/flower.webm', import.meta.url)));
+};
+
+async function setup(t) {
+  videoOutcome = 'ok';
+  const root = await mkdtemp(join(parent, 'generation-access-'));
+  let app = await createApp({ storageRoot: root, videoPollMs: 10, museImagePollMs: 10, videoFetch });
+  const start = async () => { app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening'); };
+  const stop = () => new Promise(done => { app.server.closeAllConnections?.(); app.server.close(done); });
+  await start();
+  t.after(async () => { await stop(); assert.ok(root.startsWith(parent + sep)); await rm(root, { recursive: true, force: true }); });
+  const users = {}, cookies = {};
+  for (const name of ['admin', 'member', 'other']) {
+    users[name] = await app.auth.upsertByEmail(name + '@access.test', { nickname: name });
+    cookies[name] = 'luma_session=' + (await app.auth.createSession(users[name].id)).token;
+  }
+  const base = () => 'http://127.0.0.1:' + app.server.address().port;
+  const http = async (path, { actor = 'admin', method = 'GET', body, key } = {}) => {
+    const form = body instanceof FormData;
+    const response = await fetch(base() + path, { method,
+      headers: { ...(actor ? { cookie: cookies[actor] } : {}), ...(key ? { authorization: 'Bearer ' + key } : {}),
+        ...(body && !form ? { 'content-type': 'application/json' } : {}) },
+      body: body && !form ? JSON.stringify(body) : body });
+    return { status: response.status, body: await response.json() };
+  };
+  const addSource = async () => {
+    const created = await http(sourcesPath, { method: 'POST', body: { name: 'Muse 视频', kind: 'video', type: 'muse',
+      baseUrl: 'http://127.0.0.1:18610/v1', apiKey: key, enabled: true,
+      models: [{ id: 'muse-video', name: 'Muse Video', category: 'Muse Video' }] } });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    return created.body.source;
+  };
+  const submit = (input, actor) => {
+    const form = new FormData();
+    form.set('metadata', JSON.stringify(input));
+    return http('/api/video-jobs', { actor, method: 'POST', body: form });
+  };
+  const metadata = (source, overrides = {}) => ({ requestId: randomUUID(), prompt: '海', ratio: '16:9', duration: 5,
+    category: '自然', modelId: modelKey(source.id, source.models[0].id), ...overrides });
+  return { root, users, http, addSource, submit, metadata, get app() { return app; },
+    async restart() { await stop(); app = await createApp({ storageRoot: root, videoPollMs: 10, museImagePollMs: 10, videoFetch }); await start(); } };
+}
+
+test('个人 Key 已移除，额度由管理员接口设置并可恢复默认', async t => {
+  const env = await setup(t);
+  assert.equal((await env.http('/api/access', { actor: null })).status, 401);
+  assert.equal((await env.http('/api/access', { actor: 'member' })).body.image.limit, 20);
+  assert.equal((await env.http('/api/access/key', { actor: 'member', method: 'POST' })).status, 405);
+  assert.equal((await env.http('/v1/models', { actor: null })).status, 404);
+  assert.equal((await env.http('/api/admin/access/' + env.users.member.id, { actor: 'member', method: 'PUT', body: { imageDaily: 2, videoDaily: 1 } })).status, 403);
+  assert.equal((await env.http('/api/admin/access/' + env.users.member.id, { method: 'PUT', body: { imageDaily: 2, videoDaily: 1 } })).status, 200);
+  assert.deepEqual((await env.http('/api/admin/access/' + env.users.member.id, { method: 'DELETE' })).body.image, { limit: 20, used: 0, reserved: 0, remaining: 20 });
+  const saved = JSON.parse(await readFile(join(env.root, 'api-access.json'), 'utf8'));
+  assert.equal(saved.version, 2);
+  assert.equal(JSON.stringify(saved).includes('keyHash'), false);
+});
+
+test('网站视频使用每日额度，失败释放且待对账可人工释放', async t => {
+  const env = await setup(t);
+  const source = await env.addSource();
+  // 画廊筛选标签只返回后台已配置的模型分类，未配置的模型不产生标签。
+  const categories = await env.http('/api/generation/categories');
+  assert.equal(categories.status, 200);
+  assert.deepEqual(categories.body.video, ['Muse Video']);
+  assert.deepEqual(categories.body.image, []);
+  await env.http('/api/admin/access/' + env.users.member.id, { method: 'PUT', body: { imageDaily: 5, videoDaily: 1 } });
+  const submitted = await env.submit(env.metadata(source), 'member');
+  assert.equal(submitted.status, 202);
+  for (let index = 0; index < 100; index++) {
+    const state = await env.http('/api/access', { actor: 'member' });
+    if (state.body.video.used === 1) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal((await env.http('/api/access', { actor: 'member' })).body.video.used, 1);
+  const limited = await env.submit(env.metadata(source, { prompt: '第二段' }), 'member');
+  assert.equal(limited.status, 429);
+  assert.match(limited.body.error, /额度不足/);
+  await env.http('/api/admin/access/' + env.users.member.id, { method: 'PUT', body: { imageDaily: 5, videoDaily: 2 } });
+  videoOutcome = 'fail400';
+  const failed = await env.submit(env.metadata(source, { prompt: '失败视频' }), 'member');
+  assert.equal(failed.status, 202);
+  for (let index = 0; index < 100; index++) {
+    const job = await env.http('/api/video-jobs/' + failed.body.job.id, { actor: 'member' });
+    if (job.body.job.status === 'failed') break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal((await env.http('/api/access', { actor: 'member' })).body.video.reserved, 0);
+  videoOutcome = 'unknown500';
+  const unknown = await env.submit(env.metadata(source, { prompt: '待确认视频' }), 'member');
+  assert.equal(unknown.status, 202);
+  for (let index = 0; index < 100; index++) {
+    const job = await env.http('/api/video-jobs/' + unknown.body.job.id, { actor: 'member' });
+    if (job.body.job.status === 'submission_unknown') break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal((await env.http('/api/access', { actor: 'member' })).body.video.reserved, 1);
+  assert.equal((await env.http('/api/admin/access/release', { method: 'POST', body: { userId: env.users.member.id, jobId: unknown.body.job.id } })).status, 200);
+  assert.equal((await env.http('/api/access', { actor: 'member' })).body.video.reserved, 0);
+  videoOutcome = 'ok';
+});
+
+test('新引擎视频提交中断后使用相同幂等键续提交，不产生第二个上游任务', async t => {
+  const env = await setup(t);
+  const source = await env.addSource();
+  const input = env.metadata(source);
+  const form = new FormData(); form.set('metadata', JSON.stringify(input));
+  const first = await env.http('/api/video-jobs', { method: 'POST', body: form });
+  assert.equal(first.status, 202);
+  await env.restart();
+  const current = await env.http('/api/video-jobs/' + first.body.job.id);
+  assert.ok(['accepted', 'submitting', 'queued', 'processing', 'saving', 'succeeded'].includes(current.body.job.status), JSON.stringify(current.body));
+  assert.equal((await env.http('/api/video-jobs', { method: 'POST', body: form })).body.job.id, first.body.job.id);
+});
+
+test('总并发为 2 时两个不同用户的任务可同时派发，额度分别结算', async t => {
+  const env = await setup(t);
+  assert.equal((await env.http('/api/admin/generation-scheduler', { method: 'PUT', body: { total: 2, perUser: 1 } })).status, 200);
+  const source = await env.addSource();
+  const [first, second] = await Promise.all([env.submit(env.metadata(source), 'member'), env.submit(env.metadata(source), 'other')]);
+  assert.equal(first.status, 202);
+  assert.equal(second.status, 202);
+  for (let index = 0; index < 100; index++) {
+    const member = await env.http('/api/access', { actor: 'member' });
+    const other = await env.http('/api/access', { actor: 'other' });
+    if (member.body.video.used === 1 && other.body.video.used === 1) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal((await env.http('/api/access', { actor: 'member' })).body.video.used, 1);
+  assert.equal((await env.http('/api/access', { actor: 'other' })).body.video.used, 1);
+});
