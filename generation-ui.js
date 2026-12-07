@@ -353,14 +353,16 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
   // 预设之外的历史比例继续显示并保持选中，避免编辑保存时被静默丢弃。
   const ratioValues = selected => [...ratioPresets, ...(Array.isArray(selected) ? selected : []).filter(value => !ratioPresets.includes(value))];
   const selectedRatios = selected => ratioValues(selected).filter(value => chosen(selected, value));
-  const ratioPicker = selected => {
+  const nativeRatioPopover = 'popover' in HTMLElement.prototype;
+  const ratioPicker = (selected, index) => {
     const values = ratioValues(selected), picked = selectedRatios(selected);
     const summary = picked.length ? picked.join('、') : '请选择比例';
-    return `<div class="ratio-select" data-ratio-select data-ratio-summary-text="${escape(summary)}">
-      <button type="button" class="ratio-select-toggle" data-ratio-toggle aria-expanded="false" aria-label="可选比例：${escape(summary)}" aria-haspopup="true">
+    const id = `source-ratios-${index}`;
+    return `<div class="ratio-select" data-ratio-select>
+      <button type="button" class="ratio-select-toggle" data-ratio-toggle popovertarget="${id}" aria-controls="${id}" aria-expanded="false" aria-label="可选比例：${escape(summary)}">
         <span data-ratio-summary>${escape(summary)}</span><span class="ratio-select-arrow" aria-hidden="true">${svgIcon('chevron-down')}</span>
       </button>
-      <div class="ratio-select-menu" data-ratio-menu hidden role="group" aria-label="可选比例">${values.map(value =>
+      <div class="ratio-select-menu" id="${id}" data-ratio-menu ${nativeRatioPopover ? 'popover="auto"' : 'hidden'} role="group" aria-label="可选比例">${values.map(value =>
         `<label class="ratio-select-option"><input type="checkbox" data-preset="ratio" value="${escape(value)}" ${chosen(selected, value) ? 'checked' : ''}>${escape(value)}</label>`).join('')}</div>
     </div>`;
   };
@@ -372,7 +374,7 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
   function sourceRow(source) {
     const enabledModels = source.models.filter(model => model.enabled);
     const defaultModel = source.models.find(model => model.id === source.defaultModel);
-    const modelText = source.models.length ? `启用 ${enabledModels.length} / ${source.models.length} 个模型` : '尚未读取模型';
+    const modelText = source.models.length ? `启用 ${enabledModels.length} / ${source.models.length} 个模型` : '尚未配置模型';
     return `<li class="source-row" data-source-id="${escape(source.id)}">
       <div class="source-row-main">
         <strong>${escape(source.name)}</strong>
@@ -413,27 +415,47 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
         <button type="button" class="button soft" data-source-test>测试连接并读取模型</button>
         ${source.id ? '<button type="button" class="button soft" data-source-remove>删除来源</button>' : ''}
       </div>
-      <div class="generation-models" data-source-models>
-        ${source.models.map((item, index) => `<div class="generation-model" data-model-index="${index}">
-          <label class="generation-check"><input type="checkbox" data-field="enabled" ${item.enabled ? 'checked' : ''}><span title="${escape(item.id)}">${escape(item.id)}</span></label>
-          <label class="generation-model-field">别称<input data-field="name" maxlength="40" value="${escape(item.name || item.id.slice(0, 40))}"></label>
-          <label class="generation-model-field">模型分类<input data-field="category" maxlength="30" value="${escape(item.category || (kind === 'image' ? 'GPT Image' : 'Muse Video'))}"></label>
-          ${kind === 'image' ? `<label class="generation-model-field">最少张数<input data-field="minCount" type="number" min="1" max="4" value="${item.minCount ?? 1}"></label>
-          <label class="generation-model-field">最多张数<input data-field="maxCount" type="number" min="1" max="4" value="${item.maxCount ?? 4}"></label>
-          <div class="generation-model-field">可选比例${ratioPicker(item.ratios ?? Object.keys(imageRatios))}</div>
-          <label class="generation-check"><input type="checkbox" data-field="customSize" ${item.customSize ?? true ? 'checked' : ''}>支持自定义尺寸</label>` : durationRange(item.minDuration, item.maxDuration) + `
-          <div class="generation-model-field">可选比例${ratioPicker(item.ratios ?? ['16:9', '9:16', '1:1', '4:3', '3:4'])}</div>`}
-          <label class="generation-check"><input type="checkbox" data-field="references" ${item.references ?? true ? 'checked' : ''}>支持参考图</label>
-          <label class="generation-model-field">最多参考图<input data-field="maxReferences" type="number" min="0" max="20" value="${item.maxReferences ?? 4}"></label>
-        </div>`).join('') || `<p class="generation-help">测试连接后选择要启用的模型。</p>`}
-      </div>
+      <p class="access-feedback" role="status" data-source-connection-status></p>
+      <div data-source-picker></div>
+      <div class="generation-models" data-source-models>${sourceModelRows(source.models, kind)}</div>
       <label class="field">默认模型<select name="defaultModel">${defaultModelOptions(source.models, source.defaultModel)}</select></label>
-      <p class="access-feedback" role="status"></p>
+      <p class="access-feedback" role="status" data-source-save-status></p>
       <div class="source-editor-actions">
         <button type="button" class="button soft" data-source-cancel>取消</button>
         <button type="submit" class="button dark">保存来源</button>
       </div>
     </form>`;
+  }
+
+  function sourceModelRows(models, kind) {
+    return models.map((item, index) => `<div class="generation-model" data-model-index="${index}">
+          <label class="generation-check"><input type="checkbox" data-field="enabled" ${item.enabled ? 'checked' : ''}><span title="${escape(item.id)}">${escape(item.id)}</span></label>
+          <label class="generation-model-field">别称<input data-field="name" maxlength="40" value="${escape(item.name || item.id.slice(0, 40))}"></label>
+          <label class="generation-model-field">模型分类<input data-field="category" maxlength="30" value="${escape(item.category || (kind === 'image' ? 'GPT Image' : 'Muse Video'))}"></label>
+          ${kind === 'image' ? `<label class="generation-model-field">最少张数<input data-field="minCount" type="number" min="1" max="4" value="${item.minCount ?? 1}"></label>
+          <label class="generation-model-field">最多张数<input data-field="maxCount" type="number" min="1" max="4" value="${item.maxCount ?? 4}"></label>
+          <div class="generation-model-field">可选比例${ratioPicker(item.ratios ?? Object.keys(imageRatios), index)}</div>
+          <label class="generation-check"><input type="checkbox" data-field="customSize" ${item.customSize ?? true ? 'checked' : ''}>支持自定义尺寸</label>` : durationRange(item.minDuration, item.maxDuration) + `
+          <div class="generation-model-field">可选比例${ratioPicker(item.ratios ?? ['16:9', '9:16', '1:1', '4:3', '3:4'], index)}</div>`}
+          <label class="generation-check"><input type="checkbox" data-field="references" ${item.references ?? true ? 'checked' : ''}>支持参考图</label>
+          <label class="generation-model-field">最多参考图<input data-field="maxReferences" type="number" min="0" max="20" value="${item.maxReferences ?? 4}"></label>
+        </div>`).join('') || '<p class="generation-help">测试连接后选择要配置的模型。</p>';
+  }
+
+  function sourceModelPicker(models, configured) {
+    return `<fieldset class="source-model-picker">
+      <legend>选择要配置的模型</legend>
+      <search><label class="field">搜索模型 ID<input type="search" data-source-model-filter autocomplete="off" spellcheck="false"></label></search>
+      <div class="source-model-options">
+        ${[...models.keys()].map(id => `<label class="generation-check"><input type="checkbox" data-source-model-option value="${escape(id)}"${configured.has(id) ? ' checked' : ''}><span>${escape(id)}</span></label>`).join('')}
+        <p class="generation-help" data-source-model-empty hidden>没有匹配的模型。</p>
+      </div>
+      <p class="generation-help" role="status" data-source-model-count>已选 ${configured.size} 个模型，最多 50 个。</p>
+      <div class="source-editor-actions">
+        <button type="button" class="button soft" data-source-picker-cancel>取消选择</button>
+        <button type="button" class="button dark" data-source-picker-apply>应用所选模型</button>
+      </div>
+    </fieldset>`;
   }
 
   async function openSettings() {
@@ -455,6 +477,8 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
     const listStatus = panel.querySelector('[data-source-status]');
     let list = hasCached ? sourcesCache.data : [];
     let activeSourceId = '';
+    let modelCandidates = new Map();
+    let modelSettings = new Map();
     const renderList = (message = '', focusId = '', originRect = null) => {
       view.innerHTML = sourceKinds.map(({ kind, label }) => {
         const items = list.filter(source => source.kind === kind);
@@ -495,6 +519,8 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
     const showEditor = (source, kind, originEl = null) => {
       const originRect = originEl?.isConnected ? originEl.getBoundingClientRect() : null;
       activeSourceId = source.id || '';
+      modelCandidates = new Map();
+      modelSettings = new Map(source.models.map(model => [model.id, model]));
       view.innerHTML = sourceEditor(source, kind);
       listStatus.textContent = '';
       dialog.scrollTop = 0;
@@ -519,7 +545,7 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
     let cardBusy = false;
     const setCardBusy = (card, busy) => {
       cardBusy = busy;
-      for (const control of card.querySelectorAll('[data-source-test],[data-source-remove],[type="submit"]')) control.disabled = busy;
+      for (const control of card.querySelectorAll('[data-source-test],[data-source-remove],[data-source-cancel],[type="submit"],.source-model-picker')) control.disabled = busy;
     };
     const syncDefaultSelect = card => {
       const select = card.querySelector('select[name="defaultModel"]');
@@ -558,32 +584,30 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
       menu.addEventListener('focusin', e => { const opt = e.target.closest('.ratio-select-option'); if (opt && menu.contains(opt)) move(opt); });
       menu.addEventListener('pointerleave', () => { pill.style.opacity = '0'; lastBox = null; });
     };
-    // 比例下拉：点击按钮展开，点选项多选，点外部或按 Esc 收起。
-    const closeRatioMenus = except => {
-      for (const select of panel.querySelectorAll('[data-ratio-select]')) {
-        if (select === except) continue;
-        const menu = select.querySelector('[data-ratio-menu]');
-        select.querySelector('[data-ratio-toggle]').setAttribute('aria-expanded', 'false');
-        select.querySelector('[data-ratio-summary]').textContent = select.dataset.ratioSummaryText || '';
-        if (!menu || menu.hidden || menu.dataset.closing === '1') continue;
-        menu.dataset.closing = '1';
-        menu.getAnimations?.().forEach(a => a.cancel());
-        const anim = menu.animate(
-          reduceMotion.matches ? [{ opacity: 1 }, { opacity: 0 }] : [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(-4px) scale(.96)' }],
-          { duration: motionDur(150), easing: EASE_OUT, fill: 'forwards' }
-        );
-        const finish = () => { if (menu.dataset.closing === '1') { delete menu.dataset.closing; menu.getAnimations?.().forEach(a => a.cancel()); menu.hidden = true; } };
-        anim.onfinish = finish;
-        anim.oncancel = finish;
+    const closeFallbackRatioMenus = except => {
+      for (const menu of panel.querySelectorAll('[data-ratio-menu]:not([hidden])')) {
+        if (menu.parentElement === except) continue;
+        menu.hidden = true;
+        menu.parentElement.querySelector('[data-ratio-toggle]').setAttribute('aria-expanded', 'false');
       }
     };
+    panel.addEventListener('beforetoggle', event => {
+      const menu = event.target;
+      if (!menu.matches('[data-ratio-menu]')) return;
+      const opening = event.newState === 'open';
+      menu.parentElement.querySelector('[data-ratio-toggle]').setAttribute('aria-expanded', String(opening));
+      if (opening) bindRatioHighlight(menu);
+    }, true);
     const syncRatioSummary = select => {
       const picked = [...select.querySelectorAll('[data-preset="ratio"]:checked')].map(input => input.value);
       const summary = picked.length ? picked.join('、') : '请选择比例';
-      select.dataset.ratioSummaryText = summary;
-      select.querySelector('[data-ratio-summary]').hidden = false;
       select.querySelector('[data-ratio-summary]').textContent = summary;
       select.querySelector('[data-ratio-toggle]').setAttribute('aria-label', '可选比例：' + summary);
+    };
+    const readConnection = card => {
+      const { type, baseUrl, apiKey, clearKey } = card.elements;
+      return { id: card.dataset.sourceId || undefined, kind: card.dataset.sourceKind, type: type.value,
+        baseUrl: baseUrl.value.trim(), apiKey: apiKey.value, clearKey: clearKey.checked };
     };
     const readCard = card => {
       const kind = card.dataset.sourceKind;
@@ -598,33 +622,30 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
           ratios: picked('ratio'), customSize: value('customSize').checked };
         return { ...base, ratios: picked('ratio'), minDuration: Number(value('minDuration').value), maxDuration: Number(value('maxDuration').value) };
       });
-      return { id: card.dataset.sourceId || undefined, kind, name: fields.name.value.trim(), type: fields.type.value,
-        baseUrl: fields.baseUrl.value.trim(), apiKey: fields.apiKey.value, clearKey: fields.clearKey.checked,
-        enabled: fields.enabled.checked, models, defaultModel: fields.defaultModel.value };
+      return { ...readConnection(card), name: fields.name.value.trim(), enabled: fields.enabled.checked, models, defaultModel: fields.defaultModel.value };
     };
     panel.addEventListener('click', async event => {
-      const ratioToggle = event.target.closest('[data-ratio-toggle]');
-      const ratioSelect = event.target.closest('[data-ratio-select]');
-      if (!ratioSelect) closeRatioMenus();
-      closeRatioMenus(ratioSelect);
-      if (ratioToggle) {
-        const menu = ratioSelect.querySelector('[data-ratio-menu]');
-        const open = menu.hidden || menu.dataset.closing === '1';
-        if (open) {
-          delete menu.dataset.closing;
-          menu.hidden = false;
-          bindRatioHighlight(menu);
-          menu.getAnimations?.().forEach(a => a.cancel());
-          const duration = motionDur(180);
-          menu.animate(
-            reduceMotion.matches ? [{ opacity: 0 }, { opacity: 1 }] : [{ opacity: 0, transform: 'translateY(-4px) scale(.97)' }, { opacity: 1, transform: 'none' }],
-            { duration, easing: EASE_OUT }
-          );
-          ratioToggle.setAttribute('aria-expanded', 'true');
-        } else {
-          closeRatioMenus();
+      if (!nativeRatioPopover) {
+        const toggle = event.target.closest('[data-ratio-toggle]');
+        const select = event.target.closest('[data-ratio-select]');
+        if (toggle) {
+          const menu = select.querySelector('[data-ratio-menu]');
+          const opening = menu.hidden;
+          closeFallbackRatioMenus();
+          if (opening) {
+            menu.style.removeProperty('--ratio-menu-room');
+            menu.hidden = false;
+            const trigger = toggle.getBoundingClientRect(), frame = dialog.getBoundingClientRect();
+            const above = trigger.top - frame.top, below = frame.bottom - trigger.bottom;
+            const opensBelow = above < menu.offsetHeight + 4 && below > above;
+            menu.classList.toggle('opens-below', opensBelow);
+            menu.style.setProperty('--ratio-menu-room', `${Math.max(0, (opensBelow ? below : above) - 4)}px`);
+            bindRatioHighlight(menu);
+            toggle.setAttribute('aria-expanded', 'true');
+          }
+          return;
         }
-        return;
+        closeFallbackRatioMenus(select);
       }
       const add = event.target.closest('[data-source-add]');
       if (add) {
@@ -639,47 +660,82 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
         return;
       }
       const card = event.target.closest('.source-card');
-      if (!card) return;
-      const status = card.querySelector('[role="status"]');
-      if (event.target.closest('[data-source-cancel]')) { if (!cardBusy) renderList('', activeSourceId, card.getBoundingClientRect()); return; }
+      if (!card || cardBusy) return;
+      const status = card.querySelector('[data-source-connection-status]');
+      const picker = card.querySelector('[data-source-picker]');
+      if (event.target.closest('[data-source-cancel]')) { renderList('', activeSourceId, card.getBoundingClientRect()); return; }
+      const apply = event.target.closest('[data-source-picker-apply]');
+      if (apply || event.target.closest('[data-source-picker-cancel]')) {
+        if (apply) {
+          const selected = [...picker.querySelectorAll('[data-source-model-option]:checked')];
+          if (selected.length > 50) {
+            picker.querySelector('[data-source-model-count]').textContent = `已选 ${selected.length} 个模型，请减少到 50 个以内。`;
+            return;
+          }
+          const { models, kind, defaultModel } = readCard(card);
+          for (const model of models) modelSettings.set(model.id, model);
+          const applied = selected.map(({ value }) => modelSettings.get(value) || modelCandidates.get(value));
+          card.querySelector('[data-source-models]').innerHTML = sourceModelRows(applied, kind);
+          card.elements.defaultModel.innerHTML = defaultModelOptions(applied, defaultModel);
+          status.textContent = `已选择 ${applied.length} 个模型，请保存来源。`;
+        } else {
+          status.textContent = '';
+        }
+        picker.replaceChildren();
+        card.querySelector('[data-source-test]').focus();
+        return;
+      }
       const action = event.target.closest('[data-source-test],[data-source-remove]');
-      if (!action || cardBusy) return;
-      const body = readCard(card);
+      if (!action) return;
       if (action.dataset.sourceTest !== undefined) {
+        const connection = readConnection(card);
         status.textContent = '正在测试连接…';
         setCardBusy(card, true);
         try {
-          const result = await request(sourceTestPath, { method: 'POST', body: { ...body, apiKey: body.apiKey || undefined } });
+          const result = await request(sourceTestPath, { method: 'POST', body: { ...connection, apiKey: connection.apiKey || undefined } });
           if (!isCurrent()) return;
-          const known = new Map(body.models.map(model => [model.id, model]));
-          const merged = result.models.map(model => ({ ...model, ...(known.get(model.id) || {}), enabled: known.get(model.id)?.enabled ?? true }));
-          const host = card.querySelector('[data-source-models]');
-          const temp = document.createElement('div');
-          temp.innerHTML = sourceEditor({ ...body, models: merged }, body.kind).trim();
-          host.replaceWith(temp.firstElementChild.querySelector('[data-source-models]'));
-          const select = card.querySelector('select[name="defaultModel"]');
-          select.innerHTML = defaultModelOptions(merged, body.defaultModel);
-          status.textContent = `连接成功，读取到 ${result.models.length} 个模型。`;
+          const currentConnection = readConnection(card);
+          if (JSON.stringify(currentConnection) !== JSON.stringify(connection)) {
+            status.textContent = '连接设置已更改，请重新测试。';
+            return;
+          }
+          const discovered = new Map(result.models.map(model => [model.id, model]));
+          const configured = new Map(readCard(card).models.map(model => [model.id, model]));
+          modelCandidates = new Map([...discovered, ...configured]);
+          status.textContent = `连接成功，读取到 ${discovered.size} 个模型。`;
+          if (modelCandidates.size) {
+            picker.innerHTML = sourceModelPicker(modelCandidates, configured);
+            picker.querySelector('[data-source-model-filter]').focus();
+          } else {
+            picker.replaceChildren();
+          }
         } catch (error) { if (isCurrent()) status.textContent = error.message; }
-        finally { if (card.isConnected) setCardBusy(card, false); }
+        finally { setCardBusy(card, false); }
         return;
       }
       setCardBusy(card, true);
       try {
-        if (!await confirmAction({ title: '删除生成来源', description: `确认删除来源「${body.name}」？停用全部模型且没有活动任务后才能删除。`, label: '确认删除' })) return;
+        const id = card.dataset.sourceId;
+        const name = card.elements.name.value.trim();
+        if (!await confirmAction({ title: '删除生成来源', description: `确认删除来源「${name}」？请先停用全部模型并保存来源，等活动任务结束后再删除。`, label: '确认删除' })) return;
         status.textContent = '正在删除来源…';
-        await request(`${sourcesPath}/${encodeURIComponent(body.id)}`, { method: 'DELETE', body: { confirm: true } });
+        await request(`${sourcesPath}/${encodeURIComponent(id)}`, { method: 'DELETE', body: { confirm: true } });
         if (!isCurrent()) return;
         await reload();
-        if (isCurrent()) renderList(`已删除来源「${body.name}」。`);
+        if (isCurrent()) renderList(`已删除来源「${name}」。`);
       } catch (error) { if (isCurrent()) status.textContent = error.message; }
-      finally { if (card.isConnected) setCardBusy(card, false); }
+      finally { setCardBusy(card, false); }
     });
     panel.addEventListener('change', event => {
       const select = event.target.closest('[data-ratio-select]');
       if (select && event.target.matches('[data-preset="ratio"]')) syncRatioSummary(select);
       const card = event.target.closest('.source-card');
       if (!card) return;
+      if (event.target.matches('[data-source-model-option]')) {
+        const picker = event.target.closest('.source-model-picker');
+        const count = picker.querySelectorAll('[data-source-model-option]:checked').length;
+        picker.querySelector('[data-source-model-count]').textContent = `已选 ${count} 个模型，最多 50 个。`;
+      }
       if (event.target.matches('[data-field="references"]') && event.target.checked) {
         const maxRefs = event.target.closest('[data-model-index]')?.querySelector('[data-field="maxReferences"]');
         if (maxRefs && Number(maxRefs.value) === 0) maxRefs.value = '4';
@@ -687,28 +743,54 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
       if (event.target.matches('[data-field="enabled"],[data-field="name"]')) syncDefaultSelect(card);
     });
     panel.addEventListener('input', event => {
+      const card = event.target.closest('.source-card');
+      if (!card) return;
+      if (event.target.matches('[data-source-model-filter]')) {
+        const picker = event.target.closest('.source-model-picker');
+        const filter = event.target.value.trim().toLowerCase();
+        let hasMatch = false;
+        for (const option of picker.querySelectorAll('[data-source-model-option]')) {
+          const matches = option.value.toLowerCase().includes(filter);
+          option.closest('label').hidden = !matches;
+          hasMatch ||= matches;
+        }
+        picker.querySelector('[data-source-model-empty]').hidden = hasMatch;
+      }
+      if (event.target.matches('[name="type"],[name="baseUrl"],[name="apiKey"],[name="clearKey"]')) {
+        const picker = card.querySelector('[data-source-picker]');
+        if (picker.firstElementChild) {
+          picker.replaceChildren();
+          card.querySelector('[data-source-connection-status]').textContent = '连接设置已更改，请重新测试。';
+        }
+      }
       if (event.target.matches('[data-field="name"]')) {
-        const card = event.target.closest('.source-card');
-        if (card) syncDefaultSelect(card);
+        syncDefaultSelect(card);
       }
     });
     panel.addEventListener('keydown', event => {
-      if (event.key !== 'Escape') return;
+      if (event.key === 'Enter' && !event.isComposing && event.target.matches('[data-source-model-filter]')) event.preventDefault();
+      if (nativeRatioPopover || event.key !== 'Escape') return;
       const select = event.target.closest('[data-ratio-select]');
       const menu = select?.querySelector('[data-ratio-menu]');
-      if (!select || !menu || (menu.hidden && menu.dataset.closing !== '1')) return;
+      if (!menu || menu.hidden) return;
       event.preventDefault();
       event.stopPropagation();
-      closeRatioMenus();
-      select.querySelector('[data-ratio-toggle]')?.focus();
+      closeFallbackRatioMenus();
+      select.querySelector('[data-ratio-toggle]').focus();
     });
     panel.addEventListener('submit', async event => {
       const card = event.target.closest('.source-card');
       if (!card) return;
       event.preventDefault();
       if (cardBusy || !card.reportValidity()) return;
+      const apply = card.querySelector('[data-source-picker-apply]');
+      if (apply) {
+        card.querySelector('[data-source-connection-status]').textContent = '请先应用所选模型，或取消选择。';
+        apply.focus();
+        return;
+      }
       const body = readCard(card);
-      const status = card.querySelector('[role="status"]');
+      const status = card.querySelector('[data-source-save-status]');
       status.textContent = '正在保存来源…';
       setCardBusy(card, true);
       try {
@@ -717,7 +799,7 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
         await reload();
         if (isCurrent()) renderList(`已保存来源「${body.name}」。`, result.source.id, card.getBoundingClientRect());
       } catch (error) { if (isCurrent()) status.textContent = error.message; }
-      finally { if (card.isConnected) setCardBusy(card, false); }
+      finally { setCardBusy(card, false); }
     });
     if (hasCached) renderList();
     else view.innerHTML = '<p class="page-loading">正在读取生成来源…</p>';
