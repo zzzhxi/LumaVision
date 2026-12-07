@@ -295,11 +295,10 @@ test('创作者身份：仅审核通过的创作者可以发布作品，申请�
   assert.match(denied.body.error,/创作者/);
   let response=await json(env,'/api/user/profile',{method:'PATCH',body:{social:{instagram:'https://instagram.com/p'}},headers:{cookie:personalCookie}});
   assert.equal(response.status,403);
-  // 申请创作者：至少一条链接；提交后进入待审核，期间仍不能发布、不能重复申请
+  // 社交主页选填。提交后进入待审核，期间仍不能发布、不能重复申请。
   response=await json(env,'/api/user/creator-application',{method:'POST',body:{social:{}},headers:{cookie:personalCookie}});
-  assert.equal(response.status,400);
-  response=await json(env,'/api/user/creator-application',{method:'POST',body:{social:{instagram:'https://instagram.com/personal'}},headers:{cookie:personalCookie}});
   assert.equal(response.status,200);
+  assert.deepEqual(response.body.user.social,{});
   assert.equal(response.body.user.creatorStatus,'pending');
   assert.equal((await uploadWork(env,personalCookie)).status,403);
   response=await json(env,'/api/user/creator-application',{method:'POST',body:{social:{instagram:'https://instagram.com/personal'}},headers:{cookie:personalCookie}});
@@ -310,7 +309,7 @@ test('创作者身份：仅审核通过的创作者可以发布作品，申请�
   assert.equal(response.body.users.length,1);
   assert.equal(response.body.users[0].email,'personal@test.dev');
   assert.equal((await json(env,'/api/admin/creators?status=pending',{headers:{cookie:personalCookie}})).status,403);
-  // 通过后可以发布（进入作品待审核），公开主页展示创作者身份与社交主页
+  // 通过后可以发布（进入作品待审核），公开主页展示创作者身份。
   response=await json(env,`/api/admin/creators/${personal.body.user.id}/review`,{method:'POST',body:{decision:'approve'},headers:{cookie:admin.cookie}});
   assert.equal(response.status,200);
   assert.equal(response.body.user.creatorStatus,'approved');
@@ -318,7 +317,7 @@ test('创作者身份：仅审核通过的创作者可以发布作品，申请�
   assert.equal(work.status,'pending');
   response=await json(env,`/api/users/${personal.body.user.id}/works`);
   assert.equal(response.body.user.creator,true);
-  assert.equal(response.body.user.social.instagram,'https://instagram.com/personal');
+  assert.deepEqual(response.body.user.social,{});
   // 已处理的申请再次审核 → 409
   response=await json(env,`/api/admin/creators/${personal.body.user.id}/review`,{method:'POST',body:{decision:'approve'},headers:{cookie:admin.cookie}});
   assert.equal(response.status,409);
@@ -330,10 +329,11 @@ test('创作者注册即申请，驳回后可修改重新申请',async t=>{
   const verified=await authenticate(env,'c1@test.dev');
   assert.equal(verified.status,200);
   const cookie=verified.headers.get('set-cookie').split(';')[0];
-  let response=await json(env,'/api/user/onboarding',{method:'PATCH',body:{accountType:'creator'},headers:{cookie}});
+  let response=await json(env,'/api/user/onboarding',{method:'PATCH',body:{accountType:'creator',social:null},headers:{cookie}});
   assert.equal(response.status,400);
-  response=await json(env,'/api/user/onboarding',{method:'PATCH',body:{accountType:'creator',social:{x:'https://x.com/c1'}},headers:{cookie}});
+  response=await json(env,'/api/user/onboarding',{method:'PATCH',body:{accountType:'creator'},headers:{cookie}});
   assert.equal(response.status,200);
+  assert.deepEqual(response.body.user.social,{});
   assert.equal(response.body.user.accountType,'creator');
   assert.equal(response.body.user.creatorStatus,'pending');
   const userId=response.body.user.id;
@@ -376,6 +376,16 @@ test('个人资料：昵称与社交主页校验，公开主页不暴露邮箱�
   assert.equal(response.status,400);
   response=await json(env,'/api/user/profile',{method:'PATCH',body:{social:{bilibili:'https://bilibili.com/x'}},headers:{cookie}});
   assert.equal(response.status,400);
+  const domestic={
+    douyin:'https://www.douyin.com/user/creator',
+    xiaohongshu:'https://www.xiaohongshu.com/user/profile/creator',
+    weibo:'https://weibo.com/u/12345'
+  };
+  response=await json(env,'/api/user/profile',{method:'PATCH',body:{social:domestic},headers:{cookie}});
+  assert.equal(response.status,200);
+  assert.deepEqual(response.body.user.social,domestic);
+  response=await json(env,'/api/user/profile',{method:'PATCH',body:{social:{douyin:'https://douyin.com.example/creator'}},headers:{cookie}});
+  assert.equal(response.status,400);
   response=await json(env,'/api/user/profile',{method:'PATCH',body:{nickname:'x'}});
   assert.equal(response.status,401);
   const work=(await uploadWork(env,cookie)).body.work;
@@ -392,6 +402,29 @@ test('个人资料：昵称与社交主页校验，公开主页不暴露邮箱�
   assert.equal(response.body.works.length,1);
   const list=await json(env,'/api/works');
   assert.equal(list.body.works.length,1);
+});
+
+test('已下线的社交平台仅可保留或移除已有链接',async t=>{
+  const env=await setup(t);
+  const {cookie,user}=await login(env,'social-legacy@example.com');
+  const update=social=>json(env,'/api/user/profile',{method:'PATCH',body:{social},headers:{cookie}});
+  const old={pinterest:'https://www.pinterest.com/creator/'};
+  assert.equal((await update(old)).status,400);
+
+  const file=join(env.dir,'auth/users.json');
+  const data=JSON.parse(await readFile(file,'utf8'));
+  data.users[user.id].social=old;
+  await writeFile(file,JSON.stringify(data));
+
+  const mixed={...old,weibo:'https://weibo.com/u/12345'};
+  const saved=await update(mixed);
+  assert.equal(saved.status,200);
+  assert.deepEqual(saved.body.user.social,mixed);
+  assert.equal((await update({...mixed,pinterest:'https://www.pinterest.com/other/'})).status,400);
+  const cleared=await update({});
+  assert.equal(cleared.status,200);
+  assert.deepEqual(cleared.body.user.social,{});
+  assert.equal((await update(old)).status,400);
 });
 
 test('作品审核：待审核不公开、驳回原因可见、修改重新送审、权限隔离',async t=>{

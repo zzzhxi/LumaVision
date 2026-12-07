@@ -18,11 +18,11 @@ import { readMultipart } from './multipart.mjs';
 import { createDerivatives } from './derivatives.mjs';
 import { emailDeliveryMode, sendAuthCode as sendConfiguredAuthCode } from './email.mjs';
 import { loadMailConfig } from './mail-config.mjs';
-import { createAuthStore, socialLinks, SESSION_COOKIE, SESSION_TTL } from './auth.mjs';
+import { createAuthStore, SESSION_COOKIE, SESSION_TTL } from './auth.mjs';
 
 const root=resolve(import.meta.dirname);
 const types={'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.svg':'image/svg+xml','.jpg':'image/jpeg','.webp':'image/webp','.png':'image/png','.gif':'image/gif','.mp4':'video/mp4','.webm':'video/webm'};
-const publicFiles=new Set(['/index.html','/styles.css','/uploads.css','/auth.css','/auth-ui.js','/app.js','/studio.js','/generation-ui.js','/drafts.js','/media.js','/data.js','/email-domains.js','/favicon.svg']);
+const publicFiles=new Set(['/index.html','/styles.css','/uploads.css','/auth.css','/auth-ui.js','/app.js','/studio.js','/generation-ui.js','/drafts.js','/media.js','/data.js','/email-domains.js','/social-platforms.js','/favicon.svg']);
 const compressibleType=/^(?:text\/|application\/(?:javascript|json)|image\/svg\+xml)/;
 const generatedThumbnailPath=new RegExp('^/generation-thumbnails/([0-9a-f-]{36}\\.(?:'+generatedMediaExtension+'))/(320|640|1280)\\.jpg$');
 // 只按客户端明确声明的编码压缩，q=0 视为不支持。
@@ -501,7 +501,7 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
         const input=await readJson(req);
         // 社交主页是创作者的展示材料，仅审核通过的创作者（或管理员）可维护。
         if(input.social!==undefined&&(user.creatorStatus||'none')!=='approved'&&user.role!=='admin')throw new HttpError(403,'成为创作者后才能维护社交主页。');
-        const updated=await auth.updateProfile(user.id,{nickname:input.nickname,social:input.social===undefined?undefined:socialLinks(input.social)});
+        const updated=await auth.updateProfile(user.id,{nickname:input.nickname,social:input.social});
         json(res,200,{user:auth.publicUser(updated)});return;
       }
       if(path==='/api/user/creator-application'&&req.method==='POST'){

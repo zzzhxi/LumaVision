@@ -16,7 +16,7 @@ test('actual session functions clear private state and reject late responses in 
     const videoCard={textContent:'PRIVATE_SENTINEL',remove(){this.textContent='';}};
     Object.assign(context,{videoJobs:[{id:'video-private',title:'PRIVATE_SENTINEL'}],videoJobsSeq:0,videoJobsTimer:null,videoJobsError:true,
       cardNodes:new Map([['video-private',videoCard]]),cardMarks:new Map([['video-private','PRIVATE_SENTINEL']])});
-    runInNewContext(extract('function findWork(id){','const SOCIAL_PLATFORMS')+extract('function clearPrivateSession(){','function invalidateWorkReads()')+extract('async function requestJson(url,options={}){','async function loadSession()'),context);
+    runInNewContext(extract('function findWork(id){','const SOCIAL_OPTIONS')+extract('function clearPrivateSession(){','function invalidateWorkReads()')+extract('async function requestJson(url,options={}){','async function loadSession()'),context);
     assert.equal(context.findWork('work-private').prompt,'PRIVATE_SENTINEL');
     const reading=context.requestJson('/api/works/work-private');
     if(late){context.clearPrivateSession();state.user=null;release({ok:true,json:async()=>({work:privateWork})});await assert.rejects(reading,{status:409});}

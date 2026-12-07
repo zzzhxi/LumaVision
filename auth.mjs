@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { sendAuthCode } from './email.mjs';
 import { renderCaptcha, CAPTCHA_ALPHABET } from './captcha.mjs';
 import { REGISTRATION_EMAIL_DOMAIN_VALUES, emailDomain } from './email-domains.js';
+import { SOCIAL_PLATFORMS } from './social-platforms.js';
 import { HttpError } from './storage.mjs';
 import { withWriteLock } from './write-lock.mjs';
 
@@ -46,27 +47,15 @@ async function passwordMatches(value,stored){
   return timingSafeEqual(expected,received);
 }
 
-// 图片提示中的十个社交平台;仅接受对应官方域名的 https 链接。
-export const SOCIAL_PLATFORMS={
-  instagram:{name:'Instagram',domains:['instagram.com']},
-  x:{name:'X',domains:['x.com','twitter.com']},
-  threads:{name:'Threads',domains:['threads.net','threads.com']},
-  tiktok:{name:'TikTok',domains:['tiktok.com']},
-  youtube:{name:'YouTube',domains:['youtube.com']},
-  facebook:{name:'Facebook',domains:['facebook.com']},
-  pinterest:{name:'Pinterest',domains:['pinterest.com']},
-  behance:{name:'Behance',domains:['behance.net']},
-  deviantart:{name:'DeviantArt',domains:['deviantart.com']},
-  kofi:{name:'Ko-fi',domains:['ko-fi.com']}
-};
-
-export function socialLinks(value){
+function socialLinks(value,stored={}){
   assert(value&&typeof value==='object'&&!Array.isArray(value),'社交主页格式不正确。');
   const entries=Object.entries(value);
   assert(entries.length<=Object.keys(SOCIAL_PLATFORMS).length,'社交主页数量超出限制。');
   const result={};
   for(const [key,raw] of entries){
-    const platform=SOCIAL_PLATFORMS[key];assert(platform,'暂不支持该社交平台。');
+    assert(Object.hasOwn(SOCIAL_PLATFORMS,key),'暂不支持该社交平台。');
+    const platform=SOCIAL_PLATFORMS[key];
+    assert(!platform.retired||stored?.[key]===raw,'该社交平台已停止新增主页链接。');
     assert(typeof raw==='string'&&raw.length<=300,'社交主页链接过长。');
     let url;try{url=new URL(raw);}catch{throw new HttpError(400,'社交主页链接格式不正确，请填写完整网址。');}
     assert(url.protocol==='https:','社交主页需以 https:// 开头。');
@@ -82,13 +71,6 @@ function cleanNickname(value){
   const nickname=value.trim().replace(/\s+/g,' ');
   assert(nickname.length>=1&&nickname.length<=20,'昵称需为 1-20 个字符。');
   return nickname;
-}
-
-// 创作者申请材料：至少一个有效社交主页链接。
-function assertCreatorLinks(value){
-  const links=socialLinks(value);
-  assert(Object.keys(links).length>=1,'请至少填写一个有效的社交主页链接。');
-  return links;
 }
 
 export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=defaultCaptchaFactory,registrationEmailDomains=REGISTRATION_EMAIL_DOMAIN_VALUES,seedFirstAdmin=true}={}){
@@ -364,7 +346,7 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
     async completeOnboarding(userId,{nickname,accountType:type,social,now=Date.now()}={}){
       await ready;
       assert(type==='personal'||type==='creator','请选择个人用户或创作者。');
-      const links=type==='creator'?assertCreatorLinks(social):{};
+      const links=type==='creator'?socialLinks(social===undefined?{}:social):{};
       return serial(async()=>{
         const data=await loadUsers(),user=data.users[userId];
         assert(user,'用户不存在。',404);
@@ -436,14 +418,13 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
         assert(user,'用户不存在。',404);
         assert(activeUser(user),'该账号已停用，请联系管理员。',403);
         if(nickname!==undefined)user.nickname=cleanNickname(nickname);
-        if(social!==undefined)user.social=socialLinks(social);
+        if(social!==undefined)user.social=socialLinks(social,user.social);
         await writeJson('users.json',data);return user;
       });
     },
     // 个人用户申请成为创作者（或被驳回后重新申请）。
     async requestCreator(userId,{social,now=Date.now()}={}){
       await ready;
-      const links=assertCreatorLinks(social);
       return serial(async()=>{
         const data=await loadUsers();const user=data.users[userId];
         assert(user,'用户不存在。',404);
@@ -451,7 +432,7 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
         const status=user.creatorStatus||'none';
         assert(status!=='pending','已提交申请，请等待审核。',409);
         assert(status!=='approved','你已经是创作者。',409);
-        user.social=links;
+        if(social!==undefined)user.social=socialLinks(social,user.social);
         user.accountType='creator';
         user.onboardingComplete=true;
         user.creatorStatus='pending';

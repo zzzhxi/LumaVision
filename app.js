@@ -4,6 +4,7 @@ import { createAuthDialog } from './auth-ui.js';
 import { draftPreview } from './drafts.js';
 import { studioTabs, studioItems } from './studio.js';
 import { createGenerationUI } from './generation-ui.js';
+import { SOCIAL_PLATFORMS } from './social-platforms.js';
 
 const icons = {
  home:'m3 10 9-7 9 7v11h-6v-7H9v7H3z', update:'M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6', withdraw:'M12 3v12m-4-4 4 4 4-4M4 19h16',
@@ -50,8 +51,10 @@ function findWork(id){
   if(work?.uploaded&&work.status&&work.status!=='published'&&(!state.user||(work.authorId!==state.user.id&&state.user.role!=='admin')))return null;
   return work;
 }
-const SOCIAL_PLATFORMS = {instagram:'Instagram',x:'X',threads:'Threads',tiktok:'TikTok',youtube:'YouTube',facebook:'Facebook',pinterest:'Pinterest',behance:'Behance',deviantart:'DeviantArt',kofi:'Ko-fi'};
-const SOCIAL_TIP = '会展示在你发布的全部作品上，其他用户点击你的头像即可访问。支持 Instagram、X、Threads、TikTok、YouTube、Facebook、Pinterest、Behance、DeviantArt、Ko-fi。';
+const SOCIAL_OPTIONS = Object.fromEntries(Object.entries(SOCIAL_PLATFORMS)
+  .filter(([, platform]) => !platform.retired)
+  .map(([key, { name }]) => [key, name]));
+const SOCIAL_TIP = '社交主页选填。添加后，其他用户可通过你发布的作品访问。';
 const AVATAR_COLORS = ['#6470b8','#5f8d7e','#b0785f','#8a6aa0','#5b8dbd','#bd6a8a','#6b7f95'];
 function avatarColor(id){let hash=0;for(const ch of String(id||''))hash=(hash*31+ch.charCodeAt(0))>>>0;return AVATAR_COLORS[hash%AVATAR_COLORS.length];}
 function avatarHtml(user,size=32){
@@ -60,12 +63,15 @@ function avatarHtml(user,size=32){
 }
 // 服务端已校验社交链接的域名白名单；此处再拦一道协议，防止异常数据把 javascript: 带进 href。
 const safeSocialUrl=url=>{try{return new URL(url).protocol==='https:'?url:null;}catch{return null;}};
-const socialLinksHtml=social=>Object.entries(social||{}).map(([key,raw])=>{const url=safeSocialUrl(raw);return url?`<a class="social-link" href="${escape(url)}" target="_blank" rel="noreferrer">${escape(SOCIAL_PLATFORMS[key]||key)}<span data-icon="arrow-up-right"></span></a>`:'';}).join('');
+const socialLinksHtml=social=>Object.entries(social||{}).map(([key,raw])=>{const url=safeSocialUrl(raw);return url?`<a class="social-link" href="${escape(url)}" target="_blank" rel="noreferrer">${escape(SOCIAL_PLATFORMS[key]?.name||key)}<span data-icon="arrow-up-right"></span></a>`:'';}).join('');
 function creatorSocial(social){
-  const entries=Object.entries(social||{}).filter(([key,url])=>SOCIAL_PLATFORMS[key]&&safeSocialUrl(url));
+  const entries=Object.entries(social||{}).filter(([key,url])=>Object.hasOwn(SOCIAL_PLATFORMS,key)&&safeSocialUrl(url));
   const entry=entries.find(([key])=>key==='x')||entries[0];
   if(!entry)return null;
-  const [key,url]=entry,parts=new URL(url).pathname.split('/').filter(Boolean);
+  const [key,url]=entry;
+  const {name}=SOCIAL_PLATFORMS[key];
+  if(['douyin','xiaohongshu','weibo'].includes(key))return {key,url,handle:'',name};
+  const parts=new URL(url).pathname.split('/').filter(Boolean);
   let username='';
   const reserved={x:['home','explore','search','i','intent','share'],instagram:['p','reel','reels','stories','explore'],threads:['post'],tiktok:['video','discover'],youtube:['watch','shorts','playlist','channel','feed'],facebook:['profile.php','pages','groups','watch','share','reel'],pinterest:['pin','ideas','search'],behance:['gallery','search'],deviantart:['art','users','search'],kofi:['s','post']};
   if(key==='youtube')username=parts[0]?.startsWith('@')?parts[0]:['user','c'].includes(parts[0])?parts[1]||'':'';
@@ -73,7 +79,7 @@ function creatorSocial(social){
   if(['threads','tiktok'].includes(key)&&!username.startsWith('@'))username='';
   try{username=decodeURIComponent(username);}catch{username='';}
   const handle=username?'@'+username.replace(/^@/,''):'';
-  return {key,url,handle,name:SOCIAL_PLATFORMS[key]};
+  return {key,url,handle,name};
 }
 let currentPrompt = null, editingId = null, toastTimer, removedDraft = null;
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -737,7 +743,7 @@ let afterLogin=null;
 const authDialog = createAuthDialog({
   dialog: $('#auth'), request: requestJson, emailMode: () => state.emailDelivery,
   onVerified: user => { applySession(user); if(state.view==='profile')renderProfile(); },
-  platforms: SOCIAL_PLATFORMS, escape, icon,
+  platforms: SOCIAL_OPTIONS, escape, icon,
   onDismiss: () => { afterLogin = null; },
   onAuthenticated: (user, isRegister) => {
     const next = afterLogin;
@@ -776,11 +782,11 @@ function renderProfile(){
   if(creatorStatus==='pending'){
     socialBlock=`<div class="profile-social-row"><span class="profile-label">社交主页（创作者申请材料，审核中）</span><div class="profile-social">${socialLinksHtml(Object.fromEntries(social))}</div><p class="profile-hint">通过后即可发布作品，社交主页会展示在你发布的全部作品上。</p></div>`;
   }else if(creatorStatus==='rejected'){
-    socialBlock=`<div class="profile-social-row"><span class="profile-label">创作者申请未通过</span><p class="profile-hint reject">原因：${escape(user.creatorNote||'未通过审核')}</p><button class="button soft" data-action="apply-creator">修改社交主页并重新申请</button></div>`;
+    socialBlock=`<div class="profile-social-row"><span class="profile-label">创作者申请未通过</span><p class="profile-hint reject">原因：${escape(user.creatorNote||'未通过审核')}</p><button class="button soft" data-action="apply-creator">重新申请</button></div>`;
   }else if(isCreator){
     socialBlock=`<div class="profile-social-row"><span class="profile-label">社交主页<span class="info-bubble" tabindex="0" role="note" aria-label="社交主页说明">i<span class="info-text">${SOCIAL_TIP}</span></span></span><div class="profile-social">${social.length?socialLinksHtml(Object.fromEntries(social)):'<span class="profile-empty">未设置</span>'}<button class="icon-button profile-social-edit" data-action="edit-social" aria-label="编辑社交主页">${icon('edit')}</button></div></div>`;
   }else{
-    socialBlock=`<div class="profile-social-row"><span class="profile-label">创作者认证</span><p class="profile-hint">发布作品需要创作者身份。填写社交主页提交申请，管理员审核通过后即可发布，主页链接会展示在你发布的全部作品上。</p><button class="button dark" data-action="apply-creator">${icon('edit')}申请成为创作者</button></div>`;
+    socialBlock=`<div class="profile-social-row"><span class="profile-label">创作者认证</span><p class="profile-hint">管理员审核通过后即可发布作品。申请时可选填社交主页。</p><button class="button dark" data-action="apply-creator">${icon('edit')}申请成为创作者</button></div>`;
   }
   host.innerHTML=`<div class="page-wrap">
     <button class="page-back" data-action="back-page">${icon('arrow-left')}<span>返回</span></button>
@@ -893,16 +899,16 @@ function openNickname(){
 }
 function openSocial(apply=false){
   const links={...(state.user?.social||{})};
-  const intro=apply?`填写你的社交主页提交申请，管理员审核通过后即可发布作品，主页链接会展示在你发布的全部作品上。`+SOCIAL_TIP:SOCIAL_TIP;
+  const intro=apply?'管理员审核通过后即可发布作品。'+SOCIAL_TIP:SOCIAL_TIP;
   $('#social').innerHTML=`<div class="social-layout"><button class="icon-button close" data-close="social" aria-label="关闭"><span data-icon="x"></span></button><p class="eyebrow">${apply?'CREATOR APPLICATION':'SOCIAL LINKS'}</p><h2 id="social-title">${apply?'申请成为创作者':'社交主页'}</h2><p class="auth-intro">${intro}</p>
 <div id="social-list" class="social-list"></div>
-<div class="social-add"><label class="field">平台<select id="social-platform"></select></label><label class="field social-url-field">主页链接<input id="social-url" maxlength="300" placeholder="https://instagram.com/你的用户名"></label><button type="button" class="button soft" id="social-add">添加</button></div>
+<div class="social-add"><label class="field">平台<select id="social-platform"></select></label><label class="field social-url-field">主页链接<input id="social-url" type="url" maxlength="300" placeholder="粘贴 https:// 主页链接"></label><button type="button" class="button soft" id="social-add">添加</button></div>
 <p id="social-error" class="auth-error" role="alert" hidden></p>
 <div class="mini-form-actions"><button type="button" class="button soft" data-close="social">取消</button><button type="button" class="button dark" id="social-save">${apply?'提交申请':'保存'}</button></div></div>`;
   decorate($('#social'));
   const renderList=()=>{
-    $('#social-list').innerHTML=Object.entries(links).map(([key,url])=>`<div class="social-item"><strong>${escape(SOCIAL_PLATFORMS[key]||key)}</strong><span class="social-url">${escape(url)}</span><button type="button" data-social-remove="${key}" aria-label="移除${escape(SOCIAL_PLATFORMS[key]||key)}">${icon('x')}</button></div>`).join('')||'<p class="profile-empty">还没有添加社交主页链接。</p>';
-    const remaining=Object.entries(SOCIAL_PLATFORMS).filter(([key])=>!links[key]);
+    $('#social-list').innerHTML=Object.entries(links).map(([key,url])=>`<div class="social-item"><strong>${escape(SOCIAL_PLATFORMS[key]?.name||key)}</strong><span class="social-url">${escape(url)}</span><button type="button" data-social-remove="${escape(key)}" aria-label="移除${escape(SOCIAL_PLATFORMS[key]?.name||key)}">${icon('x')}</button></div>`).join('')||'<p class="profile-empty">还没有添加社交主页链接。</p>';
+    const remaining=Object.entries(SOCIAL_OPTIONS).filter(([key])=>!links[key]);
     $('#social-platform').innerHTML=remaining.map(([key,name])=>`<option value="${key}">${name}</option>`).join('');
     $('#social-add').disabled=!remaining.length;
   };
@@ -921,13 +927,12 @@ function openSocial(apply=false){
   });
   $('#social-save').addEventListener('click',async()=>{
     const error=$('#social-error');error.hidden=true;
-    if(apply&&!Object.keys(links).length){error.textContent='请至少添加一条社交主页链接。';error.hidden=false;return;}
     try{
       const data=apply
         ?await requestJson('/api/user/creator-application',{method:'POST',body:{social:links}})
         :await requestJson('/api/user/profile',{method:'PATCH',body:{social:links}});
       $('#social').close();applySession(data.user);
-      toast(apply?'创作者申请已提交，请等待管理员审核':'社交主页已更新，将展示在你发布的作品上');
+      toast(apply?'创作者申请已提交，请等待管理员审核':'社交主页已更新');
       renderPageView();
     }catch(err){error.textContent=err.message;error.hidden=false;}
   });

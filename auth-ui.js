@@ -72,7 +72,7 @@ export function createAuthDialog({ dialog, request, emailMode, onVerified, onAut
   }
   function creatorFields() {
     return `<fieldset class="auth-role-group"><legend>你想如何使用 LumaVision？</legend><div class="auth-role-options"><label><input type="radio" name="auth-role" value="personal" ${draft.role === 'personal' ? 'checked' : ''}><span>个人用户<small>发现和收藏灵感</small></span></label><label><input type="radio" name="auth-role" value="creator" ${draft.role === 'creator' ? 'checked' : ''}><span>创作者<small>申请发布作品</small></span></label></div></fieldset>
-      <div id="creator-social-wrap" ${draft.role === 'creator' ? '' : 'hidden'}><p class="auth-material-label">社交主页 <span>至少添加一条，供创作者审核</span></p><div class="auth-social-entry"><select id="creator-platform" aria-label="社交平台">${Object.entries(platforms).map(([key, name]) => `<option value="${key}" ${draft.platform === key ? 'selected' : ''}>${escape(name)}</option>`).join('')}</select><input id="creator-url" aria-label="社交主页链接" type="url" maxlength="300" placeholder="https://instagram.com/你的用户名" value="${escape(draft.url)}"><button type="button" id="creator-add">添加</button></div><div id="creator-links" class="auth-social-links">${Object.entries(draft.social).map(([key, url]) => `<span class="auth-social-chip" title="${escape(url)}">${escape(platforms[key])}<button type="button" data-remove-social="${key}" aria-label="移除 ${escape(platforms[key])}">${icon('x')}</button></span>`).join('')}</div><p class="auth-hint">账号注册后即可使用，创作者申请通过后才能发布作品。</p></div>`;
+      <div id="creator-social-wrap" ${draft.role === 'creator' ? '' : 'hidden'}><p class="auth-material-label">社交主页 <span>选填，可供创作者审核参考</span></p><div class="auth-social-entry"><select id="creator-platform" aria-label="社交平台">${Object.entries(platforms).map(([key, name]) => `<option value="${key}" ${draft.platform === key ? 'selected' : ''}>${escape(name)}</option>`).join('')}</select><input id="creator-url" aria-label="社交主页链接" type="url" maxlength="300" placeholder="粘贴 https:// 主页链接" value="${escape(draft.url)}"><button type="button" id="creator-add">添加</button></div><div id="creator-links" class="auth-social-links">${Object.entries(draft.social).map(([key, url]) => `<span class="auth-social-chip" title="${escape(url)}">${escape(platforms[key])}<button type="button" data-remove-social="${key}" aria-label="移除 ${escape(platforms[key])}">${icon('x')}</button></span>`).join('')}</div><p class="auth-hint">账号注册后即可使用，创作者申请通过后才能发布作品。</p></div>`;
   }
   function emailField() {
     return `<div class="auth-field"><label for="auth-email">邮箱地址</label><input id="auth-email" type="email" maxlength="120" placeholder="you@example.com" autocomplete="email" inputmode="email" autocapitalize="none" spellcheck="false" value="${escape(draft.email)}" aria-describedby="auth-error" required></div>`;
@@ -319,7 +319,6 @@ export function createAuthDialog({ dialog, request, emailMode, onVerified, onAut
       render();
       return;
     }
-    if (draft.role === 'creator' && !Object.keys(draft.social).length) { showError('请至少添加一条社交主页链接，供创作者审核。', find('#creator-url')); return; }
     setBusy(true, '正在保存设置…');
     let data;
     try {
