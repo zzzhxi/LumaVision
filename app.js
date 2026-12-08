@@ -154,16 +154,10 @@ function measureIndicatorBox(container, selected) {
   const sRect = selected.getBoundingClientRect();
   const x = sRect.left - cRect.left + container.scrollLeft;
   const y = sRect.top - cRect.top + container.scrollTop;
-  const w = sRect.width;
-  const h = sRect.height;
-  if (container.classList.contains('motion-underline')) {
-    const inset = Math.min(12, Math.max(4, w * 0.14));
-    return { x: x + inset, y: y + h - 3, w: Math.max(12, w - inset * 2), h: 3 };
-  }
-  return { x, y, w, h };
+  return { x, y, w: sRect.width, h: sRect.height };
 }
 function setupMotionIndicators(root=document, { animate = true } = {}){
-  const containers=[...root.querySelectorAll('.motion-underline,.motion-pill')];
+  const containers=[...root.querySelectorAll('.motion-pill')];
   if(!containers.length)return;
   const plan=[];
   for(const container of containers){
@@ -1025,7 +1019,7 @@ function adminShell(content){
   return `<div class="page-wrap">
     <button class="page-back" data-action="back-page">${icon('arrow-left')}<span>返回</span></button>
     <div class="page-heading"><h2>管理后台</h2>${summary?`<span>${escape(summary)}</span>`:''}</div>
-    <div class="admin-tabs motion-underline" data-indicator-key="admin-tabs" role="tablist" aria-label="管理后台分类">${tabs.map(([key,label,count])=>`<button type="button" class="admin-tab${state.adminTab===key?' active':''}" data-admin-tab="${key}" role="tab" aria-selected="${state.adminTab===key}">${escape(label)}${Number.isFinite(count)&&count>0?`<span>${count}</span>`:''}</button>`).join('')}</div>
+    <div class="admin-tabs motion-pill" data-indicator-key="admin-tabs" role="tablist" aria-label="管理后台分类">${tabs.map(([key,label,count])=>`<button type="button" class="admin-tab${state.adminTab===key?' active':''}" data-admin-tab="${key}" role="tab" aria-selected="${state.adminTab===key}">${escape(label)}${Number.isFinite(count)&&count>0?`<span>${count}</span>`:''}</button>`).join('')}</div>
     <div class="admin-tab-body">${content}</div>
   </div>`;
 }
@@ -1034,7 +1028,7 @@ function finishAdminRender(host, { animateContent = true } = {}){
   const body=host.querySelector('.admin-tab-body');
   const dir=pendingAdminTabDir;
   pendingAdminTabDir=0;
-  // 只有真正切换页签时才让指示线做位移动画；刷新或加载态重绘时直接吸附，避免动画错乱。
+  // 只有真正切换页签时才移动选中背景，刷新或加载态重绘时直接定位。
   setupMotionIndicators(host,{animate:dir!==0});
   if(animateContent&&body&&dir!==0){
     if(reduceMotion.matches){
@@ -1110,6 +1104,7 @@ function syncAdminMeta(host){
     if(!badge){badge=document.createElement('span');worksTab.append(badge);}
     badge.textContent=String(workCount);
   }
+  setupMotionIndicators(host,{animate:false});
 }
 async function loadAdminReview(seq=++pageSeq){
   const [worksResult,creatorsResult]=await Promise.allSettled([
@@ -2633,7 +2628,6 @@ $('.filter-row').appendChild($('.media-tabs'));
 document.querySelector('.topbar nav')?.classList.add('motion-pill','topbar-nav');
 document.querySelector('.sidebar-categories .category-list')?.classList.add('motion-pill');
 document.querySelector('.model-list')?.classList.add('motion-pill');
-document.querySelector('.admin-tabs')?.classList.add('motion-underline');
 document.querySelectorAll('.sort-tabs,.studio-tabs,.work-status-tabs,.media-tabs').forEach(container=>container.classList.add('motion-pill'));
 window.addEventListener('resize',()=>{
   setupMotionIndicators(document,{animate:false});
