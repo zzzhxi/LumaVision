@@ -441,6 +441,26 @@ export async function parseWebmDuration(fh, totalSize) {
   return null;
 }
 
+export async function readVideoDuration(filePath, mime = '') {
+  const info = await stat(filePath).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (!info?.size) return null;
+  const fh = await open(filePath, 'r');
+  try {
+    const isWebm = String(mime || '').toLowerCase() === 'video/webm' || extname(filePath).toLowerCase() === '.webm';
+    const duration = isWebm
+      ? await parseWebmDuration(fh, info.size)
+      : await parseMp4Duration(fh, info.size);
+    return Number.isFinite(duration) && duration > 0 ? duration : null;
+  } catch {
+    return null;
+  } finally {
+    await fh.close();
+  }
+}
+
 export async function validateAttachment(filePath, declaredMime = '', originalName = '') {
   const info = await stat(filePath);
   if (!info.size || info.size > MAX_ATTACHMENT_BYTES) {
@@ -650,7 +670,8 @@ const ATTACHMENTS_JS = `(function(baseUserCount){
         vSrc: v ? (v.currentSrc || v.src || '') : '',
         iSrc: img ? (img.currentSrc || img.src || '') : '',
         w: primary ? (primary.videoWidth || primary.naturalWidth || 0) : 0,
-        h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0
+        h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0,
+        dur: v && Number.isFinite(v.duration) && v.duration > 0 ? v.duration : null
       });
     }
   }
@@ -1235,12 +1256,19 @@ export function createMuseEngine(storageRoot) {
       if (isVideo && !sniffed.startsWith('video/')) {
         throw new MuseGenerationError('Muse 返回的成片不是有效的视频文件。');
       }
+      let duration = null;
+      if (isVideo) {
+        const fileDuration = await readVideoDuration(downloadedPath, sniffed);
+        const domDuration = Number.isFinite(att.dur) && att.dur > 0 ? att.dur : null;
+        duration = fileDuration ?? domDuration;
+      }
       return {
         tempPath: downloadedPath,
         mime: sniffed,
         name: `muse-${isVideo ? 'video' : 'image'}${MIME_TO_EXT[sniffed] || (isVideo ? '.mp4' : '.png')}`,
         width: outW,
         height: outH,
+        duration,
         sha256
       };
     } finally {

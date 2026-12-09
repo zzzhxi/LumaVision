@@ -7,6 +7,14 @@ const DEFAULT_LIMITS = { imageDaily: 20, videoDaily: 5 };
 const RECENT_LIMIT = 20;
 const RETENTION_DAYS = 30;
 const BEIJING_DATE = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' });
+export const VIDEO_QUOTA_UNIT_SECONDS = 10;
+export const VIDEO_QUOTA_TOLERANCE_SECONDS = 0.5;
+
+export function videoQuotaUnits(duration) {
+  if (!Number.isFinite(duration) || duration <= 0) return 1;
+  if (duration <= VIDEO_QUOTA_UNIT_SECONDS + VIDEO_QUOTA_TOLERANCE_SECONDS) return 1;
+  return Math.max(1, Math.ceil((duration - VIDEO_QUOTA_TOLERANCE_SECONDS) / VIDEO_QUOTA_UNIT_SECONDS));
+}
 
 const isRecord = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const isCount = value => Number.isSafeInteger(value) && value >= 0;
@@ -44,7 +52,7 @@ function pruneOldTurns(turns, cutoffDate) {
 
 /**
  * Independent daily quota ledger for Muse Chat (`<storageRoot>/muse-chat/quota.json`).
- * Pure text turns cost 0; media-producing turns settle by actual delivered counts.
+ * Pure text turns cost 0; images settle by count and videos settle per 10 s (with 0.5 s tolerance).
  */
 export function createMuseQuota(storageRoot, { isActiveUser, now = Date.now }) {
   const dir = join(storageRoot, 'muse-chat');

@@ -31,7 +31,7 @@ function buildMp4DurationFixture(seconds) {
   mvhd.writeUInt32BE(108, 0);
   mvhd.write('mvhd', 4, 'ascii');
   mvhd.writeUInt32BE(1000, 20); // timescale
-  mvhd.writeUInt32BE(seconds * 1000, 24); // duration
+  mvhd.writeUInt32BE(Math.round(seconds * 1000), 24); // duration
   const moov = Buffer.alloc(8 + mvhd.length);
   moov.writeUInt32BE(moov.length, 0);
   moov.write('moov', 4, 'ascii');
@@ -1250,4 +1250,143 @@ test('background auto-keepalive, on-demand idle quota refresh, and timer cleanup
   assert.equal(poolRes.status, 200);
   assert.equal(poolRes.body.maintenance.autoKeepaliveEnabled, true);
   assert.equal(poolRes.body.maintenance.autoQuotaEnabled, true);
+});
+
+test('admin Muse runs and media endpoints paginate with configurable pageSize', async t => {
+  let seq = 0;
+  const driver = {
+    async testAccount() { return { ok: true, note: 'ok' }; },
+    async runTurn({ account, threadUrl }) {
+      seq++;
+      const stageDir = await mkdtemp(join(parent, 'muse-stage-'));
+      const imgPath = join(stageDir, `p-${seq}.png`);
+      await writeFile(imgPath, PNG_BYTES);
+      return {
+        threadUrl: threadUrl || `https://muse.ai/thread/t-${account.id}`,
+        text: `reply-${seq}`,
+        media: [{ tempPath: imgPath, mime: 'image/png', name: `out-${seq}.png`, width: 1024, height: 1024 }],
+        downloadDir: stageDir
+      };
+    },
+    async close() {}
+  };
+  const env = await setup(t, driver);
+  await env.http('/api/admin/muse-chat/accounts', {
+    method: 'POST',
+    body: { mode: 'single', label: 'PagerAcc', cookieText: 'hatch_sess=sess_pager' }
+  });
+  await env.http('/api/admin/muse-chat/config', { method: 'PUT', body: { enabled: true } });
+  const thread = (await env.http('/api/muse-chat/threads', { actor: 'member', method: 'POST', body: {} })).body.thread;
+  for (let i = 0; i < 5; i++) {
+    await env.http(`/api/muse-chat/threads/${thread.id}/messages`, { actor: 'member', method: 'POST', body: { text: `turn-${i}` } });
+    for (let j = 0; j < 40; j++) {
+      const cur = await env.http(`/api/muse-chat/threads/${thread.id}`, { actor: 'member' });
+      if (cur.body.thread.status !== 'running') break;
+      await new Promise(r => setTimeout(r, 10));
+    }
+  }
+
+  const runsDefault = await env.http('/api/admin/muse-chat/runs');
+  assert.equal(runsDefault.status, 200);
+  assert.equal(runsDefault.body.pageSize, 24);
+  assert.equal(runsDefault.body.total, 5);
+  assert.equal(runsDefault.body.pages, 1);
+
+  const runsPage2 = await env.http('/api/admin/muse-chat/runs?page=2&pageSize=2');
+  assert.equal(runsPage2.status, 200);
+  assert.equal(runsPage2.body.page, 2);
+  assert.equal(runsPage2.body.pageSize, 2);
+  assert.equal(runsPage2.body.pages, 3);
+  assert.equal(runsPage2.body.items.length, 2);
+
+  const mediaPage3 = await env.http('/api/admin/muse-chat/media?page=3&pageSize=2');
+  assert.equal(mediaPage3.status, 200);
+  assert.equal(mediaPage3.body.page, 3);
+  assert.equal(mediaPage3.body.pageSize, 2);
+  assert.equal(mediaPage3.body.pages, 3);
+  assert.equal(mediaPage3.body.items.length, 1);
+
+  for (const bad of ['0', '-1', '101', 'abc']) {
+    assert.equal((await env.http(`/api/admin/muse-chat/runs?pageSize=${bad}`)).status, 400);
+    assert.equal((await env.http(`/api/admin/muse-chat/media?pageSize=${bad}`)).status, 400);
+  }
+});
+
+test('Muse video quota bills stitched videos per 10s, allows in-flight overage, and saves >60s duration', async t => {
+  const durations = [10.4, 60, 10];
+  let idx = 0;
+  const driver = {
+    async testAccount() { return { ok: true, note: 'ok' }; },
+    async runTurn({ account, threadUrl }) {
+      const sec = durations[idx++] ?? 10;
+      const stageDir = await mkdtemp(join(parent, 'muse-stage-'));
+      const vidPath = join(stageDir, `stitched-${idx}.mp4`);
+      await writeFile(vidPath, buildMp4DurationFixture(sec));
+      return {
+        threadUrl: threadUrl || `https://muse.ai/thread/t-${account.id}`,
+        text: `video-${sec}s`,
+        museBubbleCount: idx,
+        media: [{ tempPath: vidPath, mime: 'video/mp4', name: `clip-${sec}s.mp4`, width: 1280, height: 720 }],
+        downloadDir: stageDir
+      };
+    },
+    async close() {}
+  };
+
+  const env = await setup(t, driver);
+  await env.http('/api/admin/muse-chat/config', { method: 'PUT', body: { enabled: true } });
+  await env.http('/api/admin/muse-chat/accounts', {
+    method: 'POST',
+    body: { mode: 'single', label: 'StitchAcc', cookieText: 'hatch_sess=sess_stitch' }
+  });
+
+  const thread = (await env.http('/api/muse-chat/threads', { actor: 'member', method: 'POST', body: {} })).body.thread;
+
+  // Turn 1: 10.4s video (within 10s + 0.5s tolerance) -> 1 quota unit, remaining 4/5.
+  assert.equal((await env.http(`/api/muse-chat/threads/${thread.id}/messages`, {
+    actor: 'member', method: 'POST', body: { text: 'turn 1' }
+  })).status, 202);
+  const done1 = await waitTurnIdle(env, thread.id, 'member');
+  const msg1 = done1.thread.messages.at(-1);
+  assert.equal(msg1.stage, 'completed');
+  assert.equal(msg1.attachments.length, 1);
+  assert.ok(Math.abs(msg1.attachments[0].duration - 10.4) < 0.01);
+  assert.equal(msg1.usage.videos, 1);
+  assert.deepEqual(done1.quota.video, { limit: 5, used: 1, remaining: 4 });
+
+  // Turn 2: 60s stitched video -> Option B delivers it, charges 6 units (total 7/5, remaining clamped to 0).
+  assert.equal((await env.http(`/api/muse-chat/threads/${thread.id}/messages`, {
+    actor: 'member', method: 'POST', body: { text: 'turn 2' }
+  })).status, 202);
+  const done2 = await waitTurnIdle(env, thread.id, 'member');
+  const msg2 = done2.thread.messages.at(-1);
+  assert.equal(msg2.stage, 'completed');
+  assert.equal(msg2.attachments.length, 1);
+  assert.equal(msg2.attachments[0].duration, 60);
+  assert.equal(msg2.usage.videos, 6);
+  assert.deepEqual(done2.quota.video, { limit: 5, used: 7, remaining: 0 });
+
+  const runs = await env.http('/api/admin/muse-chat/runs?status=completed');
+  assert.equal(runs.status, 200);
+  assert.equal(runs.body.items[0].videos, 6);
+
+  const savedGen = await env.http(`/api/muse-chat/threads/${thread.id}/save-generation`, {
+    actor: 'member',
+    method: 'POST',
+    body: { messageId: msg2.id, attachmentId: msg2.attachments[0].id }
+  });
+  assert.equal(savedGen.status, 200);
+  assert.equal(savedGen.body.generation.requestedDuration, 60);
+
+  // Turn 3: video remaining is 0 (image remaining > 0) -> delivered video is hidden.
+  assert.equal((await env.http(`/api/muse-chat/threads/${thread.id}/messages`, {
+    actor: 'member', method: 'POST', body: { text: 'turn 3' }
+  })).status, 202);
+  const done3 = await waitTurnIdle(env, thread.id, 'member');
+  const msg3 = done3.thread.messages.at(-1);
+  assert.equal(msg3.stage, 'completed');
+  assert.equal(msg3.attachments.length, 0);
+  assert.equal(msg3.usage.videos, 0);
+  assert.equal(msg3.usage.hiddenVideos, 1);
+  assert.deepEqual(done3.quota.video, { limit: 5, used: 7, remaining: 0 });
 });

@@ -153,6 +153,7 @@
 .mc-library-toolbar,.mc-library-pager,.mc-library-heading,.mc-library-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .mc-library-toolbar,.mc-library-heading{justify-content:space-between}
 .mc-library-toolbar .field{min-width:130px;margin:0}
+.mc-library-toolbar [data-mc-refresh]{margin-left:auto}
 .mc-library-toolbar .button,.mc-library-pager .button,.mc-library-actions .button{min-height:44px}
 .mc-library-runs,.mc-library-media{display:grid;gap:12px;list-style:none;margin:0;padding:0}
 .mc-library-media{grid-template-columns:repeat(2,minmax(0,1fr))}

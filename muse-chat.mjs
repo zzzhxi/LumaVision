@@ -14,9 +14,10 @@ import {
   MuseGatewayError,
   MuseQuotaExhaustedError,
   createMuseEngine,
+  readVideoDuration,
   validateAttachment
 } from './muse-engine.mjs';
-import { createMuseQuota } from './muse-quota.mjs';
+import { createMuseQuota, videoQuotaUnits } from './muse-quota.mjs';
 import { createMuseOperations, MUSE_MEDIA_NAME_RE } from './muse-operations.mjs';
 import { HttpError, identify, limits } from './storage.mjs';
 
@@ -946,8 +947,16 @@ export function createMuseChat(storageRoot, {
             committedFiles.push({ mediaName, dstPath });
             const buf = await readFile(dstPath);
             const sha256 = item.sha256 || createHash('sha256').update(buf).digest('hex');
-            if (isVideo) deliveredVideos++;
-            else deliveredImages++;
+            let duration = null;
+            if (isVideo) {
+              duration = Number.isFinite(item.duration) && item.duration > 0 ? item.duration : null;
+              if (duration === null) {
+                duration = await readVideoDuration(dstPath, mime);
+              }
+              deliveredVideos += videoQuotaUnits(duration);
+            } else {
+              deliveredImages++;
+            }
             deliveredAttachments.push({
               id: mediaName,
               url: `/api/muse-chat/media/${mediaName}`,
@@ -955,7 +964,7 @@ export function createMuseChat(storageRoot, {
               mime: mime || EXT_TO_MIME[ext.toLowerCase()] || (isVideo ? 'video/mp4' : 'image/png'),
               name: String(item.name || `muse-${isVideo ? 'video' : 'image'}${ext}`).slice(0, 180),
               size: info.size,
-              duration: item.duration ?? null,
+              duration,
               width: item.width ?? null,
               height: item.height ?? null,
               sha256,
@@ -1130,7 +1139,7 @@ export function createMuseChat(storageRoot, {
             sourceName: 'Muse 对话',
             sourceType: 'muse',
             ratio,
-            duration: Math.max(1, Math.min(60, Math.round(att.duration || 5))),
+            duration: Math.max(1, Math.min(3600, Math.round(att.duration || 5))),
             upstreamId: msg.turnId
           }, { path: filePath, size: bytes.length, hash });
         }
@@ -1161,8 +1170,8 @@ export function createMuseChat(storageRoot, {
       };
     },
     operations,
-    listGeneratedMedia(type, page) {
-      const result = operations.listMedia(type, page);
+    listGeneratedMedia(type, page, pageSize) {
+      const result = operations.listMedia(type, page, pageSize);
       return { ...result, items: result.items.map(item => ({ ...item, inUse: mediaOwners.has(item.id) })) };
     },
     async deleteGeneratedMedia(id) {

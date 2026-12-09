@@ -3,6 +3,8 @@ const sourceTestPath = '/api/admin/generation-source-test';
 const accessPath = '/api/access';
 const adminAccessPath = '/api/admin/access';
 const schedulerPath = '/api/admin/generation-scheduler';
+const accessRecordPageSize = 5;
+const accessPageSizes = [5, 10, 20];
 const imageRatios = {
   '1:1': [1024, 1024, '正方形'],
   '9:16': [864, 1536, '竖图'],
@@ -66,23 +68,97 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
     if (!dialog.open) dialog.replaceChildren();
   });
 
-  function accessJobList(jobs, empty, canRelease = false, { compact = false } = {}) {
+  function accessJobList(jobs, empty, canRelease = false, { compact = false, offset = 0 } = {}) {
     if (!jobs.length) return `<p class="generation-help">${empty}</p>`;
     const rows = jobs.map((job, index) => {
+      const globalIndex = offset + index;
       const label = job.kind === 'video' ? '视频' : '生图';
       const unit = job.kind === 'video' ? '次' : '张';
       const status = job.status === 'pending' ? `预占 ${escape(job.amount)} ${unit}`
         : job.status === 'released' ? `已释放 ${escape(job.amount)} ${unit}` : `已用 ${escape(job.actual)} ${unit}`;
-      return `<li${compact ? ' data-access-extra' : ''}${compact ? ' hidden' : ''}><div>
+      return `<li><div>
         <div class="access-job-main"><strong>${label} · ${status}</strong></div>
         ${canRelease ? `<span>用户 ID <code>${escape(job.userId)}</code></span>` : ''}
-        <span class="access-job-id"${canRelease ? ` id="access-job-${index}"` : ''}>任务 ID <code>${escape(job.jobId)}</code> <span class="access-job-date">${escape(job.acceptedDate)}</span></span>
-      </div>${canRelease ? `<button type="button" class="button soft" data-release-index="${index}" aria-describedby="access-job-${index}">释放预占</button>` : ''}</li>`;
+        <span class="access-job-id"${canRelease ? ` id="access-job-${globalIndex}"` : ''}>任务 ID <code>${escape(job.jobId)}</code> <span class="access-job-date">${escape(job.acceptedDate)}</span></span>
+      </div>${canRelease ? `<button type="button" class="button soft" data-release-index="${globalIndex}" aria-describedby="access-job-${globalIndex}">释放预占</button>` : ''}</li>`;
     }).join('');
-    // 最近记录默认收起，只有点击按钮才展开，避免面板被历史记录撑长。
-    const more = compact && jobs.length
-      ? `<button type="button" class="button soft access-more" data-access-more aria-expanded="false">查看最近记录（${jobs.length} 条）</button>` : '';
-    return `<ul class="access-jobs${compact ? ' compact' : ''}">${rows}</ul>${more}`;
+    return `<ul class="access-jobs${compact ? ' compact' : ''}">${rows}</ul>`;
+  }
+
+  // 待结算任务、最近记录与待对账预占共用同一套分页与每页条数控制。
+  function attachPagedJobList(host, { empty, canRelease = false, compact = false, collapsible = false, label }) {
+    let jobs = [];
+    let page = 1;
+    let pageSize = accessRecordPageSize;
+    let expanded = !collapsible;
+
+    const render = () => {
+      if (!jobs.length) {
+        host.innerHTML = `<p class="generation-help">${empty}</p>`;
+        return;
+      }
+      if (collapsible && !expanded) {
+        host.innerHTML = `<button type="button" class="button soft access-more" data-access-more aria-expanded="false">查看${label}（${jobs.length} 条）</button>`;
+        return;
+      }
+      const totalPages = Math.max(1, Math.ceil(jobs.length / pageSize));
+      page = Math.min(Math.max(1, page), totalPages);
+      const start = (page - 1) * pageSize;
+      const slice = jobs.slice(start, start + pageSize);
+      const showControls = jobs.length > accessPageSizes[0] || pageSize !== accessPageSizes[0];
+      const sizeOptions = accessPageSizes.map(size => `<option value="${size}"${size === pageSize ? ' selected' : ''}>${size} 条</option>`).join('');
+      const pager = showControls ? `<div class="access-pager" role="group" aria-label="${label}分页">
+        <label class="access-page-size">每页显示<select data-access-page-size aria-label="${label}每页条数">${sizeOptions}</select></label>
+        ${totalPages > 1 ? `<button type="button" class="button soft access-more" data-access-page="-1"${page <= 1 ? ' disabled' : ''}>上一页</button>
+        <span>第 ${page} / ${totalPages} 页（共 ${jobs.length} 条）</span>
+        <button type="button" class="button soft access-more" data-access-page="1"${page >= totalPages ? ' disabled' : ''}>下一页</button>` : `<span>共 ${jobs.length} 条</span>`}
+      </div>` : '';
+      const toggle = collapsible ? '<button type="button" class="button soft access-more" data-access-more aria-expanded="true">收起最近记录</button>' : '';
+      const controls = pager || toggle ? `<div class="access-records-controls">${pager}${toggle}</div>` : '';
+      host.innerHTML = `${accessJobList(slice, empty, canRelease, { compact, offset: start })}${controls}`;
+    };
+
+    host.addEventListener('click', event => {
+      const more = event.target.closest('[data-access-more]');
+      if (more && collapsible) {
+        expanded = !expanded;
+        if (!expanded) page = 1;
+        render();
+        host.querySelector('[data-access-more]')?.focus();
+        return;
+      }
+      const pageButton = event.target.closest('[data-access-page]');
+      if (!pageButton || pageButton.disabled) return;
+      const delta = Number(pageButton.dataset.accessPage);
+      const totalPages = Math.max(1, Math.ceil(jobs.length / pageSize));
+      const nextPage = Math.min(Math.max(1, page + delta), totalPages);
+      if (nextPage === page) return;
+      page = nextPage;
+      render();
+      const same = host.querySelector(`[data-access-page="${delta}"]`);
+      const other = host.querySelector(`[data-access-page="${-delta}"]`);
+      const focusTarget = (same && !same.disabled && same) || (other && !other.disabled && other) || host.querySelector('[data-access-more]');
+      focusTarget?.focus();
+    });
+
+    host.addEventListener('change', event => {
+      const select = event.target.closest('[data-access-page-size]');
+      if (!select) return;
+      const nextSize = Number(select.value);
+      if (!accessPageSizes.includes(nextSize) || nextSize === pageSize) return;
+      pageSize = nextSize;
+      page = 1;
+      render();
+      host.querySelector('[data-access-page-size]')?.focus();
+    });
+
+    return {
+      getJobs: () => jobs,
+      setJobs(nextJobs) {
+        jobs = Array.isArray(nextJobs) ? nextJobs : [];
+        render();
+      }
+    };
   }
 
   function openAccess({ manage = false } = {}) {
@@ -188,6 +264,8 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
     };
     const personalStatus = query('[data-access-personal-status]');
     const refreshPersonal = query('[data-access-refresh]');
+    const pendingList = attachPagedJobList(query('[data-access-pending]'), { empty: '暂无待结算任务。', label: '待结算任务' });
+    const recordsList = attachPagedJobList(query('[data-access-records]'), { empty: '暂无额度记录。', compact: true, collapsible: true, label: '最近记录' });
     const loadPersonal = () => run(personalStatus, refreshPersonal, '正在读取每日额度…', async () => {
       const data = await request(accessPath);
       if (!current()) return '';
@@ -198,22 +276,11 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
         <tbody>${[['limit', '上限', true], ['used', '已用', false], ['reserved', '预占', false], ['remaining', '剩余', true]].map(([field, label, unlimited]) =>
           `<tr><th scope="row">${label}</th><td>${exempt && unlimited ? '不限' : escape(data.image[field] ?? '—')}</td><td>${exempt && unlimited ? '不限' : escape(data.video[field] ?? '—')}</td></tr>`).join('')}</tbody>
       </table>`;
-      query('[data-access-pending]').innerHTML = accessJobList(data.pending, '暂无待结算任务。');
-      query('[data-access-records]').innerHTML = accessJobList(data.records, '暂无额度记录。', false, { compact: true });
+      pendingList.setJobs(data.pending);
+      recordsList.setJobs(data.records);
       return exempt ? '管理员不占用每日额度。' : '每日额度已更新。';
     });
     refreshPersonal.addEventListener('click', loadPersonal);
-    // 最近记录默认收起，展开或收起不重新请求额度。
-    panel.addEventListener('click', event => {
-      const more = event.target.closest('[data-access-more]');
-      if (!more) return;
-      const list = more.previousElementSibling;
-      if (!list) return;
-      const expanded = more.getAttribute('aria-expanded') === 'true';
-      for (const row of list.querySelectorAll('[data-access-extra]')) row.hidden = expanded;
-      more.setAttribute('aria-expanded', String(!expanded));
-      more.textContent = expanded ? `查看最近记录（${list.children.length} 条）` : '收起最近记录';
-    });
 
     if (user.role === 'admin') {
       const defaultsForm = query('[data-access-defaults]');
@@ -309,26 +376,24 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
       const adminPending = query('[data-access-admin-pending]');
       const adminStatus = query('[data-access-admin-status]');
       const refreshAdmin = query('[data-access-admin-refresh]');
-      let pending = [];
-      const showPending = () => { adminPending.innerHTML = accessJobList(pending, '暂无待对账预占。', true); };
+      const adminPendingList = attachPagedJobList(adminPending, { empty: '暂无待对账预占。', canRelease: true, label: '待对账预占' });
       const loadPending = () => run(adminStatus, refreshAdmin, '正在读取待对账预占…', async () => {
         const data = await request(adminAccessPath);
-        if (current()) { pending = data.pending; showPending(); }
+        if (current()) adminPendingList.setJobs(data.pending);
         return '待对账预占已更新。';
       });
       refreshAdmin.addEventListener('click', loadPending);
       adminPending.addEventListener('click', event => {
         const button = event.target.closest('[data-release-index]');
         if (!button) return;
-        const { userId, jobId } = pending[Number(button.dataset.releaseIndex)];
+        const { userId, jobId } = adminPendingList.getJobs()[Number(button.dataset.releaseIndex)];
         run(adminStatus, button, '', async () => {
           if (!await confirmAction({ title: '释放额度预占', description: `确认任务 ${jobId} 已停止且没有结果？释放后该任务的预占额度将返还。`, label: '确认释放' }) || !current()) return '';
           adminStatus.textContent = '正在释放预占…';
           await request(`${adminAccessPath}/release`, { method: 'POST', body: { userId, jobId } });
           if (current()) {
             const restoreFocus = document.activeElement === button;
-            pending = pending.filter(job => job.userId !== userId || job.jobId !== jobId);
-            showPending();
+            adminPendingList.setJobs(adminPendingList.getJobs().filter(job => job.userId !== userId || job.jobId !== jobId));
             if (restoreFocus) refreshAdmin.focus();
             if (userId === user.id) loadPersonal();
           }

@@ -16,12 +16,15 @@ const reasons = {
   generation: 'Muse 对话未完成'
 };
 
-function pageOf(items, page) {
-  const pageSize = 24;
-  const pages = Math.max(1, Math.ceil(items.length / pageSize));
+const DEFAULT_PAGE_SIZE = 24;
+const MAX_PAGE_SIZE = 100;
+
+function pageOf(items, page, pageSize = DEFAULT_PAGE_SIZE) {
+  const size = Number.isSafeInteger(pageSize) && pageSize >= 1 ? Math.min(pageSize, MAX_PAGE_SIZE) : DEFAULT_PAGE_SIZE;
+  const pages = Math.max(1, Math.ceil(items.length / size));
   const current = Math.min(page, pages);
   items.sort((a, b) => b.startedAt - a.startedAt || b.id.localeCompare(a.id));
-  return { items: items.slice((current - 1) * pageSize, current * pageSize), total: items.length, page: current, pages };
+  return { items: items.slice((current - 1) * size, current * size), total: items.length, page: current, pages, pageSize: size };
 }
 
 export function createMuseOperations(chatDir, mediaDir, writeJsonAtomic) {
@@ -126,12 +129,12 @@ export function createMuseOperations(chatDir, mediaDir, writeJsonAtomic) {
     unfinishedDeletions() {
       return [...runs.values()].filter(record => record.kind === 'thread_delete' && record.status === 'running');
     },
-    listRuns(status, page) {
+    listRuns(status, page, pageSize) {
       const matches = [...runs.values()].filter(item => !status || item.status === status);
-      return pageOf(matches.map(({ media: files, threadUrl, accountId, pending, ...run }) => run), page);
+      return pageOf(matches.map(({ media: files, threadUrl, accountId, pending, ...run }) => run), page, pageSize);
     },
-    listMedia(type, page) {
-      return pageOf([...media.values()].filter(item => !type || item.type === type), page);
+    listMedia(type, page, pageSize) {
+      return pageOf([...media.values()].filter(item => !type || item.type === type), page, pageSize);
     },
     mediaEntry(id) {
       const item = media.get(id);

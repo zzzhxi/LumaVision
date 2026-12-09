@@ -42,12 +42,19 @@ export async function serveMuseChat(req, res, {
       const params = new URL(req.url, 'http://localhost').searchParams;
       const page = Number(params.get('page') ?? '1');
       if (!Number.isSafeInteger(page) || page < 1) throw new HttpError(400, '页码无效。');
+      const rawPageSize = params.get('pageSize');
+      const pageSize = rawPageSize === null ? undefined : Number(rawPageSize);
+      if (pageSize !== undefined && (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 100)) {
+        throw new HttpError(400, '每页条数无效。');
+      }
       const status = params.get('status') || '';
       const type = params.get('type') || '';
       if (status && !['running', 'completed', 'failed', 'cancelled'].includes(status)) throw new HttpError(400, '运行状态无效。');
       if (type && !['image', 'video'].includes(type)) throw new HttpError(400, '媒体类型无效。');
       res.setHeader('Cache-Control', 'private, no-store');
-      const data = path.endsWith('/runs') ? museChat.operations.listRuns(status, page) : museChat.listGeneratedMedia(type, page);
+      const data = path.endsWith('/runs')
+        ? museChat.operations.listRuns(status, page, pageSize)
+        : museChat.listGeneratedMedia(type, page, pageSize);
       sendJson(res, 200, data);
       return;
     }

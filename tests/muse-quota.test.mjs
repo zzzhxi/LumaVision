@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createApiAccess } from '../api-access.mjs';
-import { createMuseQuota } from '../muse-quota.mjs';
+import { createMuseQuota, videoQuotaUnits } from '../muse-quota.mjs';
 import { HttpError } from '../storage.mjs';
 
 const adminId = 'user-00000000-0000-4000-8000-000000000001';
@@ -128,4 +128,23 @@ test('global defaults apply next Beijing day, per-user reset works, and admin is
   assert.equal(adminGate.exempt, true);
   assert.equal(adminGate.allowImageDelivery, true);
   assert.equal(adminGate.allowVideoDelivery, true);
+});
+
+test('videoQuotaUnits bills 1 unit per 10 seconds with 0.5s tolerance', () => {
+  assert.equal(videoQuotaUnits(null), 1);
+  assert.equal(videoQuotaUnits(undefined), 1);
+  assert.equal(videoQuotaUnits(0), 1);
+  assert.equal(videoQuotaUnits(-1), 1);
+  assert.equal(videoQuotaUnits(2), 1);
+  assert.equal(videoQuotaUnits(10), 1);
+  assert.equal(videoQuotaUnits(10.04), 1);
+  assert.equal(videoQuotaUnits(10.5), 1);
+  assert.equal(videoQuotaUnits(10.51), 2);
+  assert.equal(videoQuotaUnits(20), 2);
+  assert.equal(videoQuotaUnits(20.5), 2);
+  assert.equal(videoQuotaUnits(20.6), 3);
+  assert.equal(videoQuotaUnits(59.8), 6);
+  assert.equal(videoQuotaUnits(60), 6);
+  assert.equal(videoQuotaUnits(60.5), 6);
+  assert.equal(videoQuotaUnits(60.6), 7);
 });

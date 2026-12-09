@@ -456,7 +456,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       <div class="mc-quota-row">
         <div class="mc-quota-label"><span>视频</span><strong class="${vidLeft === 0 ? 'is-zero' : ''}">${vidLeft} / ${vidLimit} 个</strong></div>
         <div class="mc-quota-bar"><span style="width:${vidPct}%"></span></div>
-      </div>`;
+      </div>
+      <p class="mc-quota-sub">视频按每 10 秒折算 1 个额度</p>`;
   }
 
   function renderThreadList() {
@@ -708,7 +709,20 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         if (msg.stage === 'completed' && msg.usage) {
           const parts = [];
           if (msg.usage.images > 0) parts.push(`生图 ${msg.usage.images} 张`);
-          if (msg.usage.videos > 0) parts.push(`视频 ${msg.usage.videos} 个`);
+          if (msg.usage.videos > 0) {
+            const videoAtts = (msg.attachments || []).filter(a => a.type === 'video');
+            if (videoAtts.length > 0 && msg.usage.videos > videoAtts.length) {
+              const allHaveDuration = videoAtts.every(a => Number.isFinite(a.duration) && a.duration > 0);
+              if (allHaveDuration) {
+                const totalSec = Math.round(videoAtts.reduce((sum, a) => sum + a.duration, 0));
+                parts.push(`视频 ${msg.usage.videos} 个（${videoAtts.length} 段共 ${totalSec} 秒，每 10 秒计 1 个）`);
+              } else {
+                parts.push(`视频 ${msg.usage.videos} 个（${videoAtts.length} 段成片，每 10 秒计 1 个）`);
+              }
+            } else {
+              parts.push(`视频 ${msg.usage.videos} 个`);
+            }
+          }
           const note = document.createElement('div');
           note.className = 'mc-usage-note';
           note.textContent = parts.length ? `本轮消耗额度：${parts.join(' · ')}` : '纯文字回复（不扣额度）';
@@ -1329,6 +1343,12 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         <label class="field">${isMedia ? '媒体类型' : '运行状态'}<select data-mc-operation-filter>
           <option value="">全部</option>${Object.entries(filters).map(([value, label]) => `<option value="${value}">${label}</option>`).join('')}
         </select></label>
+        <label class="field">每页显示<select data-mc-page-size>
+          <option value="6" selected>6 条</option>
+          <option value="12">12 条</option>
+          <option value="24">24 条</option>
+          <option value="48">48 条</option>
+        </select></label>
         <button type="button" class="button soft" data-mc-refresh>${mcIcon('refresh')}刷新</button>
       </div>
       <p class="generation-help" role="status" data-mc-operation-status></p>
@@ -1343,6 +1363,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     const alive = () => dialog.open && dialog.contains(list) && session().epoch === epoch;
     const list = dialog.querySelector('[data-mc-operation-list]');
     const filter = dialog.querySelector('[data-mc-operation-filter]');
+    const pageSizeSelect = dialog.querySelector('[data-mc-page-size]');
     const status = dialog.querySelector('[data-mc-operation-status]');
     const pager = dialog.querySelector('.mc-library-pager');
     const previous = pager.querySelector('[data-mc-page="-1"]');
@@ -1379,7 +1400,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
 
     async function load(requestedPage) {
       const seq = ++request;
-      const params = new URLSearchParams({ page: requestedPage, [filterKey]: filter.value });
+      const params = new URLSearchParams({ page: requestedPage, pageSize: pageSizeSelect.value, [filterKey]: filter.value });
       status.textContent = '正在加载…';
       list.setAttribute('aria-busy', 'true');
       previous.disabled = next.disabled = true;
@@ -1404,6 +1425,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     }
 
     filter.addEventListener('change', () => void load(1));
+    pageSizeSelect.addEventListener('change', () => void load(1));
     dialog.querySelector('[data-mc-refresh]').addEventListener('click', () => void load(page));
     previous.addEventListener('click', () => void load(page - 1));
     next.addEventListener('click', () => void load(page + 1));
@@ -1457,7 +1479,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
 
       <form class="mc-admin-section" data-mc-quota-defaults-form>
         <h3>Muse 对话全局默认每日额度</h3>
-        <p class="generation-help">独立于创作台额度，北京时间 0 点重置；纯文字对话不扣额度。保存后次日生效。</p>
+        <p class="generation-help">独立于创作台额度，北京时间 0 点重置；纯文字对话不扣额度，视频按每 10 秒折算 1 个（含 0.5 秒容差）。保存后次日生效。</p>
         <div class="access-fields">
           <label class="field">每日生图上限（张）<input type="number" name="imageDaily" min="0" max="9007199254740991" step="1" required disabled></label>
           <label class="field">每日视频上限（个）<input type="number" name="videoDaily" min="0" max="9007199254740991" step="1" required disabled></label>
