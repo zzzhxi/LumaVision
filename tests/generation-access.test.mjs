@@ -21,14 +21,14 @@ const videoFetch = async url => {
     return Response.json({ id: 'task_access' });
   }
   if (String(url).endsWith('/videos/task_access')) return Response.json({ status: 'completed', url: '/v1/media/result.webm' });
-  if (String(url).endsWith('/models')) return Response.json({ data: [{ id: 'muse-video' }] });
+  if (String(url).endsWith('/models')) return Response.json({ data: [{ id: 'generic-video' }] });
   return new Response(await readFile(new URL('./fixtures/flower.webm', import.meta.url)));
 };
 
 async function setup(t) {
   videoOutcome = 'ok';
   const root = await mkdtemp(join(parent, 'generation-access-'));
-  let app = await createApp({ storageRoot: root, videoPollMs: 10, museImagePollMs: 10, videoFetch });
+  let app = await createApp({ storageRoot: root, videoPollMs: 10, imagePollMs: 10, videoFetch });
   const start = async () => { app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening'); };
   const stop = () => new Promise(done => { app.server.closeAllConnections?.(); app.server.close(done); });
   await start();
@@ -48,9 +48,9 @@ async function setup(t) {
     return { status: response.status, body: await response.json() };
   };
   const addSource = async () => {
-    const created = await http(sourcesPath, { method: 'POST', body: { name: 'Muse 视频', kind: 'video', type: 'muse',
-      baseUrl: 'http://127.0.0.1:18610/v1', apiKey: key, enabled: true,
-      models: [{ id: 'muse-video', name: 'Muse Video', category: 'Muse Video' }] } });
+    const created = await http(sourcesPath, { method: 'POST', body: { name: '通用视频', kind: 'video', type: 'openai',
+      baseUrl: 'http://generic.test/v1', apiKey: key, enabled: true,
+      models: [{ id: 'generic-video', name: '通用视频模型', category: 'Kling' }] } });
     assert.equal(created.status, 201, JSON.stringify(created.body));
     return created.body.source;
   };
@@ -62,7 +62,7 @@ async function setup(t) {
   const metadata = (source, overrides = {}) => ({ requestId: randomUUID(), prompt: '海', ratio: '16:9', duration: 5,
     category: '自然', modelId: modelKey(source.id, source.models[0].id), ...overrides });
   return { root, users, http, addSource, submit, metadata, get app() { return app; },
-    async restart() { await stop(); app = await createApp({ storageRoot: root, videoPollMs: 10, museImagePollMs: 10, videoFetch }); await start(); } };
+    async restart() { await stop(); app = await createApp({ storageRoot: root, videoPollMs: 10, imagePollMs: 10, videoFetch }); await start(); } };
 }
 
 test('个人 Key 已移除，额度由管理员接口设置并可恢复默认', async t => {
@@ -79,14 +79,19 @@ test('个人 Key 已移除，额度由管理员接口设置并可恢复默认', 
   assert.equal(JSON.stringify(saved).includes('keyHash'), false);
 });
 
-test('网站视频使用每日额度，失败释放且待对账可人工释放', async t => {
+test('网站视频使用每日额度，失败释放且待对账可人工释放；启用 Muse 对话后分类目录包含 Muse 分类', async t => {
   const env = await setup(t);
   const source = await env.addSource();
-  // 画廊筛选标签只返回后台已配置的模型分类，未配置的模型不产生标签。
+  // 画廊筛选标签只返回后台已配置的模型分类；启用 Muse 对话后附加 Muse Image / Muse Video。
   const categories = await env.http('/api/generation/categories');
   assert.equal(categories.status, 200);
-  assert.deepEqual(categories.body.video, ['Muse Video']);
+  assert.deepEqual(categories.body.video, ['Kling']);
   assert.deepEqual(categories.body.image, []);
+  assert.equal((await env.http('/api/admin/muse-chat/config', { method: 'PUT', body: { enabled: true } })).status, 200);
+  const withMuse = await env.http('/api/generation/categories');
+  assert.deepEqual(withMuse.body.image, ['Muse Image']);
+  assert.deepEqual(withMuse.body.video, ['Kling', 'Muse Video']);
+  assert.deepEqual((await env.http('/api/generation/categories?scope=configured')).body, categories.body);
   await env.http('/api/admin/access/' + env.users.member.id, { method: 'PUT', body: { imageDaily: 5, videoDaily: 1 } });
   const submitted = await env.submit(env.metadata(source), 'member');
   assert.equal(submitted.status, 202);
@@ -123,17 +128,18 @@ test('网站视频使用每日额度，失败释放且待对账可人工释放',
   videoOutcome = 'ok';
 });
 
-test('新引擎视频提交中断后使用相同幂等键续提交，不产生第二个上游任务', async t => {
+test('旧 muse2api 管理与生图路由已移除，同请求编号视频重放返回既有任务', async t => {
   const env = await setup(t);
+  assert.equal((await env.http('/api/admin/muse/')).status, 404);
+  assert.equal((await env.http('/api/generations/muse/' + randomUUID())).status, 404);
   const source = await env.addSource();
   const input = env.metadata(source);
   const form = new FormData(); form.set('metadata', JSON.stringify(input));
   const first = await env.http('/api/video-jobs', { method: 'POST', body: form });
   assert.equal(first.status, 202);
-  await env.restart();
-  const current = await env.http('/api/video-jobs/' + first.body.job.id);
-  assert.ok(['accepted', 'submitting', 'queued', 'processing', 'saving', 'succeeded'].includes(current.body.job.status), JSON.stringify(current.body));
-  assert.equal((await env.http('/api/video-jobs', { method: 'POST', body: form })).body.job.id, first.body.job.id);
+  const replay = await env.http('/api/video-jobs', { method: 'POST', body: form });
+  assert.equal(replay.status, 202);
+  assert.equal(replay.body.job.id, first.body.job.id);
 });
 
 test('总并发为 2 时两个不同用户的任务可同时派发，额度分别结算', async t => {

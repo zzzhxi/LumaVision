@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../server.mjs';
+import { createApiAccess } from '../api-access.mjs';
 import { modelKey } from '../generation-sources.mjs';
 
 const key = 'offline-video-key';
@@ -51,9 +52,9 @@ async function setup(t, handler, { waitMs = 2000 } = {}) {
     assert.equal(response.status, 200);
   }
   async function addSource(overrides = {}) {
-    const response = await http(sourcesPath, { method: 'POST', body: { name: 'Muse 视频', kind: 'video', type: 'muse',
-      baseUrl: 'http://127.0.0.1:18610/v1', apiKey: key, enabled: true,
-      models: [{ id: 'muse-video', name: 'Muse Video', category: 'Muse Video' }], ...overrides } });
+    const response = await http(sourcesPath, { method: 'POST', body: { name: '通用视频', kind: 'video', type: 'openai',
+      baseUrl: 'http://generic.test/v1', apiKey: key, enabled: true,
+      models: [{ id: 'generic-video', name: '通用视频', category: 'Kling', minDuration: 5, maxDuration: 10 }], ...overrides } });
     const body = await response.json();
     assert.equal(response.status, 201, JSON.stringify(body));
     return body.source;
@@ -78,7 +79,7 @@ async function setup(t, handler, { waitMs = 2000 } = {}) {
     assert.fail('任务未进入 ' + status + ': ' + JSON.stringify(payload));
   }
   const modelId = source => modelKey(source.id, source.models[0].id);
-  return { http, submit, until, addSource, modelId, calls, users, cookies, async restart(downtime = 0) { await stop(); await delay(downtime); await start(); } };
+  return { storageRoot, get app() { return app; }, http, submit, until, addSource, modelId, calls, users, cookies, async restart(downtime = 0) { await stop(); await delay(downtime); await start(); } };
 }
 
 test('视频来源由管理员维护，参考图和特殊比例送往指定来源，成片私有且可投稿', async t => {
@@ -89,7 +90,7 @@ test('视频来源由管理员维护，参考图和特殊比例送往指定来�
       return Response.json({ id: 'task_fixture', status: 'queued', progress: 10 });
     }
     if (url.endsWith('/videos/task_fixture')) return Response.json({ status: 'completed', url: '/v1/media/result.webm' });
-    assert.equal(url, 'http://127.0.0.1:18610/v1/media/result.webm');
+    assert.equal(url, 'http://generic.test/v1/media/result.webm');
     return new Response(video);
   });
   assert.equal((await env.http(sourcesPath, { actor: 'member' })).status, 403);
@@ -102,7 +103,7 @@ test('视频来源由管理员维护，参考图和特殊比例送往指定来�
   assert.equal(options.videoAvailable, true);
   assert.equal(options.videoModels[0].id, env.modelId(source));
   assert.equal(JSON.stringify(options).includes(key), false);
-  assert.equal((await env.submit(metadata({ modelId: 'muse-video' }))).status, 400);
+  assert.equal((await env.submit(metadata({ modelId: 'generic-video' }))).status, 400);
   const input = metadata({ modelId: env.modelId(source) });
   const accepted = await env.submit(input, true);
   assert.equal(accepted.status, 202);
@@ -111,7 +112,7 @@ test('视频来源由管理员维护，参考图和特殊比例送往指定来�
   assert.equal((await env.submit(input, true)).job.id, accepted.job.id);
   assert.equal((await env.submit({ ...input, duration: 10 }, true)).status, 409);
   assert.equal(env.calls.filter(url => url.endsWith('/videos')).length, 1);
-  assert.equal(submission.model, 'muse-video');
+  assert.equal(submission.model, 'generic-video');
   assert.equal(submission.size, '4:3');
   assert.equal(submission.duration, 5);
   assert.match(submission.extra, /4:3/);
@@ -120,9 +121,9 @@ test('视频来源由管理员维护，参考图和特殊比例送往指定来�
   const { generations: [record] } = await (await env.http('/api/user/generations')).json();
   assert.equal(record.id, done.generationId);
   assert.equal(record.type, 'video');
-  assert.equal(record.provider, 'Muse');
+  assert.equal(record.provider, 'OpenAI-compatible');
   assert.equal(record.sourceId, source.id);
-  assert.equal(record.modelId, 'muse-video');
+  assert.equal(record.modelId, 'generic-video');
   assert.equal(record.media[0].mime, 'video/webm');
   assert.equal((await env.http(record.media[0].url, { actor: 'member' })).status, 404);
   const range = await env.http(record.media[0].url, { headers: { Range: 'bytes=0-15' } });
@@ -130,19 +131,19 @@ test('视频来源由管理员维护，参考图和特殊比例送往指定来�
   assert.deepEqual(Buffer.from(await range.arrayBuffer()), video.subarray(0, 16));
 
   const body = new FormData();
-  body.set('metadata', JSON.stringify({ ...input, id: 'work-' + randomUUID(), revision: 0, type: 'video', model: 'Muse Video', intent: 'submit', generationId: record.id, media: [{ existing: record.media[0].id }] }));
+  body.set('metadata', JSON.stringify({ ...input, id: 'work-' + randomUUID(), revision: 0, type: 'video', model: 'Kling', intent: 'submit', generationId: record.id, media: [{ existing: record.media[0].id }] }));
   const result = await env.http('/api/works', { method: 'POST', body });
   assert.equal(result.status, 200, await result.clone().text());
   const { work } = await result.json();
   assert.equal(work.type, 'video');
-  assert.equal(work.modelId, 'muse-video');
+  assert.equal(work.modelId, 'generic-video');
   assert.equal(work.generationId, record.id);
   assert.equal((await env.http('/api/generations/' + record.id, { method: 'DELETE' })).status, 409);
   body.set('metadata', JSON.stringify({ ...input, requestId: randomUUID(), id: work.id, revision: work.revision, type: 'video',
-    model: 'Kling', intent: 'submit', media: [{ existing: work.media[0].id }] }));
+    model: 'Seedance', intent: 'submit', media: [{ existing: work.media[0].id }] }));
   const edit = await env.http('/api/works', { method: 'POST', body });
   assert.equal(edit.status, 200);
-  assert.equal((await edit.json()).work.model, 'Muse Video');
+  assert.equal((await edit.json()).work.model, 'Kling');
 });
 
 test('通用视频来源使用同一异步协议，支持 1–60 秒自定义时长并按来源记录', async t => {
@@ -204,7 +205,7 @@ test('重启后按任务连接快照续传，来源停用不影响已接收任�
   assert.equal(restored.id, job.id);
   assert.equal(restored.ratio, '9:16');
   assert.equal(restored.duration, 8);
-  assert.equal(restored.model, 'Muse Video');
+  assert.equal(restored.model, 'Kling');
   assert.equal(restored.progress, 15);
   // 任务使用提交时的连接快照，不会转到停用或改址后的来源。
   assert.equal(env.calls.filter(url => url.startsWith('http://127.0.0.1:19999')).length, 0);
@@ -269,29 +270,57 @@ test('派发中途重启保留待确认状态并拒绝重复派发', async t => 
   assert.equal(env.calls.filter(url => url.endsWith('/videos')).length, 1);
 });
 
-test('固定引擎派发中断后按原幂等键续提交，不产生第二个上游任务', async t => {
-  const keys = [];
-  let interrupted = true;
-  const env = await setup(t, async (url, options) => {
-    if (url.endsWith('/videos')) {
-      keys.push(options.headers['Idempotency-Key']);
-      if (interrupted) return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true }));
-      return Response.json({ id: 'task_resume_by_key' });
+test('旧 Muse 视频先核对成片，未派发才释放额度，已派发或结果未知保留待对账', async t => {
+  const env = await setup(t, async () => Response.json({}));
+  const author = env.users.member;
+  const access = createApiAccess(env.storageRoot, { isActiveUser: async () => author });
+  const directory = join(env.storageRoot, 'video-jobs');
+  await mkdir(directory, { recursive: true });
+  const staged = join(env.storageRoot, 'migrated.webm');
+  await writeFile(staged, video);
+  const fixtures = [
+    { status: 'saving', upstreamId: 'finished', expected: 'succeeded' },
+    { status: 'accepted', expected: 'failed' },
+    { status: 'processing', upstreamId: 'still-running', expected: 'submission_unknown' },
+    { status: 'submitting', expected: 'submission_unknown' }
+  ];
+  for (const fixture of fixtures) {
+    const { expected, ...fields } = fixture;
+    const id = 'video-' + randomUUID();
+    const job = {
+      id, generationId: 'generation-' + randomUUID(), requestId: randomUUID(),
+      quotaEnforced: true, quotaSettled: true, quotaJobId: id,
+      authorId: author.id, author: author.nickname,
+      model: 'Muse Video', modelId: 'muse-video',
+      sourceType: 'muse', sourceSnapshot: { baseUrl: 'http://127.0.0.1:18610/v1', apiKey: key, type: 'muse' },
+      title: '遗留视频', prompt: 'sea', category: '自然风光', ratio: '16:9', duration: 5,
+      references: [], progress: 20, created: Date.now(), ...fields
+    };
+    fixture.job = job;
+    await access.reserve(author.id, 'video', 1, id);
+    if (expected === 'succeeded') {
+      await env.app.generations.recordVideo(job, { path: staged, size: video.length, hash: createHash('sha256').update(video).digest('hex') });
     }
-    if (url.endsWith('/videos/task_resume_by_key')) return Response.json({ status: 'completed', url: '/v1/media/result.webm' });
-    return new Response(video);
-  });
-  const source = await env.addSource();
-  const input = metadata({ modelId: env.modelId(source) });
-  const { job } = await env.submit(input, true);
-  await env.until(job.id, 'submitting');
-  interrupted = false;
-  await env.restart();
-  const done = await env.until(job.id, 'succeeded');
-  assert.ok(done.generationId);
-  assert.equal(keys.length, 2);
-  assert.equal(keys[0], keys[1]);
-  assert.equal((await env.submit(input, true)).job.id, job.id);
+    await writeFile(join(directory, id + '.json'), JSON.stringify(job));
+  }
+
+  for (let restart = 0; restart < 2; restart++) {
+    await env.restart();
+    for (const { expected, job } of fixtures) {
+      const response = await env.http(jobs + '/' + job.id, { actor: 'member' });
+      assert.equal(response.status, 200);
+      const migrated = (await response.json()).job;
+      assert.equal(migrated.status, expected);
+      if (expected === 'succeeded') assert.equal(migrated.generationId, job.generationId);
+      if (expected === 'submission_unknown') assert.match(migrated.error, /核对/);
+      const saved = JSON.parse(await readFile(join(directory, job.id + '.json'), 'utf8'));
+      assert.equal(saved.upstreamId, job.upstreamId);
+    }
+    const quota = (await (await env.http('/api/access', { actor: 'member' })).json()).video;
+    assert.equal(quota.reserved, 2);
+    assert.equal(quota.used, 1);
+  }
+  assert.equal(env.calls.some(url => url.includes('18610')), false);
 });
 
 test('待确认视频保留额度但释放执行槽，活跃任务拒绝人工释放', async t => {
@@ -376,7 +405,7 @@ test('删除来源需要无活动任务、停用全部模型并二次确认', as
   }
   assert.equal((await env.http(sourcesPath + '/' + source.id, { method: 'DELETE', body: {} })).status, 400);
   assert.equal((await env.http(sourcesPath + '/' + source.id, { method: 'DELETE', body: { confirm: true } })).status, 409);
-  const removed = await env.http(sourcesPath + '/' + source.id, { method: 'PUT', body: { models: [{ id: 'muse-video', name: 'Muse Video', category: 'Muse Video', enabled: false }] } });
+  const removed = await env.http(sourcesPath + '/' + source.id, { method: 'PUT', body: { models: [{ id: 'generic-video', name: '通用视频', category: 'Kling', enabled: false }] } });
   assert.equal(removed.status, 200);
   assert.equal((await env.http(sourcesPath + '/' + source.id, { method: 'DELETE', body: { confirm: true } })).status, 409);
   assert.equal((await (await env.http(sourcesPath)).json()).sources.some(item => item.id === source.id), true);

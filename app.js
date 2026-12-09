@@ -20,6 +20,8 @@ const icons = {
  key:'M15.5 7.5a4.5 4.5 0 1 0-3.2 7.7L4 21v-3h3v-3h3l1.3-1.3a4.5 4.5 0 0 0 4.2-6.2zM16.5 7.5h.01',
  lock:'M7 11V7a5 5 0 0 1 10 0v4M5 11h14a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1z',
  upload:'M12 16V4m-5 5 5-5 5 5M4 17v3h16v-3', layers:'m12 3 9 4.5-9 4.5-9-4.5zM3 12l9 4.5 9-4.5M3 16.5 12 21l9-4.5',
+ 'message-square':'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z',
+ users:'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 7a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75',
  'x-social':'M4 3h4l12 18h-4zM20 3 4 21'
 };
 const icon = (name) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${icons[name] || icons.sparkles}"/></svg>`;
@@ -32,7 +34,7 @@ const storedDrafts = read('drafts', []);
 const safeDrafts = Array.isArray(storedDrafts) ? storedDrafts.filter(p => p && typeof p.id === 'string' && p.id.startsWith('custom-') && typeof p.title === 'string' && typeof p.prompt === 'string' && ['image','video'].includes(p.type) && Array.isArray(p.tags)) : [];
 const storedSaved = read('saved', []);
 const workStatusLabels={draft:'草稿',pending:'审核中',rejected:'审核驳回',withdrawn:'作品下架'};
-const state = { view:'explore', type:'all', category:'全部灵感', query:'', model:'all', sort:'featured', workStatus:'all', saved:new Set(Array.isArray(storedSaved) ? storedSaved.filter(x=>typeof x==='string') : []), drafts:safeDrafts, works:[], user:null, emailDelivery:'demo', myWorks:[], viewUser:null, userWorks:[], userViewId:null, reviewPending:[], reviewRejected:[], reviewWithdrawn:[], creatorPending:[], adminTab:'users', adminUsers:[], adminUserTotal:0, adminUserPages:1, adminUserCounts:null, adminUserError:'', adminUserFilters:{q:'',role:'all',status:'all',creatorStatus:'all',kind:'all',page:1} };
+const state = { view:'explore', type:'all', category:'全部灵感', query:'', model:'all', sort:'featured', workStatus:'all', saved:new Set(Array.isArray(storedSaved) ? storedSaved.filter(x=>typeof x==='string') : []), drafts:safeDrafts, works:[], user:null, emailDelivery:'demo', myWorks:[], viewUser:null, userWorks:[], userViewId:null, reviewPending:[], reviewRejected:[], reviewWithdrawn:[], creatorPending:[], adminTab:'users', adminUsers:[], adminUserTotal:0, adminUserPages:1, adminUserCounts:null, adminUserError:'', adminUserFilters:{q:'',role:'all',status:'all',creatorStatus:'all',kind:'all',page:1}, museChatThreadId:null, museChatEnabled:false };
 const storedStudioTab=read('studio-tab','drafts');
 state.studioTab=Object.hasOwn(studioTabs,storedStudioTab)?storedStudioTab:'drafts';
 state.generations=[];
@@ -565,6 +567,9 @@ function clearPrivateSession(){
   state.userWorks=[];state.viewUser=null;state.userViewId=null;state.generationError=false;
   state.reviewTotal=0;state.userWorksTotal=0;userCursor=null;userHistory=[];userCurrentCursor=null;
   currentPrompt=null;editingRecord=null;editingId=null;removedDraft=null;lastSubmission=null;
+  state.museChatThreadId=null;state.museChatEnabled=false;
+  if(typeof museChatUI!=='undefined')museChatUI?.dispose();
+  if(typeof document!=='undefined')renderMuseChatAvailability(false,{refresh:false});
   for(const id of ['detail','editor','creator','reject','confirm','profile','password','generation-settings','admin-user']){const dialog=$('#'+id);if(dialog?.open)dialog.close();}
   $('#detail').replaceChildren();$('#page-view').replaceChildren();$('#studio-status').hidden=true;
   workMap.clear();workMapSources=[];
@@ -597,6 +602,7 @@ async function loadSession(){
   }
   catch{if(epoch!==sessionEpoch)return;state.user=null;}
   renderAccount();
+  void syncMuseChatNav();
   if(state.user){
     generationUI.prefetchConfig();
     if(state.user.role==='admin'&&state.view==='admin'&&state.adminTab==='generation')generationUI.prefetchSources();
@@ -638,7 +644,7 @@ async function loadMyWorks({silent=false}={}){
   if(state.view==='profile')renderPageView();
   if(location.hash.startsWith('#prompt/'))route();
 }
-const videoJobLabels={accepted:'等待提交',submitting:'正在提交',queued:'Muse 排队中',processing:'正在生成视频',saving:'正在保存成片',failed:'生成失败',submission_unknown:'提交结果待确认'};
+const videoJobLabels={accepted:'等待提交',submitting:'正在提交',queued:'排队中',processing:'正在生成视频',saving:'正在保存成片',failed:'生成失败',submission_unknown:'提交结果待确认'};
 const videoJobActive=job=>job.status!=='failed'&&job.status!=='submission_unknown';
 const isVideoJobView=()=>state.view==='drafts'&&state.studioTab==='generations'&&Boolean(state.user);
 let videoJobs=[],videoJobsTimer,videoJobsSeq=0,videoJobsError=false;
@@ -679,6 +685,7 @@ async function loadGenerations(includeVideoJobs=true,{silent=false}={}){
 function applySession(user){
   if(state.user?.id!==user?.id)clearPrivateSession();
   state.user=user;state.generations=[];state.generationError=false;renderAccount();
+  void syncMuseChatNav();
   if(user)generationUI.prefetchConfig();
   loadMyWorks({silent:!['creations','drafts','profile'].includes(state.view)});
   loadGenerations(true,{silent:state.view!=='drafts'});
@@ -686,7 +693,7 @@ function applySession(user){
 async function logout(){
   try{await requestJson('/api/auth/logout',{method:'POST'});}catch(error){toast(error.message || '退出登录失败，请重试。');return;}
   clearPrivateSession();state.user=null;renderAccount();render();
-  if(['profile','review','admin'].includes(state.view)||state.view==='user')go('explore');
+  if(['profile','review','admin','muse-chat'].includes(state.view)||state.view==='user')go('explore');
   toast('已退出登录');
 }
 function renderAccount(){
@@ -754,10 +761,66 @@ async function openLogin(){
   if ($('#detail').open) $('#detail').close();
   authDialog.open();
 }
+let museChatUI=null,museChatPromise=null;
+async function getMuseChatUI(){
+  if(museChatUI)return museChatUI;
+  if(!museChatPromise){
+    museChatPromise=import('./muse-chat-ui.js').then(({createMuseChatUI})=>{
+      museChatUI=createMuseChatUI({
+        request:requestJson,
+        session:()=>({user:state.user,epoch:sessionEpoch}),
+        escape,
+        toast,
+        confirmAction:confirmDelete,
+        icon,
+        login:()=>{afterLogin=()=>{if(state.view==='muse-chat')void openMuseChat();};openLogin();},
+        onGenerationSaved:()=>{void loadGenerations(false,{silent:true});},
+        onConfigChanged:()=>{void syncMuseChatNav();}
+      });
+      return museChatUI;
+    }).catch(err=>{museChatPromise=null;throw err;});
+  }
+  return museChatPromise;
+}
+async function syncMuseChatNav(){
+  const epoch=sessionEpoch;
+  const hasMenu=()=>Boolean(state.user&&(state.museChatEnabled||state.user.role==='admin'));
+  renderMuseChatAvailability(hasMenu());
+  if(!state.user){state.museChatEnabled=false;return;}
+  try{
+    const url=new URL('./api/muse-chat/status',import.meta.url).pathname;
+    const response=await fetch(url,{cache:'no-store'});
+    if(!response.ok||epoch!==sessionEpoch)return;
+    const data=await response.json().catch(()=>({}));
+    if(epoch!==sessionEpoch||!state.user)return;
+    state.museChatEnabled=Boolean(data.enabled);
+    renderMuseChatAvailability(hasMenu());
+  }catch{}
+}
+function renderMuseChatAvailability(visible,options){
+  const nav=document.querySelector('[data-view="muse-chat"]');
+  if(nav)nav.hidden=!visible;
+  renderModelCategories(options);
+}
+async function openMuseChat(){
+  if(!state.user&&sessionPromise){await sessionPromise.catch(()=>{});if(state.view!=='muse-chat')return;}
+  const host=$('#page-view');if(!host)return;
+  const epoch=sessionEpoch;
+  try{
+    const ui=await getMuseChatUI();
+    if(state.view!=='muse-chat'||epoch!==sessionEpoch)return;
+    await ui.mount(host,{threadId:state.museChatThreadId});
+  }catch(error){
+    if(state.view==='muse-chat'&&epoch===sessionEpoch){
+      host.innerHTML=`<div class="page-wrap"><div class="page-empty"><h3>无法加载 Muse 对话</h3><p>${escape(error.message||'请刷新页面后重试')}</p></div></div>`;
+    }
+  }
+}
 function renderPageView(){
   if(state.view==='profile')renderProfile();
   else if(state.view==='review')openReview();
   else if(state.view==='admin')openAdmin();
+  else if(state.view==='muse-chat'){void openMuseChat();return;}
   const host=$('#page-view');
   if(host&&!reduceMotion.matches){host.classList.remove('entering');void host.offsetWidth;host.classList.add('entering');}
   setupMotionIndicators(host);
@@ -951,7 +1014,8 @@ async function openUserPage(id,cursor=null){
     state.view='user';state.userViewId=id;
     renderViewActions();
     document.body.classList.add('view-page');
-    document.body.classList.remove('view-secondary');
+    document.body.classList.remove('view-secondary','view-muse-chat');
+    museChatUI?.unmount();
     const host=$('#page-view');
     host.hidden=false;
     const heroHtml=preview
@@ -996,7 +1060,7 @@ function renderUserPage(){
   decorate(host);
   host.querySelectorAll('.card-open img').forEach(img=>img.addEventListener('error',()=>img.closest('.card-visual')?.classList.add('image-failed'),{once:true}));
 }
-const adminTabOrder=['users','works','creators','generation'];
+const adminTabOrder=['users','works','creators','generation','muse'];
 let pendingAdminTabDir=0;
 function goAdmin(tab='users'){
   clearTimeout(adminSearchTimer);adminSearchTimer=null;
@@ -1014,7 +1078,8 @@ function adminShell(content){
     ['users','用户管理',counts?.total],
     ['works','作品审核',state.reviewTotal??state.reviewPending?.length],
     ['creators','创作者申请',state.creatorPending?.length],
-    ['generation','生成服务',null]
+    ['generation','通用生成服务',null],
+    ['muse','Muse 生成服务',null]
   ];
   return `<div class="page-wrap">
     <button class="page-back" data-action="back-page">${icon('arrow-left')}<span>返回</span></button>
@@ -1161,7 +1226,7 @@ async function openAdmin(){
     if(!hasWarm||JSON.stringify([state.reviewPending,state.reviewRejected,state.reviewWithdrawn,state.creatorPending,state.adminUserCounts])!==prevJson)renderAdminReview();
     return;
   }
-  generationUI.prefetchSources();
+  if(state.adminTab==='generation')generationUI.prefetchSources();
   renderAdminPage();
   if(!state.adminUserCounts){
     void loadAdminCounts().then(()=>{if(seq===pageSeq&&state.view==='admin')syncAdminMeta(host);});
@@ -1171,15 +1236,29 @@ function renderAdminPage(){
   const host=$('#page-view');
   if(state.adminTab==='users'){renderAdminUsers();return;}
   if(state.adminTab==='works'||state.adminTab==='creators'){renderAdminReview();return;}
+  if(state.adminTab==='muse'){
+    host.innerHTML=adminShell(`<section class="card-block admin-generation-card">
+      <div><h3 class="block-title">Muse 对话服务与额度</h3><p class="profile-hint">独立控制「Muse 对话」功能开关、单轮超时与用户每日生图/视频默认及单独额度。</p></div>
+      <button type="button" class="button dark" data-action="admin-muse-chat-settings" aria-haspopup="dialog">${icon('message-square')}打开服务与额度</button>
+    </section><section class="card-block admin-generation-card">
+      <div><h3 class="block-title">Muse 账号池</h3><p class="profile-hint">导入 Cookie 或 accounts.json、按需保活、测试浏览器通道并轮询管理。</p></div>
+      <button type="button" class="button dark" data-action="admin-muse-chat-accounts" aria-haspopup="dialog">${icon('users')}管理 Muse 账号池</button>
+    </section><section class="card-block admin-generation-card">
+      <div><h3 class="block-title">Muse 运行记录</h3><p class="profile-hint">查看每轮对话的状态、耗时、出件数量与失败原因。</p></div>
+      <button type="button" class="button dark" data-action="admin-muse-chat-runs" aria-haspopup="dialog">${icon('sort')}查看运行记录</button>
+    </section><section class="card-block admin-generation-card">
+      <div><h3 class="block-title">Muse 媒体库</h3><p class="profile-hint">浏览、下载及管理对话生成的图片和视频。删除对话后仍会保留成片。</p></div>
+      <button type="button" class="button dark" data-action="admin-muse-chat-media" aria-haspopup="dialog">${icon('image')}打开媒体库</button>
+    </section>`);
+    finishAdminRender(host);
+    return;
+  }
   host.innerHTML=adminShell(`<section class="card-block admin-generation-card">
     <div><h3 class="block-title">生成来源</h3><p class="profile-hint">统一管理图片与视频来源：地址、密钥、模型别称、分类与能力；同名模型可来自不同厂家。</p></div>
     <button class="button dark" data-action="generation-settings">${icon('layers')}打开生成来源</button>
   </section><section class="card-block admin-generation-card">
     <div><h3 class="block-title">额度与并发管理</h3><p class="profile-hint">设置全局默认额度、用户单独额度与生成并发，并处理待对账预占。</p></div>
     <button type="button" class="button dark" data-action="admin-generation-access" aria-haspopup="dialog">${icon('key')}打开额度面板</button>
-  </section><section class="card-block admin-generation-card">
-    <div><h3 class="block-title">muse2api 管理</h3><p class="profile-hint">在原版管理页导入 Cookie、管理账号池、查看任务和媒体。</p></div>
-    <a class="button dark" href="/api/admin/muse/">${icon('arrow-up-right')}打开管理页</a>
   </section>`);
   finishAdminRender(host);
 }
@@ -1896,16 +1975,18 @@ function render({ animateGallery = true } = {}) {
 }
 let hasInitializedView = false;
 function setView(view, { transition = true } = {}) {
-  const nextView=['explore','collections','recent','creations','drafts','profile','review','admin'].includes(view)?view:'explore';
+  const nextView=['explore','collections','recent','creations','drafts','profile','review','admin','muse-chat'].includes(view)?view:'explore';
   const prevView=state.view;
+  if(prevView==='muse-chat'&&nextView!=='muse-chat')museChatUI?.unmount();
   hasInitializedView=true;
   state.view=nextView;
   renderViewActions();
-  const isPage=['profile','review','admin'].includes(state.view);
+  const isPage=['profile','review','admin','muse-chat'].includes(state.view);
   document.body.classList.toggle('view-secondary',state.view!=='explore');
   document.body.classList.toggle('view-page',isPage);
+  document.body.classList.toggle('view-muse-chat',state.view==='muse-chat');
   $('#page-view').hidden=!isPage;
-  const copy={explore:['发现灵感，<span>即刻开始。</span>','看见喜欢的画面，让它成为你的创作起点。','灵感画廊'],collections:['喜欢的，<span>都在这里。</span>','收藏触动你的画面，也留住属于自己的创意。','我的收藏'],recent:['新鲜灵感，<span>正在更新。</span>','最新上传的图片与视频，按时间倒序排列。','最近更新'],creations:['你的想法，<span>你的作品。</span>','管理发布草稿、审核状态、已发布与下架作品。','我的作品'],drafts:['创作，从<span>一个想法开始。</span>','打磨提示词、整理参考图，在这里开始创作和管理草稿。','创作台'],profile:['你的空间，<span>由此开始。</span>','管理昵称、社交主页与作品审核状态。','个人资料'],review:['作品审核，<span>一目了然。</span>','通过或驳回用户提交的上传作品。','审核管理'],admin:['管理后台，<span>一处处理。</span>','管理账号、审核作品与创作者申请，并配置生成服务。','管理后台']}[state.view];
+  const copy={explore:['发现灵感，<span>即刻开始。</span>','看见喜欢的画面，让它成为你的创作起点。','灵感画廊'],collections:['喜欢的，<span>都在这里。</span>','收藏触动你的画面，也留住属于自己的创意。','我的收藏'],recent:['新鲜灵感，<span>正在更新。</span>','最新上传的图片与视频，按时间倒序排列。','最近更新'],creations:['你的想法，<span>你的作品。</span>','管理发布草稿、审核状态、已发布与下架作品。','我的作品'],drafts:['创作，从<span>一个想法开始。</span>','打磨提示词、整理参考图，在这里开始创作和管理草稿。','创作台'],profile:['你的空间，<span>由此开始。</span>','管理昵称、社交主页与作品审核状态。','个人资料'],review:['作品审核，<span>一目了然。</span>','通过或驳回用户提交的上传作品。','审核管理'],admin:['管理后台，<span>一处处理。</span>','管理账号、审核作品与创作者申请，并配置生成服务。','管理后台'],'muse-chat':['Muse 对话，<span>直接创作。</span>','与 Muse 直接对话生成图片与视频，自动轮询账号池。','Muse 对话']}[state.view];
   $('#page-title').innerHTML=copy[0];$('.intro-copy').textContent=copy[1];$('#gallery-title').textContent=copy[2];
   state.query='';state.category='全部灵感';state.type='all';state.model='all';state.workStatus='all';$('#search').value='';
   if(isPage){
@@ -2148,26 +2229,38 @@ let creativeDraftId=null,creativeRefs=[],creativeSession=0,creativeEdited=false;
 const imageModels=['GPT Image','Nano Banana','Midjourney','FLUX','Seedream','Muse Image'];
 const videoModels=['Seedance','Kling','Wan','Hailuo','Muse Video'];
 function creativeModels(type){return [...(type==='video'?videoModels:imageModels)];}
-// 画廊「图片/视频」筛选标签以后台已配置的模型分类为准，未配置分类的模型不显示。
+// 创作台和探索灵感共用筛选栏，Muse 分类与对话菜单同步。
 const modelGroupLabels={image:'图片',video:'视频'};
+const museModelCategories={image:'Muse Image',video:'Muse Video'};
+let modelCategories={image:imageModels.filter(model=>model!==museModelCategories.image),video:videoModels.filter(model=>model!==museModelCategories.video)};
 async function syncModelCategories(){
   try{
-    const data=await requestJson('/api/generation/categories');
-    const renderGroup=(group,items)=>{
-      const host=document.querySelector(`.model-group[aria-label="${modelGroupLabels[group]}模型"]`);
-      if(!host)return;
-      const valid=[...new Set((Array.isArray(items)?items:[]).filter(item=>typeof item==='string'&&item.trim()).map(item=>item.trim()))];
-      const existing=[...host.querySelectorAll('button[data-model]')].map(button=>button.dataset.model);
-      if(host.hidden===(!valid.length)&&existing.length===valid.length&&existing.every((val,idx)=>val===valid[idx]))return;
-      host.hidden=!valid.length;
-      host.innerHTML=`<span class="model-group-label">${modelGroupLabels[group]}</span>`+
-        valid.map(category=>`<button data-model="${escape(category)}" class="${state.model===category?'active':''}" aria-pressed="${state.model===category}">${escape(category)}</button>`).join('');
-    };
-    renderGroup('image',data.image);renderGroup('video',data.video);
-    const known=new Set([...document.querySelectorAll('.model-group[aria-label$="模型"] button[data-model]')].map(button=>button.dataset.model));
-    if(state.model!=='all'&&!known.has(state.model)){state.model='all';render();}
-    else setupMotionIndicators(document.querySelector('.model-list')?.parentElement||document,{animate:false});
-  }catch{ /* 生成来源未配置或读取失败时保留页面静态标签 */ }
+    modelCategories=await requestJson('/api/generation/categories?scope=configured');
+  }catch{ /* 目录读取失败时沿用当前筛选项 */ }
+  renderModelCategories();
+}
+function renderModelCategories({refresh=true}={}){
+  const nav=document.querySelector('[data-view="muse-chat"]');
+  const hasMuse=nav&&!nav.hidden;
+  for(const group of Object.keys(modelGroupLabels)){
+    const host=document.querySelector(`.model-group[aria-label="${modelGroupLabels[group]}模型"]`);
+    if(!host)continue;
+    const items=Array.isArray(modelCategories[group])?[...modelCategories[group]]:[];
+    if(hasMuse)items.push(museModelCategories[group]);
+    const valid=[...new Set(items.filter(item=>typeof item==='string'&&item.trim()).map(item=>item.trim()))];
+    const existing=[...host.querySelectorAll('button[data-model]')].map(button=>button.dataset.model);
+    if(host.hidden===(!valid.length)&&existing.length===valid.length&&existing.every((val,idx)=>val===valid[idx]))continue;
+    host.hidden=!valid.length;
+    host.innerHTML=`<span class="model-group-label">${modelGroupLabels[group]}</span>`+
+      valid.map(category=>`<button data-model="${escape(category)}" class="${state.model===category?'active':''}" aria-pressed="${state.model===category}">${escape(category)}</button>`).join('');
+  }
+  const known=new Set([...document.querySelectorAll('.model-group[aria-label$="模型"] button[data-model]')].map(button=>button.dataset.model));
+  if(state.model!=='all'&&!known.has(state.model)){
+    state.model='all';
+    if(refresh)render();
+  }else if(refresh){
+    setupMotionIndicators(document.querySelector('.model-list')?.parentElement||document,{animate:false});
+  }
 }
 let creativePreview=null;
 function getCreative(){return {title:$('#creative-title').value.trim(),prompt:$('#creative-prompt').value.trim(),negative:$('#creative-negative').value.trim(),type:$('#creative-type').value,model:$('#creative-model').selectedOptions[0]?.textContent||'',modelId:$('#creative-model').selectedOptions[0]?.dataset.modelId||undefined,width:Number($('#creative-width')?.value)||1024,height:Number($('#creative-height')?.value)||1024,ratio:$('#creative-ratio').value,requestedDuration:$('#creative-type').value==='video'?Number($('#creative-duration')?.value)||5:undefined,category:$('#creative-category').value,count:Number($('#creative-count').value),previewImage:creativePreview?.url||null,previewLabel:creativePreview?.label||null,sourceId:creativePreview?.sourceId||null,references:creativeRefs.filter(ref=>!ref.file).map(({url,name,sourceId})=>({url,name,sourceId}))};}
@@ -2547,6 +2640,10 @@ document.addEventListener('click',event=>{
     case 'generation-settings':generationUI.openSettings();break;
     case 'generation-access':generationUI.openAccess();break;
     case 'admin-generation-access':generationUI.openAccess({manage:true});break;
+    case 'admin-muse-chat-settings':void getMuseChatUI().then(ui=>ui.openSettings()).catch(err=>toast(err.message||'加载 Muse 管理失败。'));break;
+    case 'admin-muse-chat-accounts':void getMuseChatUI().then(ui=>ui.openAccounts()).catch(err=>toast(err.message||'加载 Muse 管理失败。'));break;
+    case 'admin-muse-chat-runs':void getMuseChatUI().then(ui=>ui.openOperations('runs')).catch(err=>toast(err.message||'加载 Muse 运行记录失败。'));break;
+    case 'admin-muse-chat-media':void getMuseChatUI().then(ui=>ui.openOperations('media')).catch(err=>toast(err.message||'加载 Muse 媒体库失败。'));break;
     case 'edit-nickname':openNickname();break;
     case 'change-password':openPassword();break;
     case 'edit-social':openSocial(false);break;
@@ -2579,7 +2676,7 @@ document.addEventListener('click',event=>{
 let searchTimer;
 $('#search').addEventListener('input',event=>{state.query=event.target.value;clearTimeout(searchTimer);searchTimer=setTimeout(render,180);});
 $('#search').addEventListener('keydown',event=>{if(event.key==='Escape'&&!document.querySelector('dialog[open]')){event.preventDefault();closeSearch();}});
-document.addEventListener('keydown',event=>{if(event.key==='/'&&!['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)&&!document.querySelector('dialog[open]')){event.preventDefault();openSearch($('.gallery-search-toggle'));}});
+document.addEventListener('keydown',event=>{if(event.key==='/'&&!['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)&&!document.activeElement?.isContentEditable&&!document.querySelector('dialog[open]')){event.preventDefault();openSearch($('.gallery-search-toggle'));}});
 document.addEventListener('keydown',event=>{
   const tab=event.target instanceof Element?event.target.closest('[data-admin-tab]'):null;
   if(!tab||!['ArrowLeft','ArrowRight'].includes(event.key))return;
@@ -2611,11 +2708,18 @@ function route(){
     if(state.view!=='admin')setView('admin');else openAdmin();
     return;
   }
-  const adminMatch=/^admin(?:\/(users|works|creators|generation))?$/.exec(hash);
+  const adminMatch=/^admin(?:\/(users|works|creators|generation|muse))?$/.exec(hash);
   if(adminMatch){
     const tab=adminMatch[1]||'users';
     if(state.view!=='admin'){state.adminTab=tab;setView('admin');}
     else if(state.adminTab!==tab){state.adminTab=tab;openAdmin();}
+    return;
+  }
+  const museMatch=/^muse-chat(?:\/(mchat-[0-9a-f-]{36}))?$/.exec(hash);
+  if(museMatch){
+    state.museChatThreadId=museMatch[1]||null;
+    if(state.view!=='muse-chat')setView('muse-chat');
+    else void openMuseChat();
     return;
   }
   const view=['explore','collections','recent','creations','drafts','profile','review'].includes(hash)?hash:'explore';
@@ -2638,10 +2742,11 @@ decorate();
 setupMotionIndicators(document,{animate:false});
 sessionPromise=loadSession();
 void syncModelCategories();
-const initialHash=location.hash.slice(1),initialAdmin=/^admin(?:\/(users|works|creators|generation))?$/.exec(initialHash);
+const initialHash=location.hash.slice(1),initialAdmin=/^admin(?:\/(users|works|creators|generation|muse))?$/.exec(initialHash),initialMuseChat=/^muse-chat(?:\/(mchat-[0-9a-f-]{36}))?$/.exec(initialHash);
 if(initialAdmin)state.adminTab=initialAdmin[1]||'users';
 if(initialHash==='review')state.adminTab='works';
-const initialView=location.hash.startsWith('#prompt/')?'explore':(initialAdmin||initialHash==='review'?'admin':initialHash||'explore');
+if(initialMuseChat)state.museChatThreadId=initialMuseChat[1]||null;
+const initialView=location.hash.startsWith('#prompt/')?'explore':(initialAdmin||initialHash==='review'?'admin':(initialMuseChat?'muse-chat':initialHash||'explore'));
 setView(initialView,{transition:false});
 if(location.hash.startsWith('#prompt/')||location.hash.startsWith('#user/')||initialAdmin||initialHash==='review')route();
 if(storageIssue)toast('部分本地数据无法读取；你仍可浏览和导出提示词。');
@@ -2702,7 +2807,7 @@ async function removeVideoJob(button){
   const id=button.dataset.videoJobDelete,job=videoJobs.find(item=>item.id===id),epoch=sessionEpoch;
   if(!job||videoJobActive(job))return;
   const description=job.status==='submission_unknown'
-    ?'删除后，本地记录无法恢复。如果 Muse 已接收任务，仍可在 Muse 中查看。'
+    ?'删除后，本地记录无法恢复。如果来源服务已接收任务，仍可在来源服务中查看。'
     :'删除后，这条失败记录无法恢复。';
   if(!await confirmDelete({title:'删除这条视频任务？',description,label:'删除记录'})||epoch!==sessionEpoch)return;
   button.disabled=true;

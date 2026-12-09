@@ -1,0 +1,1425 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { copyFile, mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { extname, join } from 'node:path';
+import {
+  MuseAccountUnavailableError,
+  MuseAuthError,
+  createMuseAccounts
+} from './muse-accounts.mjs';
+import {
+  EXT_TO_MIME,
+  MAX_ATTACHMENTS,
+  MAX_ATTACHMENTS_TOTAL_BYTES,
+  MuseCancelledError,
+  MuseGatewayError,
+  MuseQuotaExhaustedError,
+  createMuseEngine,
+  validateAttachment
+} from './muse-engine.mjs';
+import { createMuseQuota } from './muse-quota.mjs';
+import { createMuseOperations, MUSE_MEDIA_NAME_RE } from './muse-operations.mjs';
+import { HttpError, identify, limits } from './storage.mjs';
+
+const THREAD_ID_RE = /^mchat-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const USER_ID_RE = /^user-[0-9a-f-]{36}$/;
+const MAX_PROMPT_CHARS = 64_000;
+const DELETION_FAILURES = {
+  account_busy: '绑定的 Muse 账号正忙，请管理员核对官网会话。',
+  missing_account: '绑定的 Muse 账号已停用、移除或缺少登录会话。',
+  invalid_target: '保存的地址无法确认为 Muse 旁支会话。',
+  thread_unavailable: '无法在 Muse 官网定位该会话。',
+  delete_control_unavailable: 'Muse 官网未显示可识别的会话删除入口。',
+  delete_confirmation_unavailable: 'Muse 官网未显示可识别的删除确认框。',
+  delete_not_verified: 'Muse 官网的删除结果无法确认，请管理员核对。'
+};
+
+function httpError(status, message, code) {
+  const err = new HttpError(status, message);
+  if (code) err.code = code;
+  return err;
+}
+
+function gcd(a, b) {
+  let x = Math.abs(Math.trunc(a));
+  let y = Math.abs(Math.trunc(b));
+  while (y) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x || 1;
+}
+
+function normalizeRatio(width, height, fallback) {
+  const w = Number(width);
+  const h = Number(height);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return fallback;
+  const divisor = gcd(w, h);
+  let rw = Math.round(w / divisor);
+  let rh = Math.round(h / divisor);
+  if (rw > 9999 || rh > 9999) {
+    const scale = Math.max(rw, rh) / 9999;
+    rw = Math.max(1, Math.min(9999, Math.round(rw / scale)));
+    rh = Math.max(1, Math.min(9999, Math.round(rh / scale)));
+  }
+  const candidate = `${rw}:${rh}`;
+  return /^[1-9]\d{0,3}:[1-9]\d{0,3}$/.test(candidate) && candidate.length <= 10 ? candidate : fallback;
+}
+
+function deriveTitle(text, files) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (clean) return clean.slice(0, 40);
+  if (files?.length) return String(files[0].name || '附件对话').slice(0, 40);
+  return '未命名对话';
+}
+
+function canRetryUnstartedConversation(thread) {
+  const replies = (thread.messages || []).filter(message => message.role === 'assistant');
+  return replies.some(message => message.failureKind === 'quota') &&
+    !replies.some(message => message.stage === 'completed');
+}
+
+export function createMuseChat(storageRoot, {
+  generations,
+  scheduler,
+  isActiveUser,
+  driver,
+  sessionFetch,
+  now = Date.now,
+  keepaliveIntervalMs = 30 * 60 * 1000,
+  quotaPollIntervalMs = 5 * 60 * 1000,
+  initialDelayMs = 60 * 1000,
+  quotaUsedRecheckSec = 30 * 60,
+  quotaExhaustedRecheckSec = 2 * 3600,
+  quotaStaleRecheckSec = 6 * 3600,
+  quotaMinRetrySec = 15 * 60
+}) {
+  const chatDir = join(storageRoot, 'muse-chat');
+  const configPath = join(chatDir, 'config.json');
+  const threadsRoot = join(chatDir, 'threads');
+  const mediaDir = join(chatDir, 'media');
+
+  const accounts = createMuseAccounts(storageRoot, { fetchImpl: sessionFetch, now });
+  const quota = createMuseQuota(storageRoot, { isActiveUser, now });
+  const engine = driver || createMuseEngine(storageRoot);
+  const operations = createMuseOperations(chatDir, mediaDir, writeJsonAtomic);
+
+  let config = { version: 1, enabled: false, turnTimeoutSec: 480 };
+  let configQueue = Promise.resolve();
+  const threadLocks = new Map();
+  const activeTurnByUser = new Set();
+  const activeTurns = new Map();
+  const pendingQuotaThreads = new Map();
+  const deletionJobs = new Map();
+  const mediaOwners = new Map(); // fileName -> { authorId, mime, name, type, path }
+
+  let started = false;
+  let closed = false;
+  let initialTimer = null;
+  let keepaliveTimer = null;
+  let quotaTimer = null;
+  let keepaliveRunning = false;
+  let quotaRefreshRunning = false;
+  let lastAutoKeepaliveAt = null;
+  let lastAutoKeepaliveSummary = null;
+  let lastAutoQuotaCheckAt = null;
+  let lastAutoQuotaSummary = null;
+  const lastQuotaAttemptAt = new Map();
+
+  function withThreadLock(threadId, fn) {
+    const prev = threadLocks.get(threadId) || Promise.resolve();
+    const next = prev.then(fn, fn);
+    const settled = next.then(() => {}, () => {});
+    threadLocks.set(threadId, settled);
+    settled.finally(() => {
+      if (threadLocks.get(threadId) === settled) threadLocks.delete(threadId);
+    });
+    return next;
+  }
+
+  async function writeJsonAtomic(filePath, value) {
+    const temp = `${filePath}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temp, JSON.stringify(value, null, 2), { flag: 'wx', mode: 0o600, flush: true });
+      await rename(temp, filePath);
+    } catch (err) {
+      await unlink(temp).catch(() => {});
+      throw err;
+    }
+  }
+
+  function threadPath(userId, threadId) {
+    return join(threadsRoot, userId, `${threadId}.json`);
+  }
+
+  async function readThreadRaw(userId, threadId) {
+    if (!USER_ID_RE.test(String(userId || '')) || !THREAD_ID_RE.test(String(threadId || ''))) {
+      throw httpError(404, '对话不存在。');
+    }
+    try {
+      return JSON.parse(await readFile(threadPath(userId, threadId), 'utf8'));
+    } catch (err) {
+      if (err.code === 'ENOENT') throw httpError(404, '对话不存在。');
+      throw err;
+    }
+  }
+
+  async function writeThread(thread, run) {
+    const userDir = join(threadsRoot, thread.authorId);
+    await mkdir(userDir, { recursive: true, mode: 0o700 });
+    await writeJsonAtomic(threadPath(thread.authorId, thread.id), thread);
+    for (const msg of thread.messages || []) {
+      for (const att of msg.attachments || []) {
+        if (att?.id) {
+          mediaOwners.set(att.id, {
+            authorId: thread.authorId,
+            mime: att.mime || EXT_TO_MIME[extname(att.id).toLowerCase()] || 'application/octet-stream',
+            name: att.name || att.id,
+            type: att.type || 'document',
+            path: join(mediaDir, att.id)
+          });
+        }
+      }
+    }
+    if (run) await recordRun(thread, run);
+  }
+
+  async function recordRun(thread, message) {
+    try {
+      await operations.save(thread, message);
+    } catch (error) {
+      console.error('Muse 运行记录保存失败', message.turnId, error.code || error.name);
+    }
+  }
+
+  async function settleThreadQuota(thread) {
+    const msg = thread.messages?.at(-1);
+    if (!msg?.pendingQuotaDate) return;
+    await quota.recordTurnUsage(thread.authorId, {
+      ...msg.usage,
+      turnId: msg.turnId,
+      threadId: thread.id,
+      acceptedDate: msg.pendingQuotaDate
+    });
+    delete msg.pendingQuotaDate;
+    await writeThread(thread);
+    if (pendingQuotaThreads.get(thread.authorId) === thread.id) pendingQuotaThreads.delete(thread.authorId);
+  }
+
+  async function settlePendingQuota(userId) {
+    const threadId = pendingQuotaThreads.get(userId);
+    if (!threadId) return;
+    await withThreadLock(threadId, async () => {
+      if (pendingQuotaThreads.get(userId) !== threadId) return;
+      await settleThreadQuota(await readThreadRaw(userId, threadId));
+    });
+  }
+
+  async function finishDeletion(job, status, reason = null) {
+    await operations.updateDeletion(job, { status, pending: false, finishedAt: now(), reason });
+  }
+
+  function scheduleDeletion(job) {
+    if (deletionJobs.has(job.id)) return;
+    const work = (async () => {
+      await new Promise(resolve => setImmediate(resolve));
+      if (closed) return;
+      await operations.updateDeletion(job, { pending: false });
+      try {
+        if (!job.accountId) throw httpError(404, '', 'missing_account');
+        await accounts.withAccountLease(job.accountId, account => {
+          if (account.enabled === false || !account.cookies?.hatch_sess) throw httpError(404, '', 'missing_account');
+          return engine.deleteThread({ account, threadUrl: job.threadUrl });
+        });
+      } catch (error) {
+        let reason = '无法连接 Muse 官网或确认删除结果。';
+        if (error instanceof MuseAuthError) reason = '绑定的 Muse 登录会话已失效。';
+        else if (Object.hasOwn(DELETION_FAILURES, error.code)) reason = DELETION_FAILURES[error.code];
+        else if (error.status === 404) reason = DELETION_FAILURES.missing_account;
+        await finishDeletion(job, 'failed', reason);
+        return;
+      }
+      await finishDeletion(job, 'completed');
+    })().catch(error => {
+      console.error('Muse 官网删除记录写入失败', job.id, error.code || error.name);
+    }).finally(() => deletionJobs.delete(job.id));
+    deletionJobs.set(job.id, work);
+  }
+
+  async function resumeDeletions() {
+    for (const job of operations.unfinishedDeletions()) {
+      if (closed) return;
+      if (!job.pending) {
+        await finishDeletion(job, 'failed', '服务重启，官网删除结果未确认，请管理员核对。');
+        continue;
+      }
+      if (!USER_ID_RE.test(job.userId) || !THREAD_ID_RE.test(job.threadId)) {
+        await finishDeletion(job, 'failed', '站内会话绑定信息无效。');
+        continue;
+      }
+      const exists = await stat(threadPath(job.userId, job.threadId)).then(() => true, error => {
+        if (error.code === 'ENOENT') return false;
+        throw error;
+      });
+      if (exists) await finishDeletion(job, 'cancelled', '站内对话未移除，官网删除未执行。');
+      else scheduleDeletion(job);
+    }
+  }
+
+  const ready = (async () => {
+    await Promise.all([
+      mkdir(chatDir, { recursive: true, mode: 0o700 }),
+      mkdir(threadsRoot, { recursive: true, mode: 0o700 }),
+      mkdir(mediaDir, { recursive: true, mode: 0o700 }),
+      accounts.ready,
+      quota.ready,
+      operations.ready
+    ]);
+    try {
+      const saved = JSON.parse(await readFile(configPath, 'utf8'));
+      if (saved && saved.version === 1) {
+        config = {
+          version: 1,
+          enabled: Boolean(saved.enabled),
+          turnTimeoutSec: Number.isInteger(saved.turnTimeoutSec) && saved.turnTimeoutSec >= 60 && saved.turnTimeoutSec <= 900
+            ? saved.turnTimeoutSec : 480
+        };
+      }
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw new Error('无法读取 Muse 对话配置。');
+    }
+
+    if (typeof engine.sweepOrphanDirs === 'function') {
+      await engine.sweepOrphanDirs().catch(() => {});
+    }
+
+    const userDirs = await readdir(threadsRoot, { withFileTypes: true }).catch(() => []);
+    for (const dirEntry of userDirs) {
+      if (!dirEntry.isDirectory() || !USER_ID_RE.test(dirEntry.name)) continue;
+      const userDir = join(threadsRoot, dirEntry.name);
+      const files = await readdir(userDir).catch(() => []);
+      for (const name of files) {
+        if (!name.endsWith('.json')) continue;
+        const full = join(userDir, name);
+        let thread;
+        try {
+          thread = JSON.parse(await readFile(full, 'utf8'));
+        } catch {
+          continue;
+        }
+        if (!thread || !THREAD_ID_RE.test(thread.id || '') || thread.authorId !== dirEntry.name) continue;
+        await settleThreadQuota(thread);
+        if (thread.status === 'running') {
+          thread.status = 'idle';
+          thread.activeTurnId = null;
+          thread.version = (thread.version || 1) + 1;
+          thread.updatedAt = now();
+          const lastMsg = thread.messages?.[thread.messages.length - 1];
+          if (lastMsg && lastMsg.role === 'assistant' && !['completed', 'failed', 'cancelled'].includes(lastMsg.stage)) {
+            await quota.undoUndeliveredTurn(thread.authorId, thread.id, lastMsg.turnId);
+            lastMsg.stage = 'failed';
+            lastMsg.error = '服务重启，本轮对话已中断，请重试。';
+            lastMsg.failureKind = 'restart';
+            lastMsg.updatedAt = now();
+          }
+          await writeJsonAtomic(full, thread);
+        } else if (thread.status === 'account_unavailable' && canRetryUnstartedConversation(thread)) {
+          thread.status = 'idle';
+          thread.unavailableReason = '';
+          thread.version = (thread.version || 1) + 1;
+          await writeJsonAtomic(full, thread);
+        }
+        for (const msg of thread.messages || []) {
+          for (const att of msg.attachments || []) {
+            if (att?.id) {
+              mediaOwners.set(att.id, {
+                authorId: thread.authorId,
+                mime: att.mime || EXT_TO_MIME[extname(att.id).toLowerCase()] || 'application/octet-stream',
+                name: att.name || att.id,
+                type: att.type || 'document',
+                path: join(mediaDir, att.id)
+              });
+            }
+          }
+          if (msg.role === 'assistant') await recordRun(thread, msg);
+        }
+      }
+    }
+    await resumeDeletions().catch(error => {
+      console.error('Muse 官网删除记录恢复失败', error.code || error.name);
+    });
+  })();
+
+  function threadSummary(thread) {
+    const messages = thread.messages || [];
+    let mediaCount = 0;
+    for (const msg of messages) {
+      if (msg.role === 'assistant') mediaCount += (msg.attachments || []).length;
+    }
+    return {
+      id: thread.id,
+      title: thread.title || '未命名对话',
+      status: thread.status,
+      unavailableReason: thread.unavailableReason || '',
+      accountLabel: thread.accountLabel || null,
+      bound: Boolean(thread.museThreadUrl),
+      mediaCount,
+      messageCount: messages.length,
+      version: thread.version || 1,
+      createdAt: thread.createdAt,
+      updatedAt: thread.updatedAt
+    };
+  }
+
+  function requireEnabledFor(user) {
+    if (!config.enabled && user.role !== 'admin') {
+      throw httpError(403, '管理员尚未启用 Muse 对话服务。', 'service_disabled');
+    }
+  }
+
+  return {
+    ready,
+    accounts,
+    quota,
+    getConfig() {
+      return { ...config };
+    },
+    async saveConfig(input) {
+      await ready;
+      if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        throw httpError(400, '配置格式不正确。');
+      }
+      const next = {
+        version: 1,
+        enabled: input.enabled !== undefined ? Boolean(input.enabled) : config.enabled,
+        turnTimeoutSec: input.turnTimeoutSec !== undefined ? input.turnTimeoutSec : config.turnTimeoutSec
+      };
+      if (!Number.isInteger(next.turnTimeoutSec) || next.turnTimeoutSec < 60 || next.turnTimeoutSec > 900) {
+        throw httpError(400, '单轮超时须为 60 至 900 秒的整数。');
+      }
+      const run = configQueue.then(async () => {
+        await writeJsonAtomic(configPath, next);
+        config = next;
+        return { ...config };
+      });
+      configQueue = run.then(() => {}, () => {});
+      return run;
+    },
+    async status(user) {
+      await ready;
+      await settlePendingQuota(user.id);
+      const [quotaStatus, usableAccount, threads] = await Promise.all([
+        quota.status(user.id),
+        accounts.hasUsableAccount(),
+        this.listThreads(user)
+      ]);
+      const poolStats = accounts.stats();
+      return {
+        enabled: config.enabled,
+        available: config.enabled && usableAccount,
+        hasAccounts: usableAccount,
+        allAccountsQuotaExhausted: !usableAccount && poolStats.enabled > 0 && poolStats.quotaExhausted > 0,
+        quota: quotaStatus,
+        activeThreadId: threads.find(t => t.status === 'running')?.id || null
+      };
+    },
+    async listThreads(user) {
+      await ready;
+      const userDir = join(threadsRoot, user.id);
+      const files = await readdir(userDir).catch(() => []);
+      const list = [];
+      for (const name of files) {
+        if (!name.endsWith('.json')) continue;
+        try {
+          const t = JSON.parse(await readFile(join(userDir, name), 'utf8'));
+          if (t && t.authorId === user.id) list.push(threadSummary(t));
+        } catch {
+          // Ignore malformed individual record during listing.
+        }
+      }
+      return list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    },
+    async createThread(user, { title } = {}) {
+      await ready;
+      requireEnabledFor(user);
+      const cleanTitle = typeof title === 'string' && title.trim()
+        ? title.trim().slice(0, 70)
+        : '未命名对话';
+      const ts = now();
+      const thread = {
+        id: `mchat-${randomUUID()}`,
+        authorId: user.id,
+        title: cleanTitle,
+        accountId: null,
+        accountLabel: null,
+        museThreadUrl: null,
+        museBubbleCount: 0,
+        status: 'idle',
+        unavailableReason: '',
+        activeTurnId: null,
+        version: 1,
+        createdAt: ts,
+        updatedAt: ts,
+        messages: []
+      };
+      await writeThread(thread);
+      return thread;
+    },
+    async getThread(user, threadId, { version } = {}) {
+      await ready;
+      await settlePendingQuota(user.id);
+      let thread = await readThreadRaw(user.id, threadId);
+      const active = activeTurns.get(threadId);
+      if (thread.status !== 'running' && active) {
+        await active.done;
+        await settlePendingQuota(user.id);
+        thread = await readThreadRaw(user.id, threadId);
+      }
+      const quotaStatus = await quota.status(user.id);
+      if (version !== undefined && Number(version) === thread.version) {
+        return { unchanged: true, version: thread.version, quota: quotaStatus };
+      }
+      return { thread, quota: quotaStatus };
+    },
+    async renameThread(user, threadId, { title }) {
+      await ready;
+      if (typeof title !== 'string' || !title.trim() || title.trim().length > 70) {
+        throw httpError(400, '对话标题需为 1-70 个字符。');
+      }
+      return withThreadLock(threadId, async () => {
+        const thread = await readThreadRaw(user.id, threadId);
+        thread.title = title.trim();
+        thread.version = (thread.version || 1) + 1;
+        thread.updatedAt = now();
+        await writeThread(thread);
+        return thread;
+      });
+    },
+    async deleteThread(user, threadId) {
+      await ready;
+      return withThreadLock(threadId, async () => {
+        const thread = await readThreadRaw(user.id, threadId);
+        if (thread.status === 'running') {
+          throw httpError(409, '该对话正在运行中，请先停止后再删除。', 'thread_busy');
+        }
+        await settleThreadQuota(thread);
+        const candidateIds = new Set();
+        for (const msg of thread.messages || []) {
+          if (msg.role === 'assistant') await recordRun(thread, msg);
+          for (const att of msg.attachments || []) {
+            if (att?.id) candidateIds.add(att.id);
+          }
+        }
+        let remoteJob;
+        if (thread.museThreadUrl) {
+          const jobId = `mdelete-${thread.id.slice('mchat-'.length)}`;
+          remoteJob = await operations.queueDeletion(jobId, thread, now()).catch(error => {
+            console.error('Muse 官网删除记录写入失败', jobId, error.code || error.name);
+          });
+        }
+        try {
+          await unlink(threadPath(user.id, threadId));
+        } catch (error) {
+          if (error.code !== 'ENOENT') {
+            if (remoteJob) await finishDeletion(remoteJob, 'cancelled', '站内对话未移除，官网删除未执行。').catch(writeError => {
+              console.error('Muse 官网删除记录写入失败', remoteJob.id, writeError.code || writeError.name);
+            });
+            throw error;
+          }
+        }
+
+        if (candidateIds.size) {
+          const userDir = join(threadsRoot, user.id);
+          const remainingFiles = await readdir(userDir).catch(() => []);
+          for (const name of remainingFiles) {
+            if (!name.endsWith('.json')) continue;
+            try {
+              const other = JSON.parse(await readFile(join(userDir, name), 'utf8'));
+              for (const msg of other?.messages || []) {
+                for (const att of msg.attachments || []) {
+                  if (att?.id) candidateIds.delete(att.id);
+                }
+              }
+            } catch {
+              // Ignore unreadable file.
+            }
+          }
+          for (const mediaId of candidateIds) mediaOwners.delete(mediaId);
+        }
+        if (remoteJob) scheduleDeletion(remoteJob);
+        return { deleted: threadId };
+      });
+    },
+    async sendMessage(user, threadId, { text = '', uploadedFiles = [] }) {
+      await ready;
+      requireEnabledFor(user);
+      if (typeof text !== 'string') throw httpError(400, '消息文本格式不正确。');
+      if (text.length > MAX_PROMPT_CHARS) {
+        throw httpError(400, `消息文本不能超过 ${MAX_PROMPT_CHARS} 字符。`);
+      }
+      if (!Array.isArray(uploadedFiles) || uploadedFiles.length > MAX_ATTACHMENTS) {
+        throw httpError(400, `单轮最多附带 ${MAX_ATTACHMENTS} 个参考素材。`);
+      }
+      if (!text.trim() && !uploadedFiles.length) {
+        throw httpError(400, '请输入消息内容或至少附带 1 个参考素材。');
+      }
+
+      const totalBytes = uploadedFiles.reduce((sum, f) => sum + Number(f?.size || 0), 0);
+      if (totalBytes > MAX_ATTACHMENTS_TOTAL_BYTES) {
+        throw httpError(413, `单轮参考素材总大小不能超过 ${MAX_ATTACHMENTS_TOTAL_BYTES / (1024 * 1024)} MiB。`);
+      }
+
+      const validatedFiles = [];
+      for (const file of uploadedFiles) {
+        const meta = await validateAttachment(file.tempPath, file.type, file.name);
+        validatedFiles.push({
+          tempPath: file.tempPath,
+          originalName: String(file.name || '附件').slice(0, 180),
+          sha256: file.hash || createHash('sha256').update(await readFile(file.tempPath)).digest('hex'),
+          ...meta
+        });
+      }
+
+      if (activeTurnByUser.has(user.id)) {
+        throw httpError(429, '你已有 Muse 对话正在进行中，请等待完成或先停止。', 'user_busy');
+      }
+      activeTurnByUser.add(user.id);
+      const turnId = `mturn-${randomUUID()}`;
+      const userAttachments = [];
+      const committedUploadPaths = [];
+      let schedulerLease;
+      let initialAccount;
+      let quotaSnap;
+      let turnPayload;
+
+      try {
+        await settlePendingQuota(user.id);
+        quotaSnap = await quota.checkBeforeTurn(user.id);
+        const preThread = await readThreadRaw(user.id, threadId);
+        const retryWithPool = canRetryUnstartedConversation(preThread);
+        if (preThread.status === 'running') {
+          throw httpError(409, '该对话正在运行中，请等待当前回复完成。', 'thread_busy');
+        }
+        if (preThread.status === 'account_unavailable' && !retryWithPool) {
+          throw httpError(409, preThread.unavailableReason || '该对话绑定的 Muse 账号已不可用，请新开对话继续。', 'account_unavailable');
+        }
+        schedulerLease = scheduler?.acquire('muse-chat', user.id, turnId);
+        initialAccount = await accounts.acquire({ accountId: retryWithPool ? null : preThread.accountId || null });
+        for (const item of validatedFiles) {
+          const mediaName = `${randomUUID()}${item.ext}`;
+          const dstPath = join(mediaDir, mediaName);
+          await copyFile(item.tempPath, dstPath);
+          committedUploadPaths.push({ mediaName, dstPath });
+          userAttachments.push({
+            id: mediaName,
+            url: `/api/muse-chat/media/${mediaName}`,
+            type: item.kind,
+            mime: item.mime,
+            name: item.originalName,
+            size: item.size,
+            duration: item.duration,
+            width: null,
+            height: null,
+            sha256: item.sha256,
+            savedGenerationId: null
+          });
+        }
+
+        const ts = now();
+        const userMessage = {
+          id: `msg-${randomUUID()}`,
+          turnId,
+          role: 'user',
+          text,
+          attachments: userAttachments,
+          stage: 'completed',
+          usage: null,
+          error: null,
+          createdAt: ts,
+          updatedAt: ts
+        };
+        const assistantMessage = {
+          id: `msg-${randomUUID()}`,
+          turnId,
+          role: 'assistant',
+          text: '',
+          attachments: [],
+          stage: 'connecting',
+          usage: null,
+          error: null,
+          createdAt: ts,
+          updatedAt: ts
+        };
+
+        const quotaStatus = await quota.status(user.id);
+        const savedThread = await withThreadLock(threadId, async () => {
+          const latest = await readThreadRaw(user.id, threadId);
+          if (latest.status === 'running') throw httpError(409, '该对话正在运行中，请等待当前回复完成。', 'thread_busy');
+          if (!latest.museThreadUrl && (!latest.title || latest.title === '未命名对话')) {
+            latest.title = deriveTitle(text, validatedFiles);
+          }
+          if (!latest.accountId || retryWithPool) {
+            latest.accountId = initialAccount.id;
+            latest.accountLabel = initialAccount.label;
+            latest.museThreadUrl = null;
+            latest.museBubbleCount = 0;
+          }
+          latest.status = 'running';
+          latest.activeTurnId = turnId;
+          latest.unavailableReason = '';
+          latest.version = (latest.version || 1) + 1;
+          latest.updatedAt = ts;
+          latest.messages.push(userMessage, assistantMessage);
+          await writeThread(latest, assistantMessage);
+          return latest;
+        });
+
+        turnPayload = {
+          thread: savedThread,
+          turnId,
+          userMessage,
+          assistantMessage,
+          quota: quotaStatus
+        };
+      } catch (err) {
+        try {
+          await Promise.all(committedUploadPaths.map(item => unlink(item.dstPath).catch(() => {})));
+          if (err instanceof MuseAccountUnavailableError) {
+            await withThreadLock(threadId, async () => {
+              const latest = await readThreadRaw(user.id, threadId);
+              latest.status = 'account_unavailable';
+              latest.unavailableReason = err.message;
+              latest.version = (latest.version || 1) + 1;
+              latest.updatedAt = now();
+              await writeThread(latest);
+            }).catch(error => console.error('Muse 对话状态保存失败', threadId, error.code || error.name));
+          }
+        } finally {
+          if (initialAccount) accounts.release(initialAccount.id);
+          schedulerLease?.();
+          activeTurnByUser.delete(user.id);
+        }
+        throw err;
+      }
+
+      const active = { controller: new AbortController(), done: null };
+      activeTurns.set(threadId, active);
+      active.done = this._executeTurn({
+        user,
+        threadId,
+        turnId,
+        assistantMessageId: turnPayload.assistantMessage.id,
+        prompt: text,
+        userAttachments,
+        quotaSnap,
+        initialAccount,
+        schedulerLease,
+        localThread: turnPayload.thread,
+        controller: active.controller
+      }).catch(error => console.error('Muse 对话执行失败', turnId, error.code || error.name));
+      return turnPayload;
+    },
+    async _executeTurn({
+      user,
+      threadId,
+      turnId,
+      assistantMessageId,
+      prompt,
+      userAttachments,
+      quotaSnap,
+      initialAccount,
+      schedulerLease,
+      localThread,
+      controller
+    }) {
+      let currentAccount = initialAccount;
+      const triedAccountIds = new Set([initialAccount.id]);
+      const isNewConversation = !localThread.museThreadUrl;
+      const priorMediaHashes = [];
+      let expectedMediaCount = 0;
+      for (const msg of localThread.messages || []) {
+        if (msg.role !== 'assistant') continue;
+        for (const att of msg.attachments || []) {
+          expectedMediaCount++;
+          if (att?.sha256 && !priorMediaHashes.includes(att.sha256)) {
+            priorMediaHashes.push(att.sha256);
+          }
+        }
+      }
+      const engineAttachments = userAttachments.map(att => ({
+        path: join(mediaDir, att.id),
+        ext: extname(att.id),
+        name: att.name,
+        mime: att.mime,
+        sha256: att.sha256
+      }));
+
+      let lastProgressFlush = 0;
+      let progressChain = Promise.resolve();
+      const queueProgress = (patch, account) => {
+        const ts = now();
+        const urgent = Boolean(patch.threadUrl || (patch.stage && patch.stage !== 'streaming'));
+        if (!urgent && ts - lastProgressFlush < 800) return;
+        lastProgressFlush = ts;
+        progressChain = progressChain.then(() => withThreadLock(threadId, async () => {
+          const t = await readThreadRaw(user.id, threadId).catch(() => null);
+          if (!t || t.activeTurnId !== turnId) return;
+          if (patch.threadUrl && !t.museThreadUrl) {
+            t.museThreadUrl = patch.threadUrl;
+            t.accountId = account.id;
+            t.accountLabel = account.label;
+          }
+          const msg = t.messages.find(m => m.id === assistantMessageId);
+          if (msg) {
+            if (patch.stage) msg.stage = patch.stage;
+            if (patch.text !== undefined) msg.text = patch.text;
+            msg.updatedAt = now();
+          }
+          t.version = (t.version || 1) + 1;
+          t.updatedAt = now();
+          await writeThread(t);
+        })).catch(() => {});
+      };
+
+      let result = null;
+      let finalError = null;
+      const maxAttempts = isNewConversation ? Math.max(3, Math.min(10, accounts.enabledCount())) : 1;
+
+      try {
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          if (controller.signal.aborted) {
+            finalError = new MuseCancelledError();
+            break;
+          }
+          if (attempt > 0) {
+            await progressChain;
+            lastProgressFlush = 0;
+            accounts.release(currentAccount.id);
+            currentAccount = null;
+            try {
+              currentAccount = await accounts.acquire({ excludeIds: [...triedAccountIds] });
+              triedAccountIds.add(currentAccount.id);
+              await withThreadLock(threadId, async () => {
+                const t = await readThreadRaw(user.id, threadId);
+                t.museThreadUrl = null;
+                t.accountId = currentAccount.id;
+                t.accountLabel = currentAccount.label;
+                const msg = t.messages.find(m => m.id === assistantMessageId);
+                if (msg) {
+                  msg.text = '';
+                  msg.stage = 'connecting';
+                  msg.updatedAt = now();
+                }
+                t.version = (t.version || 1) + 1;
+                await writeThread(t);
+              });
+            } catch (acquireErr) {
+              if (!finalError || acquireErr?.code === 'muse_quota_exhausted') finalError = acquireErr;
+              break;
+            }
+          }
+
+          let acceptingProgress = true;
+          try {
+            try {
+              await accounts.renewSession(currentAccount.id, { wakeVm: true, force: attempt > 0 });
+            } catch (renewErr) {
+              if (renewErr instanceof MuseAuthError) {
+                throw renewErr;
+              }
+              // Non-auth network/5xx error during pre-renew still lets browser try once.
+            }
+            currentAccount = await accounts.getInternal(currentAccount.id);
+            const attemptAccount = currentAccount;
+
+            result = await engine.runTurn({
+              account: currentAccount,
+              threadUrl: localThread.museThreadUrl || null,
+              expectedBubbleCount: localThread.museBubbleCount || 0,
+              expectedMediaCount,
+              knownMediaHashes: priorMediaHashes,
+              prompt,
+              attachments: engineAttachments,
+              timeoutMs: config.turnTimeoutSec * 1000,
+              signal: controller.signal,
+              onProgress: patch => {
+                if (acceptingProgress) queueProgress(patch, attemptAccount);
+              }
+            });
+            finalError = null;
+            break;
+          } catch (err) {
+            acceptingProgress = false;
+            finalError = err;
+            if (err instanceof MuseCancelledError) break;
+            if (err instanceof MuseAuthError) {
+              await accounts.recordOutcome(currentAccount.id, { ok: false, note: err.message });
+            } else if (err instanceof MuseQuotaExhaustedError) {
+              await accounts.markQuotaExhausted(currentAccount.id, { note: err.message || '官网额度已用尽' });
+            } else {
+              await accounts.recordOutcome(currentAccount.id, { note: String(err.message || err).slice(0, 200) });
+            }
+            const retryable = isNewConversation && (
+              err instanceof MuseQuotaExhaustedError ||
+              (!err.promptSent && (err instanceof MuseAuthError || err instanceof MuseGatewayError))
+            );
+            if (!retryable) break;
+          } finally {
+            acceptingProgress = false;
+          }
+        }
+
+        await progressChain;
+
+        if (finalError instanceof MuseCancelledError || controller.signal.aborted) {
+          if (result?.downloadDir) await rm(result.downloadDir, { recursive: true, force: true }).catch(() => {});
+          await withThreadLock(threadId, async () => {
+            const t = await readThreadRaw(user.id, threadId);
+            t.status = 'idle';
+            t.activeTurnId = null;
+            const msg = t.messages.find(m => m.id === assistantMessageId);
+            if (msg) {
+              msg.stage = 'cancelled';
+              msg.error = '已停止本轮回复。';
+              msg.updatedAt = now();
+            }
+            t.version = (t.version || 1) + 1;
+            t.updatedAt = now();
+            await writeThread(t, msg);
+          });
+          return;
+        }
+
+        if (finalError || !result) {
+          const err = finalError || new HttpError(502, 'Muse 对话失败。');
+          const unavailable = !isNewConversation &&
+            (err instanceof MuseAuthError || err instanceof MuseQuotaExhaustedError);
+          const unavailableReason = err instanceof MuseQuotaExhaustedError
+            ? '该对话绑定的 Muse 账号官网额度已用尽，请新开对话以自动切换到其他有额度的账号。'
+            : err.message;
+          await withThreadLock(threadId, async () => {
+            const t = await readThreadRaw(user.id, threadId);
+            t.status = unavailable ? 'account_unavailable' : 'idle';
+            if (unavailable) t.unavailableReason = unavailableReason;
+            t.activeTurnId = null;
+            const msg = t.messages.find(m => m.id === assistantMessageId);
+            if (msg) {
+              msg.stage = 'failed';
+              msg.error = err.message || 'Muse 对话失败。';
+              msg.failureKind = err instanceof MuseAuthError ? 'auth'
+                : err instanceof MuseQuotaExhaustedError || err.code === 'muse_quota_exhausted' ? 'quota'
+                : err instanceof MuseGatewayError ? 'gateway' : 'generation';
+              msg.updatedAt = now();
+            }
+            t.version = (t.version || 1) + 1;
+            t.updatedAt = now();
+            await writeThread(t, msg);
+          });
+          return;
+        }
+
+        const committedFiles = [];
+        const deliveredAttachments = [];
+        let deliveredImages = 0;
+        let deliveredVideos = 0;
+        let hiddenImages = 0;
+        let hiddenVideos = 0;
+        let deliveryCommitted = false;
+
+        try {
+          for (const item of result.media || []) {
+            const info = await stat(item.tempPath).catch(() => null);
+            if (!info || !info.size) continue;
+            const mime = String(item.mime || '').toLowerCase();
+            const isVideo = mime.startsWith('video/');
+            const allowed = isVideo ? quotaSnap.allowVideoDelivery : quotaSnap.allowImageDelivery;
+            if (!allowed) {
+              if (isVideo) hiddenVideos++;
+              else hiddenImages++;
+              await unlink(item.tempPath).catch(() => {});
+              continue;
+            }
+            const ext = extname(item.tempPath) || (isVideo ? '.mp4' : '.png');
+            const mediaName = `${randomUUID()}${ext}`;
+            const dstPath = join(mediaDir, mediaName);
+            await copyFile(item.tempPath, dstPath);
+            committedFiles.push({ mediaName, dstPath });
+            const buf = await readFile(dstPath);
+            const sha256 = item.sha256 || createHash('sha256').update(buf).digest('hex');
+            if (isVideo) deliveredVideos++;
+            else deliveredImages++;
+            deliveredAttachments.push({
+              id: mediaName,
+              url: `/api/muse-chat/media/${mediaName}`,
+              type: isVideo ? 'video' : 'image',
+              mime: mime || EXT_TO_MIME[ext.toLowerCase()] || (isVideo ? 'video/mp4' : 'image/png'),
+              name: String(item.name || `muse-${isVideo ? 'video' : 'image'}${ext}`).slice(0, 180),
+              size: info.size,
+              duration: item.duration ?? null,
+              width: item.width ?? null,
+              height: item.height ?? null,
+              sha256,
+              savedGenerationId: null
+            });
+          }
+
+          await withThreadLock(threadId, async () => {
+            const t = await readThreadRaw(user.id, threadId);
+            if (result.threadUrl && isNewConversation) {
+              t.museThreadUrl = result.threadUrl;
+              t.accountId = currentAccount.id;
+              t.accountLabel = currentAccount.label;
+            }
+            if (Number.isInteger(result.museBubbleCount)) {
+              t.museBubbleCount = result.museBubbleCount;
+            }
+            t.status = 'idle';
+            t.activeTurnId = null;
+            const msg = t.messages.find(m => m.id === assistantMessageId);
+            if (msg) {
+              msg.text = result.text || '';
+              msg.attachments = deliveredAttachments;
+              msg.stage = 'completed';
+              msg.usage = {
+                images: deliveredImages,
+                videos: deliveredVideos,
+                hiddenImages,
+                hiddenVideos
+              };
+              if (deliveredImages || deliveredVideos || hiddenImages || hiddenVideos) {
+                msg.pendingQuotaDate = quotaSnap.acceptedDate;
+              }
+              msg.error = null;
+              msg.updatedAt = now();
+            }
+            t.version = (t.version || 1) + 1;
+            t.updatedAt = now();
+            await writeThread(t, msg);
+            deliveryCommitted = true;
+            if (msg?.pendingQuotaDate) {
+              pendingQuotaThreads.set(user.id, threadId);
+              await settleThreadQuota(t);
+            }
+          });
+        } catch (commitErr) {
+          if (deliveryCommitted) {
+            console.error('Muse 对话额度结算待重试', turnId, commitErr.code || commitErr.name);
+          } else {
+            await Promise.all(committedFiles.map(f => unlink(f.dstPath).catch(() => {})));
+            await withThreadLock(threadId, async () => {
+              const t = await readThreadRaw(user.id, threadId);
+              t.status = 'idle';
+              t.activeTurnId = null;
+              const msg = t.messages.find(m => m.id === assistantMessageId);
+              if (msg) {
+                msg.stage = 'failed';
+                msg.error = commitErr.message || '保存 Muse 生成结果失败。';
+                msg.failureKind = 'storage';
+                msg.updatedAt = now();
+              }
+              t.version = (t.version || 1) + 1;
+              t.updatedAt = now();
+              await writeThread(t, msg);
+            }).catch(() => {});
+            return;
+          }
+        }
+        await accounts.recordOutcome(currentAccount.id, {
+          ok: true,
+          note: '',
+          rotatedCookies: result.rotatedCookies,
+          rotatedExpiries: result.rotatedExpiries,
+          synced: true,
+          clearQuotaExhausted: true
+        }).catch(error => console.error('Muse 账号运行状态保存失败', error.code || error.name));
+      } finally {
+        if (result?.downloadDir) {
+          await rm(result.downloadDir, { recursive: true, force: true }).catch(() => {});
+        }
+        activeTurns.delete(threadId);
+        if (currentAccount) accounts.release(currentAccount.id);
+        schedulerLease?.();
+        activeTurnByUser.delete(user.id);
+      }
+    },
+    async cancelTurn(user, threadId) {
+      await ready;
+      const thread = await readThreadRaw(user.id, threadId);
+      if (thread.status !== 'running') {
+        throw httpError(409, '当前没有运行中的回复。');
+      }
+      activeTurns.get(threadId)?.controller.abort();
+      return { thread };
+    },
+    async saveAttachmentToGeneration(user, threadId, { messageId, attachmentId, title, category }) {
+      await ready;
+      if (typeof messageId !== 'string' || typeof attachmentId !== 'string') {
+        throw httpError(400, '缺少消息或附件编号。');
+      }
+      return withThreadLock(threadId, async () => {
+        const thread = await readThreadRaw(user.id, threadId);
+        const msg = thread.messages.find(m => m.id === messageId && m.role === 'assistant');
+        if (!msg) throw httpError(404, '对话消息不存在。');
+        const att = (msg.attachments || []).find(a => a.id === attachmentId);
+        if (!att) throw httpError(404, '对话附件不存在。');
+
+        if (att.savedGenerationId) {
+          const existing = await generations.get(att.savedGenerationId);
+          if (existing && existing.authorId === user.id) {
+            return { generation: existing, attachment: att };
+          }
+        }
+
+        const filePath = join(mediaDir, att.id);
+        const bytes = await readFile(filePath).catch(err => {
+          if (err.code === 'ENOENT') throw httpError(404, '对话媒体文件已不存在。');
+          throw err;
+        });
+        const format = identify(bytes);
+        if (!format) {
+          throw httpError(415, '仅支持将 JPG/PNG/WebP/GIF 图片或 MP4/WebM 视频存入生成记录。');
+        }
+
+        const userMsg = thread.messages.find(m => m.turnId === msg.turnId && m.role === 'user');
+        const rawPrompt = String(userMsg?.text || '').trim();
+        const cleanTitle = String(title || rawPrompt || thread.title || (format.type === 'video' ? 'Muse 对话视频' : 'Muse 对话图片'))
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 70) || 'Muse 对话生成';
+        const cleanCategory = typeof category === 'string' && category.trim()
+          ? category.trim().slice(0, 30)
+          : '创意艺术';
+
+        let record;
+        if (format.type === 'image') {
+          if (bytes.length > limits.image) {
+            throw httpError(413, '图片超过创作台 20 MiB 上限，无法存入生成记录。');
+          }
+          const prompt = (rawPrompt || 'Muse 对话生成图片').slice(0, 8000);
+          const ratio = normalizeRatio(att.width, att.height, '1:1');
+          const fileObj = new File([bytes], att.name || `muse.${format.ext}`, { type: format.mime });
+          record = await generations.record({
+            title: cleanTitle,
+            prompt,
+            model: 'Muse Image',
+            modelName: 'Muse 对话',
+            category: cleanCategory,
+            ratio,
+            provider: 'Muse',
+            providerResultId: msg.turnId
+          }, [fileObj], user);
+        } else {
+          if (bytes.length > limits.video) {
+            throw httpError(413, '视频超过创作台 100 MiB 上限，无法存入生成记录。');
+          }
+          const prompt = (rawPrompt || 'Muse 对话生成视频').slice(0, 2000);
+          const ratio = normalizeRatio(att.width, att.height, '16:9');
+          const hash = createHash('sha256').update(bytes).digest('hex');
+          const generationId = `generation-${randomUUID()}`;
+          record = await generations.recordVideo({
+            generationId,
+            authorId: user.id,
+            author: user.nickname,
+            title: cleanTitle,
+            prompt,
+            model: 'Muse Video',
+            modelId: 'muse-video',
+            modelAlias: 'Muse 对话',
+            category: cleanCategory,
+            sourceId: 'muse-chat',
+            sourceName: 'Muse 对话',
+            sourceType: 'muse',
+            ratio,
+            duration: Math.max(1, Math.min(60, Math.round(att.duration || 5))),
+            upstreamId: msg.turnId
+          }, { path: filePath, size: bytes.length, hash });
+        }
+
+        att.savedGenerationId = record.id;
+        thread.version = (thread.version || 1) + 1;
+        thread.updatedAt = now();
+        await writeThread(thread);
+        return { generation: record, attachment: att };
+      });
+    },
+    async media(name, user) {
+      await ready;
+      if (!MUSE_MEDIA_NAME_RE.test(String(name || ''))) throw httpError(404, '媒体不存在。');
+      const entry = mediaOwners.get(name);
+      if (!entry || !user || entry.authorId !== user.id) {
+        throw httpError(404, '媒体不存在。');
+      }
+      const info = await stat(entry.path).catch(() => null);
+      if (!info || !info.isFile()) throw httpError(404, '媒体不存在。');
+      return {
+        path: entry.path,
+        size: info.size,
+        mtimeMs: info.mtimeMs,
+        mime: entry.mime,
+        name: entry.name,
+        type: entry.type
+      };
+    },
+    operations,
+    listGeneratedMedia(type, page) {
+      const result = operations.listMedia(type, page);
+      return { ...result, items: result.items.map(item => ({ ...item, inUse: mediaOwners.has(item.id) })) };
+    },
+    async deleteGeneratedMedia(id) {
+      await ready;
+      const { threadId } = operations.mediaEntry(id);
+      await withThreadLock(threadId, async () => {
+        if (mediaOwners.has(id)) throw httpError(409, '媒体仍在对话中使用，请先删除对应对话。');
+        await operations.removeMedia(id);
+      });
+    },
+    async testAccount(aid) {
+      await ready;
+      return accounts.withAccountLease(aid, async acc => {
+        try {
+          const res = await engine.testAccount({ account: acc });
+          if (res.quota) {
+            await accounts.recordQuota(aid, res.quota, {
+              ok: true,
+              note: res.note || '浏览器测试通过',
+              rotatedCookies: res.rotatedCookies,
+              rotatedExpiries: res.rotatedExpiries,
+              synced: true
+            });
+          } else {
+            await accounts.recordOutcome(aid, {
+              ok: true,
+              note: res.note || '浏览器测试通过',
+              rotatedCookies: res.rotatedCookies,
+              rotatedExpiries: res.rotatedExpiries,
+              synced: true
+            });
+          }
+          return {
+            ok: true,
+            note: res.note || '浏览器测试通过',
+            quota: res.quota || null,
+            quotaError: res.quotaError || null,
+            account: await accounts.getPublic(aid)
+          };
+        } catch (err) {
+          if (err instanceof MuseAuthError) {
+            await accounts.recordOutcome(aid, { ok: false, note: err.message });
+          } else {
+            await accounts.recordOutcome(aid, { note: String(err.message || err).slice(0, 200) });
+          }
+          return { ok: false, note: err.message, quota: null, account: await accounts.getPublic(aid) };
+        }
+      });
+    },
+    async checkAccountQuota(aid) {
+      await ready;
+      if (typeof engine.checkQuota !== 'function') {
+        throw httpError(501, '当前驱动不支持官网额度检测。');
+      }
+      lastQuotaAttemptAt.set(aid, Math.floor(now() / 1000));
+      return accounts.withAccountLease(aid, async acc => {
+        try {
+          const res = await engine.checkQuota({ account: acc });
+          const q = res?.quota || null;
+          const pctText = q && typeof q.weeklyUsedPct === 'number'
+            ? `周额度已用 ${q.weeklyUsedPct}%${q.exhausted ? '（已耗尽）' : ''}`
+            : '额度检测完成';
+          await accounts.recordQuota(aid, q, {
+            ok: true,
+            note: q?.exhausted ? '官网额度已用尽' : '',
+            rotatedCookies: res?.rotatedCookies,
+            rotatedExpiries: res?.rotatedExpiries,
+            synced: true
+          });
+          lastQuotaAttemptAt.delete(aid);
+          return { ok: true, note: pctText, quota: q, account: await accounts.getPublic(aid) };
+        } catch (err) {
+          lastQuotaAttemptAt.set(aid, Math.floor(now() / 1000));
+          if (err instanceof MuseAuthError) {
+            await accounts.recordOutcome(aid, { ok: false, note: err.message });
+          } else {
+            await accounts.recordOutcome(aid, { note: String(err.message || err).slice(0, 200) });
+          }
+          return { ok: false, note: err.message, quota: null, account: await accounts.getPublic(aid) };
+        }
+      });
+    },
+    async checkAllAccountsQuota() {
+      await ready;
+      const list = await accounts.list();
+      const targets = list.accounts.filter(acc => acc.enabled !== false).map(acc => acc.id);
+      const results = [];
+      for (const id of targets) {
+        if (accounts.isBusy(id)) {
+          const acc = list.accounts.find(a => a.id === id);
+          results.push({ id, label: acc?.label || id, ok: null, skipped: 'busy', note: '账号正在执行任务，已跳过' });
+          continue;
+        }
+        try {
+          const res = await this.checkAccountQuota(id);
+          results.push({ id, label: res.account?.label || id, ok: res.ok, quota: res.quota, note: res.note });
+        } catch (err) {
+          const acc = list.accounts.find(a => a.id === id);
+          results.push({ id, label: acc?.label || id, ok: false, note: err.message });
+        }
+      }
+      const updated = await accounts.list();
+      return { results, accounts: updated.accounts, stats: updated.stats, maintenance: this.maintenanceStatus() };
+    },
+    async runAutoKeepaliveTick() {
+      if (closed || keepaliveRunning) return { ok: 0, failed: 0, skipped: 0 };
+      keepaliveRunning = true;
+      let ok = 0;
+      let failed = 0;
+      let skipped = 0;
+      try {
+        await ready;
+        const nowSec = Math.floor(now() / 1000);
+        const minAgeSec = Math.floor((keepaliveIntervalMs / 1000) * 0.8);
+        const list = await accounts.list();
+        for (const acc of list.accounts) {
+          if (closed) break;
+          if (acc.enabled === false || !acc.essentialOk || acc.ok === false || accounts.isBusy(acc.id)) {
+            skipped++;
+            continue;
+          }
+          const lastSync = Math.max(
+            Number(acc.syncedAt || 0),
+            Number(acc.lastKeepalive || 0)
+          );
+          if (lastSync > 0 && (nowSec - lastSync) < minAgeSec) {
+            skipped++;
+            continue;
+          }
+          try {
+            const res = await accounts.keepaliveOne(acc.id);
+            if (res?.ok === false) failed++;
+            else ok++;
+          } catch {
+            failed++;
+          }
+        }
+        lastAutoKeepaliveAt = Math.floor(now() / 1000);
+        lastAutoKeepaliveSummary = { ok, failed, skipped };
+        return { ok, failed, skipped };
+      } finally {
+        keepaliveRunning = false;
+      }
+    },
+    async runAutoQuotaTick({ maxAccounts = 2 } = {}) {
+      if (closed || quotaRefreshRunning || activeTurnByUser.size > 0 || typeof engine.checkQuota !== 'function') {
+        return { ok: 0, failed: 0, skipped: 0 };
+      }
+      quotaRefreshRunning = true;
+      let ok = 0;
+      let failed = 0;
+      let skipped = 0;
+      try {
+        await ready;
+        const nowSec = Math.floor(now() / 1000);
+        const list = await accounts.list();
+        const due = [];
+        for (const acc of list.accounts) {
+          if (acc.enabled === false || !acc.essentialOk || acc.ok === false || accounts.isBusy(acc.id)) {
+            continue;
+          }
+          const lastTry = Number(lastQuotaAttemptAt.get(acc.id) || 0);
+          if (lastTry > 0 && (nowSec - lastTry) < quotaMinRetrySec) {
+            continue;
+          }
+          const checkedAt = Number(acc.quota?.checkedAt || 0);
+          const exhaustedAt = Number(acc.quotaExhaustedAt || 0);
+          let priority = 0;
+          if (!acc.quota && !acc.quotaExhaustedAt) {
+            priority = 1;
+          } else if (acc.quotaExhausted && (nowSec - Math.max(checkedAt, exhaustedAt)) >= quotaExhaustedRecheckSec) {
+            priority = 2;
+          } else if (checkedAt && acc.lastUsed && acc.lastUsed > checkedAt && (nowSec - checkedAt) >= quotaUsedRecheckSec) {
+            priority = 3;
+          } else if (checkedAt && (nowSec - checkedAt) >= quotaStaleRecheckSec) {
+            priority = 4;
+          }
+          if (priority > 0) {
+            due.push({ acc, priority, lastChecked: checkedAt });
+          }
+        }
+        due.sort((a, b) => (a.priority - b.priority) || (a.lastChecked - b.lastChecked));
+        for (const item of due.slice(0, Math.max(1, maxAccounts))) {
+          if (closed || activeTurnByUser.size > 0) {
+            skipped++;
+            break;
+          }
+          if (accounts.isBusy(item.acc.id)) {
+            skipped++;
+            continue;
+          }
+          lastQuotaAttemptAt.set(item.acc.id, Math.floor(now() / 1000));
+          try {
+            const res = await this.checkAccountQuota(item.acc.id);
+            if (res?.ok) ok++;
+            else failed++;
+          } catch {
+            failed++;
+          }
+        }
+        if (ok + failed > 0) {
+          lastAutoQuotaCheckAt = Math.floor(now() / 1000);
+          lastAutoQuotaSummary = { ok, failed, skipped };
+        }
+        return { ok, failed, skipped };
+      } finally {
+        quotaRefreshRunning = false;
+      }
+    },
+    start() {
+      if (started || closed) return;
+      started = true;
+      initialTimer = setTimeout(() => {
+        initialTimer = null;
+        void this.runAutoKeepaliveTick();
+        void this.runAutoQuotaTick();
+      }, initialDelayMs);
+      initialTimer.unref?.();
+      keepaliveTimer = setInterval(() => {
+        void this.runAutoKeepaliveTick();
+      }, keepaliveIntervalMs);
+      keepaliveTimer.unref?.();
+      quotaTimer = setInterval(() => {
+        void this.runAutoQuotaTick();
+      }, quotaPollIntervalMs);
+      quotaTimer.unref?.();
+    },
+    maintenanceStatus() {
+      return {
+        autoKeepaliveEnabled: true,
+        keepaliveIntervalSec: Math.round(keepaliveIntervalMs / 1000),
+        keepaliveRunning,
+        lastAutoKeepaliveAt,
+        lastAutoKeepaliveSummary,
+        autoQuotaEnabled: typeof engine.checkQuota === 'function',
+        quotaPollIntervalSec: Math.round(quotaPollIntervalMs / 1000),
+        quotaUsedRecheckSec,
+        quotaExhaustedRecheckSec,
+        quotaStaleRecheckSec,
+        quotaRefreshRunning,
+        lastAutoQuotaCheckAt,
+        lastAutoQuotaSummary
+      };
+    },
+    async close() {
+      closed = true;
+      clearTimeout(initialTimer);
+      clearInterval(keepaliveTimer);
+      clearInterval(quotaTimer);
+      initialTimer = null;
+      keepaliveTimer = null;
+      quotaTimer = null;
+      for (const { controller } of activeTurns.values()) {
+        controller.abort();
+      }
+      await engine.close?.().catch(() => {});
+      await Promise.all(deletionJobs.values());
+    }
+  };
+}

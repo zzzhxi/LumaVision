@@ -15,34 +15,10 @@
 4. 确认 DNS 已指向目标服务器。在启用 [HTTP 站点](lumavision-http.conf) 前创建 ACME webroot `/var/www/lumavision-acme`；替换域名并用 `nginx -t` 检查，reload 后用 HTTP-01 webroot 签发证书。再启用 [HTTPS 站点](lumavision-https.conf)，在现有 stream 的 SNI map 中新增 `gallery.example.com 127.0.0.1:8443;`（使用实际域名）。保留现有映射和默认分支，检查配置后 reload。外部访问使用标准 HTTPS 443，应用端口 5173 保持回环监听。配置证书续期后 reload Nginx。
 5. 验收域名访问、实际发信、普通用户与管理员注册、登录和退出、文件发布审核、图片与视频缩略图、视频 Range 播放、私有媒体权限，以及应用重启后的持久化。启用生图时，管理员在后台设置上游并单独验证。确认现有站点正常、系统时间同步，再为数据目录安排定期备份与恢复验证。
 
-后续更新只替换发布目录中的应用文件，先校验源码包，再重启 `lumavision.service`。保留 `/opt/lumavision/upstream/muse2api`、状态目录、邮件配置和 Nginx 配置。改动 Nginx 前保留原配置。回退时撤掉本站的 SNI 映射及独立站点配置，经 `nginx -t` 后 reload；需要时停用本站 systemd unit，保留状态目录。上传、缩略图和媒体继续通过 Node 路由，由应用检查权限和限制。
+后续更新只替换发布目录中的应用文件，先校验源码包，再重启 `lumavision.service`。保留状态目录、邮件配置和 Nginx 配置。改动 Nginx 前保留原配置。回退时撤掉本站的 SNI 映射及独立站点配置，经 `nginx -t` 后 reload；需要时停用本站 systemd unit，保留状态目录。上传、缩略图和媒体继续通过 Node 路由，由应用检查权限和限制。
 
-## 可选部署 Muse 图片和视频
+## 可选启用内置 Muse 对话
 
-完成上述 Node 部署即可运行网站。需要 Muse 时，在同一台 Debian 主机加装一个独立的 `lumavision-muse2api.service`，图片和视频共用该引擎及 Muse 账号池。Python、Chromium 和引擎都只在启用此部署选项时安装。以下命令从包含 `deploy/` 的源码目录运行。
+完成上述 Node 部署即可运行网站与通用生成服务。如需启用内置「Muse 对话」，需在主机安装 Chromium（如 `sudo apt-get install --no-install-recommends chromium`），并在环境文件中设置 `LUMA_MUSE_CHROMIUM=/usr/bin/chromium`（按实际路径调整，可选 `LUMA_MUSE_CDP_PORT` 指定固定回环 CDP 端口），随后在网站「管理后台 → Muse 生成服务」导入账号 Cookie 并开启开关即可。
 
-```sh
-sudo apt-get update
-sudo apt-get install --no-install-recommends ca-certificates curl iproute2 python3 python3-venv chromium ffmpeg
-sudo sh deploy/install-muse2api.sh
-```
-
-安装脚本使用固定的 [muse2api 1.6.12 发行提交](https://github.com/czg86389-hub/muse2api/commit/f7f5be5fce4d4e3a4f7240a09ac95c02ed60ff46)，校验源码包 SHA-256，将引擎和独立 venv 安装到 `/opt/lumavision/upstream/muse2api`。安装后，启动 `lumavision.service` 会同时启动独立的 [lumavision-muse2api.service](lumavision-muse2api.service)。服务账号为 `lumavision-muse2api`，API 监听 `127.0.0.1:18610`，Chromium CDP 使用回环端口 `19210`，引擎并发为 1。Nginx 只代理 Node。脚本发现端口已被其他服务占用时会退出。
-
-2 vCPU、约 2 GiB 内存的服务器先保持引擎和 LumaVision 总并发均为 1。只有实测两个并发任务的 Chromium、FFmpeg、内存和磁盘占用稳定后，才把 LumaVision「额度与并发管理」的总并发调到 2，并同步调整引擎 `MUSE2API_CONCURRENCY`。不同 Muse 账号才能真实并行，同一账号仍串行；账号不足时任务等待，不要用放大配置绕过账号限制。
-
-站点不提供对外 `/v1` 接口。Nginx 只需代理应用页面和 `/api/`，媒体下载继续由应用鉴权并支持 Range；共享域名子路径的改写规则保持不变。
-
-引擎 Key、登录态、任务、浏览器配置及媒体保存在私有 `/var/lib/lumavision-muse2api`，备份时保留整个目录。首次安装将生成 Key，保存到该目录权限为 `0600` 的 `.env`。通过 SSH 本地转发访问引擎管理页，命令中的用户和主机使用实际值。
-
-```sh
-ssh -N -L 127.0.0.1:28610:127.0.0.1:18610 -l deploy example.net
-```
-
-在本机打开 `http://127.0.0.1:28610/admin`，在页面中输入私有 `.env` 里的引擎 Key，然后导入已获授权的 Muse 登录态并确认账号可用。接着在 lumavision「管理后台 → 生成服务」分别打开「Muse 生图配置」和「视频配置」，填入服务器侧地址 `http://127.0.0.1:18610/v1` 与同一个**引擎 Key**。测试连接后，在隔离验证实例保存并启用两个开关，再验证实际生图、视频、私有媒体访问和投稿流程。生产实例可按需启用两项管理员开关。
-
-已有 MuseAPI-Video 部署可直接复用其正在运行的 `18610` 引擎和账号池，跳过安装脚本。切换现有视频配置前等待在途任务结束，用引擎地址和引擎 Key 测试连接，再保存。确认真实成片可提交、查询和下载后，可停用没有其他使用者的 `8787` 平台。保留原引擎的配置和状态目录，已有平台代理配置也可继续使用。
-
-若旧版安装脚本曾把此独立引擎安装到 `/opt/lumavision-muse2api`，等在途任务结束后先运行 `sudo systemctl disable --now lumavision-muse2api.service`，再运行新版安装脚本。新版会继续使用现有的 `/var/lib/lumavision-muse2api` 和 Key。
-
-停用独立引擎前，先在 lumavision 关掉两项 Muse 开关并等在途任务结束，再运行 `sudo systemctl disable --now lumavision-muse2api.service`。保留状态目录供下次启用或恢复使用。
+2 vCPU、约 2 GiB 内存的服务器建议将「通用服务 → 额度与并发管理」中的总并发保持为 1，实测多任务资源占用稳定后再按需调整。

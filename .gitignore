@@ -12,22 +12,17 @@ Thumbs.db
 .DS_Store
 mail.local.json
 tools/media/*.exe
-/upstream/muse2api/state/
-/upstream/muse2api/releases/*
-!/upstream/muse2api/releases/f7f5be5fce4d4e3a4f7240a09ac95c02ed60ff46/
-/upstream/muse2api/releases/*/.venv/
-/upstream/muse2api/releases/*/.prepared
-/upstream/muse2api/releases/*/**/__pycache__/
-/upstream/muse2api/releases/*/**/*.pyc
-!/upstream/muse2api/releases/f7f5be5fce4d4e3a4f7240a09ac95c02ed60ff46/data/
-/upstream/muse2api/releases/*/data/*
-!/upstream/muse2api/releases/f7f5be5fce4d4e3a4f7240a09ac95c02ed60ff46/data/accounts.example.json
+/upstream/
 
 # 本地开发记录与决策，不进入仓库
 findings.md
 progress.md
 task_plan.md
+.planning/
 
 # 本地部署验收记录与项目协作说明，不进入仓库
 docs/
 AGENTS.md
+
+# 本地项目记忆
+.workbuddy

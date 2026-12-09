@@ -346,7 +346,7 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
   }
 
   const sourceKinds = [{ kind: 'image', label: '图片来源' }, { kind: 'video', label: '视频来源' }];
-  const adapterLabel = type => type === 'muse' ? 'Muse' : 'OpenAI 兼容';
+  const adapterLabel = () => 'OpenAI 兼容';
   // 常用比例用下拉多选；时长只填最短和最长秒数。
   const ratioPresets = ['1:1', '16:9', '9:16', '4:3', '3:4'];
   const chosen = (list, value) => (Array.isArray(list) ? list : []).includes(value);
@@ -399,13 +399,11 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
     return `<form class="source-card" data-source-id="${escape(source.id || '')}" data-source-kind="${kind}">
       <div class="source-editor-head">
         <h3>${source.id ? '编辑来源' : '新增来源'}</h3>
-        <span class="source-chip">${kind === 'image' ? '图片' : '视频'}</span>
+        <div class="source-row-actions"><span class="source-chip">${kind === 'image' ? '图片' : '视频'}</span><span class="source-chip">OpenAI 兼容</span></div>
       </div>
-      <div class="access-fields">
-        <label class="field">来源名称<input name="name" required maxlength="50" value="${escape(source.name || '')}"></label>
-        <label class="field">适配器<select name="type"><option value="openai" ${source.type === 'openai' ? 'selected' : ''}>OpenAI 兼容</option><option value="muse" ${source.type === 'muse' ? 'selected' : ''}>Muse</option></select></label>
-      </div>
-      <label class="field">API Base URL<input name="baseUrl" type="url" required value="${escape(source.baseUrl || '')}" placeholder="${kind === 'image' ? 'http://127.0.0.1:38650/v1' : 'http://127.0.0.1:18610/v1'}"></label>
+      <input type="hidden" name="type" value="openai">
+      <label class="field">来源名称<input name="name" required maxlength="50" value="${escape(source.name || '')}"></label>
+      <label class="field">API Base URL<input name="baseUrl" type="url" required value="${escape(source.baseUrl || '')}" placeholder="https://api.example.com/v1"></label>
       <label class="field">API Key<input name="apiKey" type="password" autocomplete="new-password" placeholder="${source.hasApiKey ? '已配置 · 留空保留原密钥' : '输入 Key 或 Bearer Key'}"></label>
       <div class="access-actions">
         <label class="generation-check"><input name="clearKey" type="checkbox">清除已保存的密钥</label>
@@ -431,7 +429,7 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
     return models.map((item, index) => `<div class="generation-model" data-model-index="${index}">
           <label class="generation-check"><input type="checkbox" data-field="enabled" ${item.enabled ? 'checked' : ''}><span title="${escape(item.id)}">${escape(item.id)}</span></label>
           <label class="generation-model-field">别称<input data-field="name" maxlength="40" value="${escape(item.name || item.id.slice(0, 40))}"></label>
-          <label class="generation-model-field">模型分类<input data-field="category" maxlength="30" value="${escape(item.category || (kind === 'image' ? 'GPT Image' : 'Muse Video'))}"></label>
+          <label class="generation-model-field">模型分类<input data-field="category" maxlength="30" value="${escape(item.category || (kind === 'image' ? 'GPT Image' : 'Seedance'))}"></label>
           ${kind === 'image' ? `<label class="generation-model-field">最少张数<input data-field="minCount" type="number" min="1" max="4" value="${item.minCount ?? 1}"></label>
           <label class="generation-model-field">最多张数<input data-field="maxCount" type="number" min="1" max="4" value="${item.maxCount ?? 4}"></label>
           <div class="generation-model-field">可选比例${ratioPicker(item.ratios ?? Object.keys(imageRatios), index)}</div>
@@ -605,8 +603,8 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
       select.querySelector('[data-ratio-toggle]').setAttribute('aria-label', '可选比例：' + summary);
     };
     const readConnection = card => {
-      const { type, baseUrl, apiKey, clearKey } = card.elements;
-      return { id: card.dataset.sourceId || undefined, kind: card.dataset.sourceKind, type: type.value,
+      const { baseUrl, apiKey, clearKey } = card.elements;
+      return { id: card.dataset.sourceId || undefined, kind: card.dataset.sourceKind, type: 'openai',
         baseUrl: baseUrl.value.trim(), apiKey: apiKey.value, clearKey: clearKey.checked };
     };
     const readCard = card => {
@@ -1087,5 +1085,5 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
       });
     }
   }
-  return { openAccess, openSettings, openVideoSettings: openSettings, openMuseImageSettings: openSettings, attachCreator, prefetchConfig, prefetchSources, invalidateConfig, invalidateSources };
+  return { openAccess, openSettings, openVideoSettings: openSettings, attachCreator, prefetchConfig, prefetchSources, invalidateConfig, invalidateSources };
 }

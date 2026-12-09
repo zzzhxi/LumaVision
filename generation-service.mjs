@@ -3,12 +3,10 @@ import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { HttpError, identify, limits } from './storage.mjs';
-import { imageModel, legacySources, modelKey, sourceConnection } from './generation-sources.mjs';
+import { imageModel, legacySources, sourceConnection } from './generation-sources.mjs';
 
 const defaultBaseUrl = 'http://127.0.0.1:38650/v1';
 const defaultModelCategory = 'GPT Image';
-const museModel = { id: 'muse-image', name: 'Muse Image', category: 'Muse Image', maxCount: 1 };
-const defaultMuse = { baseUrl: 'http://127.0.0.1:18610/v1', apiKey: '', enabled: false };
 const requestIdRule = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const jobNameRule = /^generation-[0-9a-f-]{36}\.json$/;
 const assert = (ok, message, status = 400) => { if (!ok) throw new HttpError(status, message); };
@@ -42,17 +40,6 @@ function serviceKey(input, previous) {
   return apiKey;
 }
 
-function normalizeMuse(input, previous) {
-  assert(input && typeof input === 'object' && !Array.isArray(input), 'Muse 生图配置不正确。');
-  const baseUrl = serviceUrl(input.baseUrl ?? previous.baseUrl);
-  const url = new URL(baseUrl);
-  assert(['127.0.0.1', '[::1]'].includes(url.hostname) && url.pathname === '/v1', 'Muse 生图地址必须是指向本机的 /v1 URL。');
-  assert(input.enabled === undefined || typeof input.enabled === 'boolean', 'Muse 生图启用状态不正确。');
-  const apiKey = serviceKey(input, previous.apiKey);
-  assert(!apiKey || /^[\x21-\x7e]+$/.test(apiKey), 'Muse 生图 API Key 不正确。');
-  return { baseUrl, apiKey, enabled: input.enabled ?? previous.enabled };
-}
-
 function normalizeConfig(input, previous) {
   assert(input && typeof input === 'object', '生图配置不正确。');
   const baseUrl = serviceUrl(input.baseUrl ?? previous.baseUrl);
@@ -68,12 +55,7 @@ function normalizeConfig(input, previous) {
   assert(new Set(normalized.map(model => model.id)).size === normalized.length, '模型 ID 不能重复。');
   const defaultModel = input.defaultModel ?? previous.defaultModel;
   assert(typeof defaultModel === 'string' && (!normalized.length ? !defaultModel : normalized.some(model => model.id === defaultModel)), '请选择已启用的默认模型。');
-  const muse = input.muse === undefined ? previous.muse : normalizeMuse(input.muse, previous.muse);
-  if (muse.enabled) {
-    assert(muse.apiKey, '请先填写 Muse 生图 API Key。');
-    assert(!normalized.some(model => model.id === museModel.id), '请先取消通用生图服务中已启用的 muse-image 模型。');
-  }
-  return { baseUrl, apiKey, models: normalized, defaultModel, muse };
+  return { baseUrl, apiKey, models: normalized, defaultModel };
 }
 
 async function removeFile(path) {
@@ -146,18 +128,16 @@ export function upstreamDetail(bytes) {
 export function createGenerationService(storageRoot, generations, {
   fetchImpl = fetch,
   timeoutMs = 240000,
-  musePollMs = 3000,
+  pollMs = 3000,
   access,
   scheduler,
   sources
 } = {}) {
   const path = join(storageRoot, 'generation-config.json');
-  const legacyMusePath = join(storageRoot, 'muse-image-job.json');
   const taskDirectory = join(storageRoot, 'image-tasks');
-  const legacyMuseDirectory = join(storageRoot, 'muse-image-jobs');
   const legacyImageDirectory = join(storageRoot, 'image-jobs');
   const lifetime = new AbortController();
-  let config = { baseUrl: defaultBaseUrl, apiKey: '', models: [], defaultModel: '', muse: defaultMuse };
+  let config = { baseUrl: defaultBaseUrl, apiKey: '', models: [], defaultModel: '' };
   let configQueue = Promise.resolve();
   let taskQueue = Promise.resolve();
   const jobs = new Map();
@@ -304,66 +284,6 @@ export function createGenerationService(storageRoot, generations, {
     drainQueue();
   }
 
-  async function runMuse(job) {
-    const snapshot = job.sourceSnapshot;
-    const headers = { Authorization: 'Bearer ' + snapshot.apiKey };
-    const read = async (url, max, timeout) => {
-      const retryUntil = Date.now() + 15 * 60_000;
-      while (true) {
-        try { return await upstream(url, { headers }, snapshot.apiKey, max, taskSignal(timeout)); }
-        catch (error) {
-          const remaining = retryUntil - Date.now();
-          if (!error.retryable || remaining <= 0 || lifetime.signal.aborted) throw error;
-          await delay(Math.min(musePollMs, remaining), undefined, { signal: lifetime.signal, ref: false });
-        }
-      }
-    };
-    while (true) {
-      const { bytes } = await read(snapshot.baseUrl + '/images/tasks/' + job.upstreamId, 128 * 1024, 15000);
-      const result = parseJson(bytes);
-      if (result.status === 'completed') {
-        const output = result.data?.[0]?.url || result.result?.url || result.url;
-        const url = typeof output === 'string' && URL.canParse(output, snapshot.baseUrl) ? new URL(output, snapshot.baseUrl) : null;
-        assert(url && ['http:', 'https:'].includes(url.protocol) && /^\/v1\/media\/[A-Za-z0-9_-]+\.(jpg|jpeg|png|webp|gif)$/i.test(url.pathname),
-          'Muse 未返回可读取的图片地址。', 502);
-        const { bytes: image } = await read(new URL(url.pathname, snapshot.baseUrl), limits.image, 30000);
-        lifetime.signal.throwIfAborted();
-        await saveRecord(job, [imageFile(image, 0)]);
-        return;
-      }
-      if (['failed', 'canceled', 'cancelled'].includes(result.status)) {
-        const error = new HttpError(502, redact(messageFrom(result.error || result.detail), snapshot.apiKey) || 'Muse 生图失败。');
-        error.definitive = true;
-        throw error;
-      }
-      assert(['queued', 'processing'].includes(result.status), 'Muse 返回的图片任务状态不正确。', 502);
-      job.status = result.status;
-      await persist(job);
-      await delay(musePollMs, undefined, { signal: lifetime.signal, ref: false });
-    }
-  }
-
-  async function submitMuse(job) {
-    const params = job.record;
-    const references = restoreReferences(job);
-    const ratio = params.ratio;
-    job.status = 'submitting';
-    await persist(job);
-    const body = JSON.stringify({ model: job.modelId, prompt: params.prompt + (params.negative ? '\n\n不希望出现：\n' + params.negative : ''), n: 1,
-      aspect_ratio: ratio, response_format: 'url',
-      ...(references.length ? { images: references.map(reference => `data:${reference.format.mime};base64,${reference.bytes.toString('base64')}`) } : {}) });
-    const { bytes } = await upstream(job.sourceSnapshot.baseUrl + '/images/tasks', { method: 'POST', body,
-      headers: { Authorization: 'Bearer ' + job.sourceSnapshot.apiKey, 'Content-Type': 'application/json', 'Idempotency-Key': job.id } },
-    job.sourceSnapshot.apiKey, 65536, taskSignal(45000));
-    const { id: upstreamId } = parseJson(bytes);
-    assert(typeof upstreamId === 'string' && /^[A-Za-z0-9_-]{1,180}$/.test(upstreamId), 'Muse 未返回可查询的图片任务编号。', 502);
-    job.upstreamId = upstreamId;
-    job.record.providerResultId = upstreamId.includes(job.sourceSnapshot.apiKey) ? null : upstreamId;
-    job.status = 'queued';
-    job.error = null;
-    await persist(job);
-  }
-
   async function runOpenAi(job) {
     const snapshot = job.sourceSnapshot;
     const params = job.record;
@@ -438,20 +358,15 @@ export function createGenerationService(storageRoot, generations, {
         await completeFromRecord(job, record);
         return;
       }
-      if (job.adapter === 'muse') {
-        if (!job.upstreamId) await submitMuse(job);
-        await runMuse(job);
-      } else {
-        job.status = 'submitting';
-        await persist(job);
-        await runOpenAi(job);
-      }
+      job.status = 'submitting';
+      await persist(job);
+      await runOpenAi(job);
       await finish(job);
     } catch (error) {
       if (lifetime.signal.aborted) return;
       if (!(error instanceof HttpError)) console.error('Image task failed:', job.id, error.stack || error);
       // 上游已受理或已返回图片后的失败属于明确失败；只有提交阶段结果未知才保持待确认。
-      const settled = job.adapter === 'muse' ? Boolean(job.upstreamId) : Boolean(job.record.providerResultId || error.definitive);
+      const settled = Boolean(job.record.providerResultId || error.definitive);
       if (settled && !error.definitive) error.definitive = true;
       await finish(job, error);
     } finally { running.delete(job.id); }
@@ -481,15 +396,7 @@ export function createGenerationService(storageRoot, generations, {
         await completeFromRecord(job, record);
         return;
       }
-      if (job.adapter === 'muse' && job.status === 'submitting' && !job.upstreamId) {
-        job.error = { message: 'Muse 生图提交结果待确认，请先在 Muse 核对原请求，避免重复生成。', status: 409 };
-        job.status = 'submission_unknown';
-        await persist(job);
-        releaseLease(job);
-        drainQueue();
-        return;
-      }
-      if (job.adapter === 'openai' && job.status === 'submitting') {
+      if (job.status === 'submitting') {
         job.error = { message: '普通生图提交结果待确认，请先核对生成记录，避免重复生成。', status: 409 };
         job.status = 'submission_unknown';
         await persist(job);
@@ -508,14 +415,11 @@ export function createGenerationService(storageRoot, generations, {
     const job = JSON.parse(await readFile(file, 'utf8'));
     if (!job?.id || !job.record || !job.author?.id) return null;
     if (!job.sourceSnapshot) {
-      const muse = job.record.modelId === museModel.id || job.record.provider === 'Muse';
-      job.sourceId = muse ? legacySources.museImage : legacySources.image;
-      job.sourceName = muse ? 'Muse 生图' : '通用生图';
-      job.adapter = muse ? 'muse' : 'openai';
-      job.modelId = job.modelId || job.record.modelId || museModel.id;
-      job.sourceSnapshot = muse
-        ? { baseUrl: config.muse.baseUrl, apiKey: config.muse.apiKey, type: 'muse' }
-        : { baseUrl: config.baseUrl, apiKey: config.apiKey, type: 'openai' };
+      job.sourceId = job.sourceId || legacySources.image;
+      job.sourceName = job.sourceName || '通用生图';
+      job.adapter = job.adapter || 'openai';
+      job.modelId = job.modelId || job.record.modelId || '';
+      job.sourceSnapshot = { baseUrl: config.baseUrl, apiKey: config.apiKey, type: 'openai' };
     }
     job.error = job.error || null;
     return job;
@@ -524,10 +428,9 @@ export function createGenerationService(storageRoot, generations, {
   const ready = (async () => {
     try { config = normalizeConfig(JSON.parse(await readFile(path, 'utf8')), config); }
     catch (error) { if (error.code !== 'ENOENT') throw new Error('无法读取生图配置，请检查 generation-config.json。'); }
-    const files = [
-      ...(await readdir(taskDirectory).catch(error => { if (error.code !== 'ENOENT') throw error; return []; })).filter(name => jobNameRule.test(name)).map(name => join(taskDirectory, name)),
-      ...(await readdir(legacyMuseDirectory).catch(error => { if (error.code !== 'ENOENT') throw error; return []; })).filter(name => jobNameRule.test(name)).map(name => join(legacyMuseDirectory, name))
-    ];
+    const files = (await readdir(taskDirectory).catch(error => { if (error.code !== 'ENOENT') throw error; return []; }))
+      .filter(name => jobNameRule.test(name))
+      .map(name => join(taskDirectory, name));
     for (const file of files) {
       const job = await readTask(file);
       if (!job || job.status === 'completed' || job.status === 'failed') continue;
@@ -537,16 +440,21 @@ export function createGenerationService(storageRoot, generations, {
         await completeFromRecord(job, record);
         continue;
       }
+      if (job.adapter === 'muse' || job.sourceSnapshot?.type === 'muse') {
+        if (access) await settleOnce(job, 0);
+        job.status = 'failed';
+        job.error = { message: 'Muse 独立引擎已移除，请改用「Muse 对话」。', status: 410 };
+        job.references = [];
+        await persist(job);
+        jobs.set(job.id, job);
+        continue;
+      }
       if (access && !(await access.lookupJob(job.author.id, job.id))) {
         try { await access.reserve(job.author.id, 'image', job.record.count || 1, job.id); }
         catch (error) { job.error = jsonError(error); job.status = 'failed'; await persist(job); continue; }
       }
       jobs.set(job.id, job);
     }
-    try {
-      const legacy = await readTask(legacyMusePath);
-      if (legacy && !jobs.has(legacy.id) && legacy.status !== 'completed' && legacy.status !== 'failed') jobs.set(legacy.id, legacy);
-    } catch (error) { if (error.code !== 'ENOENT') throw new Error('无法读取 Muse 生图任务，请检查 muse-image-job.json。'); }
     const markers = await readdir(legacyImageDirectory).catch(error => { if (error.code !== 'ENOENT') throw error; return []; });
     for (const name of markers.filter(item => jobNameRule.test(item))) {
       const saved = JSON.parse(await readFile(join(legacyImageDirectory, name), 'utf8'));
@@ -572,13 +480,8 @@ export function createGenerationService(storageRoot, generations, {
   })();
 
   function legacyPublicConfig(admin = false) {
-    const muse = config.muse;
     if (admin) return { available: !!(config.apiKey && config.models.length), models: config.models, defaultModel: config.defaultModel,
-      baseUrl: config.baseUrl, hasApiKey: !!config.apiKey, muse: { baseUrl: muse.baseUrl, enabled: muse.enabled, hasApiKey: !!muse.apiKey } };
-    if (muse.enabled) {
-      const models = config.apiKey ? [...config.models, museModel] : [museModel];
-      return { available: true, models, defaultModel: config.apiKey && config.defaultModel || museModel.id };
-    }
+      baseUrl: config.baseUrl, hasApiKey: !!config.apiKey };
     return { available: !!(config.apiKey && config.models.length), models: config.models, defaultModel: config.defaultModel };
   }
 
@@ -587,13 +490,6 @@ export function createGenerationService(storageRoot, generations, {
       const selected = await sources.resolve(modelId, 'image');
       assert(selected, '图片模型不存在、已停用或不可用，请从模型列表重新选择。');
       return { ...selected, snapshot: { baseUrl: selected.source.baseUrl, apiKey: selected.source.apiKey, type: selected.source.type } };
-    }
-    const useMuse = modelId === museModel.id && !config.models.some(model => model.id === modelId);
-    if (useMuse) {
-      assert(config.muse.enabled, '管理员尚未启用 Muse 生图。', 503);
-      return { source: { id: legacySources.museImage, name: 'Muse 生图', type: 'muse' },
-        model: { ...museModel, minCount: 1, ratios: ['1:1', '9:16', '3:4', '4:3', '16:9'], customSize: false, references: true, maxReferences: 4 },
-        snapshot: { baseUrl: config.muse.baseUrl, apiKey: config.muse.apiKey, type: 'muse' } };
     }
     const model = config.models.find(item => item.id === modelId);
     assert(config.apiKey && config.models.length, '管理员尚未配置生图服务。', 503);
@@ -658,7 +554,7 @@ export function createGenerationService(storageRoot, generations, {
       const job = {
         id,
         status: 'queued',
-        adapter: selected.source.type,
+        adapter: 'openai',
         sourceId: selected.source.id,
         sourceName: selected.source.name,
         sourceSnapshot: selected.snapshot,
@@ -667,7 +563,7 @@ export function createGenerationService(storageRoot, generations, {
         references: references.map(reference => ({ mime: reference.format.mime, ext: reference.format.ext, data: reference.bytes.toString('base64') })),
         record: { id, ...params, model: requestedCategory && requestedCategory === selected.model.category ? requestedCategory : selected.model.category,
           modelName: selected.model.name, sourceId: selected.source.id, sourceName: selected.source.name, ratio,
-          provider: selected.source.type === 'muse' ? 'Muse' : 'OpenAI-compatible', providerResultId: null, requestId, requestHash },
+          provider: 'OpenAI-compatible', providerResultId: null, requestId, requestHash },
         error: null
       };
       if (access) await access.reserve(author.id, 'image', input.count, id);
@@ -687,7 +583,7 @@ export function createGenerationService(storageRoot, generations, {
     async start() {
       await ready;
       if (lifetime.signal.aborted) return;
-      resumeTimer = setInterval(() => { for (const job of [...jobs.values()]) void resume(job); }, musePollMs);
+      resumeTimer = setInterval(() => { for (const job of [...jobs.values()]) void resume(job); }, pollMs);
       resumeTimer.unref?.();
       for (const job of [...jobs.values()]) void resume(job);
     },
@@ -712,16 +608,8 @@ export function createGenerationService(storageRoot, generations, {
         candidate.apiKey, 2 * 1024 ** 2, AbortSignal.timeout(15000));
       const data = parseJson(bytes);
       assert(Array.isArray(data?.data), '模型列表格式不正确。', 502);
-      const muse = candidate.type === 'muse';
       return { models: data.data.filter(model => typeof model?.id === 'string' && model.id.trim() && model.id.length <= 200)
-        .map(model => imageModel({ id: model.id, name: model.id.slice(0, 40), category: muse ? museModel.category : defaultModelCategory }, muse)) };
-    },
-    museAdminConnection() {
-      if (sources) {
-        const preferred = sources.all().then(all => all.find(source => source.id === legacySources.museImage) || all.find(source => source.kind === 'image' && source.type === 'muse' && source.enabled));
-        return preferred.then(source => source?.apiKey ? { baseUrl: source.baseUrl, apiKey: source.apiKey, sourceId: source.id } : null);
-      }
-      return Promise.resolve(config.muse.apiKey ? { baseUrl: config.muse.baseUrl, apiKey: config.muse.apiKey } : null);
+        .map(model => imageModel({ id: model.id, name: model.id.slice(0, 40), category: defaultModelCategory })) };
     },
     async taskStatus(requestId, author) {
       await ready;
@@ -732,13 +620,11 @@ export function createGenerationService(storageRoot, generations, {
       assert(generation?.authorId === author.id, '找不到生图任务。', 404);
       return { generation };
     },
-    async museStatus(requestId, author) { return this.taskStatus(requestId, author); },
     async save(input) {
       await ready;
       if (sources) throw new HttpError(410, '请使用统一的生成来源管理接口。');
       return serialized(async () => {
         const next = normalizeConfig(input, config);
-        assert(!jobs.size || next.muse.baseUrl === config.muse.baseUrl && next.muse.apiKey === config.muse.apiKey, 'Muse 生图任务进行中，请完成后再更改地址或密钥。', 409);
         await writePrivate(path, next);
         config = next;
         return legacyPublicConfig(true);
@@ -747,14 +633,6 @@ export function createGenerationService(storageRoot, generations, {
     async models(input) {
       await ready;
       if (sources) return this.testSource(input);
-      if (input?.muse !== undefined) {
-        const candidate = normalizeMuse(input.muse, config.muse);
-        assert(candidate.apiKey, '请先填写 Muse 生图 API Key。');
-        const { bytes } = await upstream(candidate.baseUrl + '/models', { headers: { Authorization: 'Bearer ' + candidate.apiKey } }, candidate.apiKey, 65536, AbortSignal.timeout(10000));
-        const data = parseJson(bytes);
-        assert(Array.isArray(data?.data) && data.data.some(model => model?.id === museModel.id), 'Muse 模型列表中未找到 muse-image。', 502);
-        return { model: museModel.id };
-      }
       const candidate = normalizeConfig({ ...input, models: config.models, defaultModel: config.defaultModel }, config);
       assert(candidate.apiKey, '请先填写 API Key。');
       const { bytes } = await upstream(candidate.baseUrl + '/models', { headers: { Authorization: 'Bearer ' + candidate.apiKey } }, candidate.apiKey, 2 * 1024 ** 2, AbortSignal.timeout(Math.min(timeoutMs, 15000)));

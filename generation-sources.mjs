@@ -4,13 +4,10 @@ import { randomUUID } from 'node:crypto';
 import { HttpError } from './storage.mjs';
 
 export const legacySources = {
-  image: '00000000-0000-4000-8000-000000000001',
-  museImage: '00000000-0000-4000-8000-000000000002',
-  museVideo: '00000000-0000-4000-8000-000000000003'
+  image: '00000000-0000-4000-8000-000000000001'
 };
 
 const sourceIdRule = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const defaultMuseBaseUrl = 'http://127.0.0.1:18610/v1';
 const imageRatios = ['1:1', '9:16', '3:4', '4:3', '16:9'];
 const videoRatios = ['16:9', '9:16', '1:1', '4:3', '3:4'];
 // 参考图上限完全由管理员按模型配置，这里只保留一个防止误填的合理上界。
@@ -76,30 +73,30 @@ export function publicModel(source, model) {
   return result;
 }
 
-export function imageModel(input = {}, muse = false) {
-  const id = text(input.id || (muse ? 'muse-image' : ''), 200, '模型 ID');
-  const minCount = muse ? 1 : integer(input.minCount ?? 1, 1, 4, '最小生成数量');
-  const maxCount = muse ? 1 : integer(input.maxCount ?? 4, 1, 4, '最大生成数量');
+export function imageModel(input = {}) {
+  const id = text(input.id || '', 200, '模型 ID');
+  const minCount = integer(input.minCount ?? 1, 1, 4, '最小生成数量');
+  const maxCount = integer(input.maxCount ?? 4, 1, 4, '最大生成数量');
   assert(minCount <= maxCount, '生成数量范围不正确。');
-  const references = muse ? true : boolean(input.references, true, '参考图能力');
+  const references = boolean(input.references, true, '参考图能力');
   return {
     id,
-    name: text(input.name || (muse ? 'Muse Image' : id.slice(0, 40)), 40, '模型别称'),
-    category: text(input.category || (muse ? 'Muse Image' : 'GPT Image'), 30, '模型分类'),
+    name: text(input.name || id.slice(0, 40), 40, '模型别称'),
+    category: text(input.category || 'GPT Image', 30, '模型分类'),
     enabled: boolean(input.enabled, true, '模型启用状态'),
     minCount,
     maxCount,
-    ratios: muse ? [...imageRatios] : ratios(input.ratios || imageRatios, imageRatios, '图片比例'),
-    customSize: muse ? false : boolean(input.customSize, true, '自定义尺寸能力'),
+    ratios: ratios(input.ratios || imageRatios, imageRatios, '图片比例'),
+    customSize: boolean(input.customSize, true, '自定义尺寸能力'),
     references,
     maxReferences: references ? integer(input.maxReferences ?? 4, 1, maxReferenceLimit, '最大参考图数量') : 0
   };
 }
 
-export function videoModel(input = {}, muse = false, previous = null) {
-  const id = text(input.id || (muse ? 'muse-video' : ''), 200, '模型 ID');
+export function videoModel(input = {}, previous = null) {
+  const id = text(input.id || '', 200, '模型 ID');
   const references = boolean(input.references, true, '参考图能力');
-  const defaultDurations = muse ? [5, 6, 8, 10] : [5];
+  const defaultDurations = [5];
   // 新配置只保存最短/最长秒数并展开为连续范围；旧配置的可选时长列表保持原样。
   const legacy = Array.isArray(input.durations) && input.durations.length ? [...new Set(input.durations)]
     : Array.isArray(previous?.durations) && previous.durations.length ? [...new Set(previous.durations)] : null;
@@ -118,8 +115,8 @@ export function videoModel(input = {}, muse = false, previous = null) {
   assert(durations.every(value => Number.isInteger(value) && value >= minDuration && value <= maxDuration), '视频时长范围不正确。');
   return {
     id,
-    name: text(input.name || (muse ? 'Muse Video' : id.slice(0, 40)), 40, '模型别称'),
-    category: text(input.category || 'Muse Video', 30, '模型分类'),
+    name: text(input.name || id.slice(0, 40), 40, '模型别称'),
+    category: text(input.category || 'Seedance', 30, '模型分类'),
     enabled: boolean(input.enabled, true, '模型启用状态'),
     minCount: 1,
     maxCount: 1,
@@ -133,16 +130,12 @@ export function videoModel(input = {}, muse = false, previous = null) {
   };
 }
 
-function sourceUrl(value, muse) {
+function sourceUrl(value) {
   let url;
   try { url = new URL(text(value, 2000, 'Base URL')); }
   catch { throw new HttpError(400, 'Base URL 不正确。'); }
   assert(['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash,
     'Base URL 只支持 HTTP/HTTPS，不含账号、查询或片段。');
-  if (muse) {
-    assert(['127.0.0.1', '[::1]'].includes(url.hostname) && url.pathname.replace(/\/+$/, '') === '/v1',
-      'Muse 来源必须是指向本机回环地址的 /v1 URL。');
-  }
   return url.href.replace(/\/+$/, '');
 }
 
@@ -159,13 +152,12 @@ export function normalizeSource(input, previous = null) {
   const kind = input.kind ?? previous?.kind;
   assert(kind === 'image' || kind === 'video', '来源类型不正确。');
   const type = input.type ?? previous?.type ?? 'openai';
-  assert(type === 'openai' || type === 'muse', '来源适配器不正确。');
-  const muse = type === 'muse';
+  assert(type === 'openai', '来源适配器不正确。');
   const rawModels = input.models ?? previous?.models ?? [];
   assert(Array.isArray(rawModels) && rawModels.every(item => item && typeof item === 'object' && !Array.isArray(item)), '模型配置不正确。');
   const models = rawModels.map(model => kind === 'image'
-    ? imageModel(model, muse)
-    : videoModel(model, muse, previous?.models?.find(item => item.id === model.id) || null));
+    ? imageModel(model)
+    : videoModel(model, previous?.models?.find(item => item.id === model.id) || null));
   assert(new Set(models.map(model => model.id)).size === models.length, '同一来源内模型 ID 不能重复。');
   assert(models.length <= 50, '每个来源最多配置 50 个模型。');
   const enabled = boolean(input.enabled, previous?.enabled ?? false, '来源启用状态');
@@ -179,7 +171,7 @@ export function normalizeSource(input, previous = null) {
     name: text(input.name ?? previous?.name, 50, '来源名称'),
     kind,
     type,
-    baseUrl: sourceUrl(input.baseUrl ?? previous?.baseUrl, muse),
+    baseUrl: sourceUrl(input.baseUrl ?? previous?.baseUrl),
     apiKey,
     enabled,
     models,
@@ -190,10 +182,10 @@ export function normalizeSource(input, previous = null) {
 export function sourceConnection(input, previous = null) {
   assert(input && typeof input === 'object' && !Array.isArray(input), '来源配置不正确。');
   const type = input.type ?? previous?.type ?? 'openai';
-  assert(type === 'openai' || type === 'muse', '来源适配器不正确。');
+  assert(type === 'openai', '来源适配器不正确。');
   return {
     type,
-    baseUrl: sourceUrl(input.baseUrl ?? previous?.baseUrl, type === 'muse'),
+    baseUrl: sourceUrl(input.baseUrl ?? previous?.baseUrl),
     apiKey: sourceKey(input, previous?.apiKey || '')
   };
 }
@@ -222,12 +214,18 @@ export function createGenerationSources(storageRoot) {
     let state = await readJson('generation-sources.json');
     if (state) {
       assert(state.version === 1 && Array.isArray(state.sources), '生成来源配置格式不正确。', 500);
+      // 剥离已移除的 muse2api 独立引擎来源，避免旧配置在启动时阻塞。
+      let migrated = false;
+      const withoutMuse = state.sources.filter(source => source.type !== 'muse');
+      if (withoutMuse.length !== state.sources.length) {
+        state.sources = withoutMuse;
+        migrated = true;
+      }
       for (const source of state.sources) {
         assert(sourceIdRule.test(source.id) && new Set(source.models.map(model => model.id)).size === source.models.length,
           '生成来源配置格式不正确。', 500);
       }
       // 已落盘的视频模型补上最短/最长秒数，保留原有可选时长列表。
-      let migrated = false;
       for (const source of state.sources) {
         if (source.kind !== 'video') continue;
         for (const model of source.models) {
@@ -241,7 +239,7 @@ export function createGenerationSources(storageRoot) {
       if (migrated) await write(state);
       return state;
     }
-    const [image, video] = await Promise.all([readJson('generation-config.json'), readJson('video-generation-config.json')]);
+    const image = await readJson('generation-config.json');
     const sources = [];
     if (image?.baseUrl && Array.isArray(image.models)) {
       sources.push(normalizeSource({
@@ -254,33 +252,6 @@ export function createGenerationSources(storageRoot) {
         enabled: !!image.apiKey && image.models.length > 0,
         models: image.models.map(model => imageModel(model)),
         defaultModel: image.defaultModel
-      }));
-    }
-    // 旧配置只写 Key 时沿用默认回环地址，与迁移前的管理页连接行为一致。
-    if (image?.muse?.apiKey) {
-      sources.push(normalizeSource({
-        id: legacySources.museImage,
-        name: 'Muse 生图',
-        kind: 'image',
-        type: 'muse',
-        baseUrl: image.muse.baseUrl || defaultMuseBaseUrl,
-        apiKey: image.muse.apiKey,
-        enabled: !!image.muse.enabled,
-        models: [imageModel({}, true)],
-        defaultModel: 'muse-image'
-      }));
-    }
-    if (video?.apiKey) {
-      sources.push(normalizeSource({
-        id: legacySources.museVideo,
-        name: 'Muse 视频',
-        kind: 'video',
-        type: 'muse',
-        baseUrl: video.baseUrl || defaultMuseBaseUrl,
-        apiKey: video.apiKey,
-        enabled: !!video.enabled,
-        models: [{ id: 'muse-video', name: 'Muse Video', category: 'Muse Video' }],
-        defaultModel: 'muse-video'
       }));
     }
     state = { version: 1, sources };

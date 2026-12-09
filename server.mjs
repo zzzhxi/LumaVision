@@ -12,7 +12,8 @@ import { createVideoGeneration } from './video-generation.mjs';
 import { createApiAccess } from './api-access.mjs';
 import { createGenerationScheduler } from './generation-scheduler.mjs';
 import { createGenerationSources } from './generation-sources.mjs';
-import { museAdminPath, serveMuseAdmin } from './muse-admin.mjs';
+import { createMuseChat } from './muse-chat.mjs';
+import { serveMuseChat } from './muse-chat-routes.mjs';
 import { queryWorks, workCard } from './work-query.mjs';
 import { readMultipart } from './multipart.mjs';
 import { createDerivatives } from './derivatives.mjs';
@@ -22,7 +23,7 @@ import { createAuthStore, SESSION_COOKIE, SESSION_TTL } from './auth.mjs';
 
 const root=resolve(import.meta.dirname);
 const types={'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.svg':'image/svg+xml','.jpg':'image/jpeg','.webp':'image/webp','.png':'image/png','.gif':'image/gif','.mp4':'video/mp4','.webm':'video/webm'};
-const publicFiles=new Set(['/index.html','/styles.css','/uploads.css','/auth.css','/auth-ui.js','/app.js','/studio.js','/generation-ui.js','/drafts.js','/media.js','/data.js','/email-domains.js','/social-platforms.js','/favicon.svg']);
+const publicFiles=new Set(['/index.html','/styles.css','/uploads.css','/auth.css','/muse-chat.css','/auth-ui.js','/app.js','/studio.js','/generation-ui.js','/muse-chat-ui.js','/drafts.js','/media.js','/data.js','/email-domains.js','/social-platforms.js','/favicon.svg']);
 const compressibleType=/^(?:text\/|application\/(?:javascript|json)|image\/svg\+xml)/;
 const generatedThumbnailPath=new RegExp('^/generation-thumbnails/([0-9a-f-]{36}\\.(?:'+generatedMediaExtension+'))/(320|640|1280)\\.jpg$');
 // 只按客户端明确声明的编码压缩，q=0 视为不支持。
@@ -108,8 +109,8 @@ function cookieValue(req,name){
   }
   return null;
 }
-async function serveFile(req,res,file,size,mtimeMs,{cacheInMemory=false}={}){
-  const mime=types[extname(file)]||'application/octet-stream';
+async function serveFile(req,res,file,size,mtimeMs,{cacheInMemory=false,mime:explicitMime}={}){
+  const mime=explicitMime||types[extname(file)]||'application/octet-stream';
   const headers={'Content-Type':mime,'Accept-Ranges':'bytes','Cache-Control':res.getHeader('Cache-Control')||'no-cache','X-Content-Type-Options':'nosniff'};
   const compressible=compressibleType.test(mime);
   if(compressible)headers['Vary']='Accept-Encoding';
@@ -154,7 +155,7 @@ async function serveFile(req,res,file,size,mtimeMs,{cacheInMemory=false}={}){
   if(req.method==='HEAD'||!size){res.end();return;}
   const stream=createReadStream(file,{start,end});stream.on('error',()=>res.destroy());res.on('close',()=>stream.destroy());stream.pipe(res);
 }
-export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,sendAuthCode,ffmpeg,generationFetch,generationTimeoutMs,museImagePollMs,videoFetch,videoPollMs,videoWaitMs,museAdminFetch,captchaFactory,registrationEmailDomains}={}){
+export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,sendAuthCode,ffmpeg,generationFetch,generationTimeoutMs,imagePollMs,videoFetch,videoPollMs,videoWaitMs,museChatDriver,museSessionFetch,captchaFactory,registrationEmailDomains}={}){
   let publicSite;
   if(publicOrigin!==undefined&&URL.canParse(publicOrigin))publicSite=new URL(publicOrigin);
   if(publicOrigin!==undefined&&(!publicSite||publicSite.protocol!=='https:'||
@@ -176,22 +177,21 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
     captchaFactory,registrationEmailDomains,seedFirstAdmin:!publicSite
   });
   const generations=createGenerationStore(storageRoot);
-  const access=createApiAccess(storageRoot,{isActiveUser:async id=>{const user=await auth.userById(id);return user&&!user.disabledAt&&!user.deletedAt?user:null;}});
+  const isActiveUser=async id=>{const user=await auth.userById(id);return user&&!user.disabledAt&&!user.deletedAt?user:null;};
+  const access=createApiAccess(storageRoot,{isActiveUser});
   const scheduler=createGenerationScheduler(storageRoot);
   const sources=createGenerationSources(storageRoot);
-  const generationService=createGenerationService(storageRoot,generations,{fetchImpl:generationFetch,timeoutMs:generationTimeoutMs,musePollMs:museImagePollMs,access,scheduler,sources});
+  const generationService=createGenerationService(storageRoot,generations,{fetchImpl:generationFetch,timeoutMs:generationTimeoutMs,pollMs:imagePollMs,access,scheduler,sources});
   const videos=createVideoGeneration(storageRoot,generations,{fetchImpl:videoFetch,pollMs:videoPollMs,waitMs:videoWaitMs,access,scheduler,sources});
+  const museChat=createMuseChat(storageRoot,{generations,scheduler,isActiveUser,driver:museChatDriver,sessionFetch:museSessionFetch});
   const derivatives=createDerivatives(storageRoot,{ffmpeg});
   let activeUploads=0,uploadBytes=0;
-  await Promise.all([store.ready,auth.ready,generations.ready,derivatives.ready,sources.ready,generationService.ready,videos.ready,access.ready,scheduler.ready]);
+  await Promise.all([store.ready,auth.ready,generations.ready,derivatives.ready,sources.ready,generationService.ready,videos.ready,access.ready,scheduler.ready,museChat.ready]);
   for (const job of await access.pending()) {
-    const directory = job.kind === 'video' ? join(storageRoot, 'video-jobs') : join(storageRoot, 'muse-image-jobs');
+    const directory = job.kind === 'video' ? join(storageRoot, 'video-jobs') : join(storageRoot, 'image-tasks');
     const imageJob = join(storageRoot, 'image-jobs', job.jobId + '.json');
-    const taskJob = join(storageRoot, 'image-tasks', job.jobId + '.json');
     const exists = await readFile(join(directory, job.jobId + '.json')).then(() => true, error => { if (error.code !== 'ENOENT') throw error; return false; });
-    const legacyImage = job.kind === 'image' && (await readFile(imageJob).then(() => true, error => { if (error.code !== 'ENOENT') throw error; return false; })
-      || await readFile(taskJob).then(() => true, error => { if (error.code !== 'ENOENT') throw error; return false; })
-      || await readFile(join(storageRoot, 'muse-image-job.json')).then(() => true, error => { if (error.code !== 'ENOENT') throw error; return false; }));
+    const legacyImage = job.kind === 'image' && await readFile(imageJob).then(() => true, error => { if (error.code !== 'ENOENT') throw error; return false; });
     if (!exists && !legacyImage) await access.release(job.userId, job.kind, job.jobId);
   }
   const assert=(condition,message,status=400)=>{if(!condition)throw new HttpError(status,message);};
@@ -238,11 +238,16 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
         throw new HttpError(403,publicSite?'请使用站点配置的域名访问。':'只允许从本机访问。');
       }
       let path;try{path=decodeURIComponent(new URL(req.url,'http://localhost').pathname);}catch{throw new HttpError(400,'请求路径不正确。');}
-      if(path===museAdminPath||path.startsWith(museAdminPath+'/')){
-        const actor=await requireAdmin(req);
-        if(req.method!=='GET'&&req.method!=='HEAD')sameOrigin(req);
-        await serveMuseAdmin(req,res,{path,connection:(await generationService.museAdminConnection())||(await videos.museAdminConnection()),
-          readBody:body,verifyWrite:()=>auth.assertActiveAdmin(actor.id),sendJson:json,fetchImpl:museAdminFetch});return;
+      if(path.startsWith('/api/muse-chat')||path.startsWith('/api/admin/muse-chat')){
+        await serveMuseChat(req,res,{
+          path,museChat,scheduler,auth,requireUser,requireAdmin,sameOrigin,readJson,sendJson:json,serveFile,
+          withUploadSlot:async(reserved,fn)=>{
+            if(activeUploads>=2||uploadBytes+reserved>256*1024**2){res.setHeader('Retry-After','2');throw new HttpError(503,'上传繁忙，请稍后重试。');}
+            activeUploads++;uploadBytes+=reserved;
+            try{return await fn();}
+            finally{activeUploads--;uploadBytes-=reserved;}
+          }
+        });return;
       }
       if(path==='/api/access'&&req.method==='GET'){
         const user=await requireUser(req);json(res,200,await access.status(user.id));return;
@@ -275,13 +280,10 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
             const saved=await readFile(join(storageRoot,'video-jobs',job.jobId+'.json'),'utf8').then(text=>JSON.parse(text),error=>{if(error.code==='ENOENT')return null;throw error;});
             assert(!saved||saved.status==='failed'||saved.status==='submission_unknown'||saved.status==='deleted','任务仍在处理中，不能释放预占。',409);
           }else{
-            const muse=await readFile(join(storageRoot,'muse-image-jobs',job.jobId+'.json'),'utf8').then(text=>JSON.parse(text),error=>{if(error.code==='ENOENT')return null;throw error;});
-            assert(!muse||muse.status==='failed'||muse.status==='submission_unknown'||muse.status==='submitting'&&!muse.upstreamId&&muse.error,'Muse 生图任务仍在处理中，不能释放预占。',409);
             const ordinary=await readFile(join(storageRoot,'image-jobs',job.jobId+'.json'),'utf8').then(()=>true,error=>{if(error.code==='ENOENT')return false;throw error;});
             assert(!ordinary,'普通生图结果待确认，请先核对生成记录，不能直接释放预占。',409);
             const task=await readFile(join(storageRoot,'image-tasks',job.jobId+'.json'),'utf8').then(text=>JSON.parse(text),error=>{if(error.code==='ENOENT')return null;throw error;});
-            // 普通生图没有上游幂等保证，待确认结果必须先核对生成记录；仅 Muse 允许人工释放。
-            assert(!task||task.status==='failed'||task.status==='completed'||task.adapter==='muse'&&task.status==='submission_unknown','生图任务仍在处理中或结果待确认，不能释放预占。',409);
+            assert(!task||task.status==='failed'||task.status==='completed','生图任务仍在处理中或结果待确认，不能释放预占。',409);
           }
           return access.release(input.userId,job.kind,input.jobId);
         }));return;
@@ -346,19 +348,6 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
         await auth.assertActiveAdmin(actor.id);
         json(res,200,await generationService.models(input));return;
       }
-      if(path==='/api/admin/video-generation-config'&&req.method==='GET'){
-        await requireAdmin(req);json(res,200,videos.settings());return;
-      }
-      if(path==='/api/admin/video-generation-config'&&req.method==='PUT'){
-        sameOrigin(req);const actor=await requireAdmin(req),input=await readJson(req,32768);
-        await auth.assertActiveAdmin(actor.id);
-        json(res,200,await videos.configure(input));return;
-      }
-      if(path==='/api/admin/video-generation-test'&&req.method==='POST'){
-        sameOrigin(req);const actor=await requireAdmin(req),input=await readJson(req,32768);
-        await auth.assertActiveAdmin(actor.id);
-        json(res,200,await videos.test(input));return;
-      }
       if(path==='/api/video-jobs'&&req.method==='GET'){
         const user=await requireUser(req);json(res,200,{jobs:videos.list(user.id)});return;
       }
@@ -388,20 +377,23 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
         const user=await requireUser(req),[image,video]=await Promise.all([generationService.catalogue(),videos.catalogue()]);
         json(res,200,{...image,videoAvailable:video.available,videoModels:video.models,videoDefaultModel:video.defaultModel,quota:await access.status(user.id)});return;
       }
-      // 画廊筛选标签只展示后台已配置的模型分类，未配置分类的模型不生成标签。
+      // 画廊筛选标签只展示后台已配置的模型分类（含启用 Muse 对话时的 Muse Image / Muse Video）。
       if(path==='/api/generation/categories'&&req.method==='GET'){
         const [image,video]=await Promise.all([generationService.catalogue(),videos.catalogue()]);
         const collect=list=>[...new Set(list.map(model=>String(model.category||'').trim()).filter(Boolean))];
-        json(res,200,{image:collect(image.models||[]),video:collect(video.models||[])});return;
+        const configuredOnly=new URL(req.url,'http://localhost').searchParams.get('scope')==='configured';
+        const museEnabled=!configuredOnly&&museChat.getConfig().enabled;
+        const imageCategories=collect(image.models||[]);
+        const videoCategories=collect(video.models||[]);
+        if(museEnabled){
+          if(!imageCategories.includes('Muse Image'))imageCategories.push('Muse Image');
+          if(!videoCategories.includes('Muse Video'))videoCategories.push('Muse Video');
+        }
+        json(res,200,{image:imageCategories,video:videoCategories});return;
       }
       const generationTask=/^\/api\/generation-tasks\/([0-9a-f-]{36})$/.exec(path);
       if(generationTask&&req.method==='GET'){
         const user=await requireUser(req),result=await generationService.taskStatus(generationTask[1],user);
-        json(res,result.job&&result.job.status!=='failed'?202:200,result);return;
-      }
-      const museImageJob=/^\/api\/generations\/muse\/([0-9a-f-]{36})$/.exec(path);
-      if(museImageJob&&req.method==='GET'){
-        const user=await requireUser(req),result=await generationService.museStatus(museImageJob[1],user);
         json(res,result.job&&result.job.status!=='failed'?202:200,result);return;
       }
       if(path==='/api/generations'&&req.method==='POST'){
@@ -675,13 +667,13 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
       const status=error.status||(error.code==='ENOENT'?404:['EMFILE','ENFILE','EIO','EBUSY'].includes(error.code)?503:500);
       if(status===503)res.setHeader('Retry-After','2');
       if(status===500)console.error('Request failed:',req.method,req.url,error.stack||error.message);
-      json(res,status,{error:status===500?'保存失败，请检查磁盘空间后重试。':status===503&&!error.status?'存储暂时不可用，请稍后重试。':error.message});
+      json(res,status,{error:status===500?'保存失败，请检查磁盘空间后重试。':status===503&&!error.status?'存储暂时不可用，请稍后重试。':error.message,...(error instanceof HttpError&&typeof error.code==='string'?{code:error.code}:{})});
     }
   });
   server.requestTimeout=300000;
-  server.on('listening',()=>{videos.start();void generationService.start();});
-  server.on('close',()=>{generationService.close();videos.close();store.close();generations.close();derivatives.close();});
-  return {server,store,auth,generations,metrics};
+  server.on('listening',()=>{videos.start();void generationService.start();museChat.start();});
+  server.on('close',()=>{void museChat.close();generationService.close();videos.close();store.close();generations.close();derivatives.close();});
+  return {server,store,auth,generations,metrics,museChat};
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
   const publicOrigin=process.env.LUMA_PUBLIC_ORIGIN,storageRoot=process.env.LUMA_STORAGE_ROOT;
@@ -690,5 +682,8 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).hr
   }
   if(publicOrigin===undefined)await loadMailConfig(resolve(root,'mail.local.json'));
   const {server}=await createApp({publicOrigin,storageRoot});
+  for(const sig of ['SIGTERM','SIGINT']){
+    process.on(sig,()=>server.close(()=>process.exit(0)));
+  }
   server.listen(5173,'127.0.0.1',()=>console.log('LumaVision: '+(publicOrigin??'http://localhost:5173')));
 }

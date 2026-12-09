@@ -16,27 +16,43 @@ async function setup(t, seed = {}) {
   return { root, sources };
 }
 
-test('首次启动把旧生图、Muse 生图和 Muse 视频配置迁入固定来源并保留旧文件', async t => {
+test('首次启动把旧通用生图配置迁入固定来源，忽略已移除的 Muse 引擎配置并保留旧文件', async t => {
   const image = { baseUrl: 'http://image.test/v1', apiKey: 'image-key', models: [{ id: 'shared', name: '共享模型', category: 'FLUX' }], defaultModel: 'shared',
     muse: { baseUrl: 'http://127.0.0.1:18610/v1', apiKey: 'muse-key', enabled: true } };
   const video = { baseUrl: 'http://127.0.0.1:18610/v1', apiKey: 'muse-key', enabled: true };
   const { root, sources } = await setup(t, { 'generation-config.json': image, 'video-generation-config.json': video });
   const all = await sources.all();
-  assert.deepEqual(all.map(source => source.id).sort(), [legacySources.image, legacySources.museImage, legacySources.museVideo].sort());
-  const migrated = all.find(source => source.id === legacySources.image);
+  assert.deepEqual(all.map(source => source.id), [legacySources.image]);
+  const migrated = all[0];
   assert.equal(migrated.models[0].name, '共享模型');
   assert.equal(migrated.models[0].category, 'FLUX');
   assert.equal(migrated.models[0].maxCount, 4);
-  const museImage = all.find(source => source.id === legacySources.museImage);
-  assert.equal(museImage.models[0].maxCount, 1);
-  assert.equal(museImage.models[0].customSize, false);
-  const museVideo = all.find(source => source.id === legacySources.museVideo);
-  assert.deepEqual(museVideo.models[0].durations, [5, 6, 8, 10]);
   assert.equal(JSON.parse(await readFile(join(root, 'generation-config.json'), 'utf8')).apiKey, 'image-key');
   assert.equal(JSON.parse(await readFile(join(root, 'video-generation-config.json'), 'utf8')).apiKey, 'muse-key');
   const admin = await sources.admin();
   assert.equal(JSON.stringify(admin).includes('image-key'), false);
   assert.equal(admin.every(source => source.hasApiKey === true), true);
+});
+
+test('已有的 generation-sources.json 在启动时自动剥离遗留 muse 来源并保留 openai 来源', async t => {
+  const existing = {
+    version: 1,
+    sources: [
+      { id: legacySources.image, name: '通用生图', kind: 'image', type: 'openai', baseUrl: 'http://image.test/v1', apiKey: 'k1', enabled: true,
+        models: [{ id: 'gpt-img', name: 'GPT', category: 'GPT Image', enabled: true, minCount: 1, maxCount: 4, ratios: ['1:1'], customSize: true, references: true, maxReferences: 4 }],
+        defaultModel: 'gpt-img' },
+      { id: '00000000-0000-4000-8000-000000000002', name: 'Muse 生图', kind: 'image', type: 'muse', baseUrl: 'http://127.0.0.1:18610/v1', apiKey: 'k2', enabled: true,
+        models: [{ id: 'muse-image', name: 'Muse Image', category: 'Muse Image', enabled: true }], defaultModel: 'muse-image' },
+      { id: '00000000-0000-4000-8000-000000000003', name: 'Muse 视频', kind: 'video', type: 'muse', baseUrl: 'http://127.0.0.1:18610/v1', apiKey: 'k3', enabled: true,
+        models: [{ id: 'muse-video', name: 'Muse Video', category: 'Muse Video', enabled: true }], defaultModel: 'muse-video' }
+    ]
+  };
+  const { root, sources } = await setup(t, { 'generation-sources.json': existing });
+  const all = await sources.all();
+  assert.equal(all.length, 1);
+  assert.equal(all[0].id, legacySources.image);
+  const persisted = JSON.parse(await readFile(join(root, 'generation-sources.json'), 'utf8'));
+  assert.equal(persisted.sources.length, 1);
 });
 
 test('两个来源可启用相同真实模型 ID，组合标识唯一且路由到各自来源', async t => {
@@ -101,15 +117,15 @@ test('来源校验拒绝非法地址、重复模型、越界能力与启用但�
   assert.throws(() => normalizeSource({ ...base, models: [{ id: 'm', minCount: 3, maxCount: 2 }] }), /数量范围/);
   assert.throws(() => normalizeSource({ ...base, models: [{ id: 'm', ratios: ['2:1'] }] }), /图片比例/);
   assert.throws(() => normalizeSource({ ...base, apiKey: '', enabled: true }), /API Key/);
-  assert.throws(() => normalizeSource({ ...base, type: 'muse', baseUrl: 'https://example.test/v1' }), /回环/);
+  assert.throws(() => normalizeSource({ ...base, type: 'muse', baseUrl: 'http://127.0.0.1:18610/v1' }), /来源适配器不正确/);
   assert.throws(() => normalizeSource({ ...base, kind: 'video', models: [{ id: 'm', minDuration: 61, maxDuration: 61 }] }), /最短视频时长/);
-  // Muse 来源同样允许配置到 60 秒，最短/最长会展开为连续可选时长。
-  const ranged = normalizeSource({ ...base, kind: 'video', type: 'muse', baseUrl: 'http://127.0.0.1:18610/v1',
+  // 通用视频来源允许配置到 60 秒，最短/最长会展开为连续可选时长。
+  const ranged = normalizeSource({ ...base, kind: 'video', type: 'openai', baseUrl: 'http://video.test/v1',
     models: [{ id: 'm', minDuration: 5, maxDuration: 12 }] }).models[0];
   assert.equal(ranged.minDuration, 5);
   assert.equal(ranged.maxDuration, 12);
   assert.deepEqual(ranged.durations, [5, 6, 7, 8, 9, 10, 11, 12]);
-  assert.throws(() => normalizeSource({ ...base, kind: 'video', type: 'muse', baseUrl: 'http://127.0.0.1:18610/v1',
+  assert.throws(() => normalizeSource({ ...base, kind: 'video', type: 'openai', baseUrl: 'http://video.test/v1',
     models: [{ id: 'm', minDuration: 10, maxDuration: 8 }] }), /视频时长范围/);
   assert.throws(() => normalizeSource({ ...base, kind: 'video', models: [{ id: 'm', durations: [5, 5.5, '6'] }] }), /视频时长范围/);
   assert.throws(() => normalizeSource({ ...base, models: [null] }), /模型配置不正确/);

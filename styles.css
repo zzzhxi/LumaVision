@@ -686,8 +686,8 @@ body{min-height:100dvh;display:flex;flex-direction:column}body>main{flex:1;displ
 .admin-user-stat,.admin-user-last{display:none}
 }
 @media(max-width:580px){
-.admin-tabs{width:100%;justify-content:space-between}
-.admin-tab{flex:1;justify-content:center;padding:9px 7px;font-size:10px}
+.admin-tabs{width:100%}
+.admin-tab{flex:1 0 auto;justify-content:center;padding:9px 10px;font-size:10px}
 .admin-search-row{align-items:stretch;flex-direction:column}
 .admin-filter-grid{grid-template-columns:1fr 1fr}
 .admin-user-form{padding:28px 20px}
@@ -837,4 +837,18 @@ dialog.continuity-dialog.closing::backdrop{animation:backdrop-exit .14s ease-in 
   .toast.show::after{animation:none}
   .save-pop>svg,.save-undo>svg,.save-pop>span,.save-undo>span,.save-burst:before,.save-burst:after{animation:none}
   .admin-tab,.topbar nav .nav-link:not(.active):after,.sidebar-about,.sidebar-categories .sidebar-label>span,.motion-indicator,.menu-highlight,.gallery-thumb-indicator{transition:opacity .15s ease!important}
+}
+
+/* Muse 对话全高工作区与双入口移动端顶栏 */
+.creation-nav{display:flex;flex-direction:column;gap:5px}
+body.view-muse-chat footer{display:none}
+body.view-muse-chat main{padding-top:16px;padding-bottom:16px}
+body.view-muse-chat .page-view{padding:0}
+body.view-muse-chat .page-wrap{max-width:none}
+@media(max-width:580px){
+  .topbar nav{padding-right:0}
+  .creation-nav{flex-direction:row;grid-row:3;grid-column:1 / -1;justify-content:flex-start;pointer-events:auto;gap:6px;padding-top:2px;margin:0;border:0}
+  .sidebar-categories{grid-row:4}
+  main{margin-top:188px}
+  body.view-muse-chat main{margin-top:188px;padding:10px 10px 12px}
 }

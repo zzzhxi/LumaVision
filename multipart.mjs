@@ -5,7 +5,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { HttpError, limits } from './storage.mjs';
 
 // Publisher fields only; file bodies are streamed into isolated temporary files.
-export async function readMultipart(req, {maxBytes=limits.total+1024**2}={}) {
+export async function readMultipart(req, {
+  maxBytes = limits.total + 1024 ** 2,
+  maxFiles = limits.count,
+  maxFileBytes = limits.video,
+  maxMetadataBytes = 96000,
+  maxMetadataChars = 32000
+} = {}) {
   const match=/^multipart\/form-data;\s*boundary=(?:"([^"\r\n]+)"|([^;\s]+))$/i.exec(req.headers['content-type']||'');
   const boundary=match?.[1]||match?.[2];
   if(!boundary||boundary.length>200)throw new HttpError(400,'上传边界不正确。');
@@ -17,13 +23,13 @@ export async function readMultipart(req, {maxBytes=limits.total+1024**2}={}) {
   async function write(bytes){
     if(!bytes.length)return;
     part.size+=bytes.length;
-    if(part.size>(part.file?limits.video:96000))throw new HttpError(413,'上传字段过大。');
+    if(part.size>(part.file?maxFileBytes:maxMetadataBytes))throw new HttpError(413,'上传字段过大。');
     if(part.file){await handle.writeFile(bytes);part.hash.update(bytes);}
     else part.chunks.push(bytes);
   }
   async function finish(){
     if(part.file){await handle.close();handle=null;files.push({name:part.name,type:part.type,size:part.size,tempPath:part.path,hash:part.hash.digest('hex')});}
-    else {try{const raw=Buffer.concat(part.chunks).toString('utf8');if(raw.length>32000)throw Error();metadata=JSON.parse(raw);}catch{throw new HttpError(400,'作品信息不正确。');}}
+    else {try{const raw=Buffer.concat(part.chunks).toString('utf8');if(raw.length>maxMetadataChars)throw Error();metadata=JSON.parse(raw);}catch{throw new HttpError(400,'作品信息不正确。');}}
     part=null;
   }
   try{
@@ -44,7 +50,7 @@ export async function readMultipart(req, {maxBytes=limits.total+1024**2}={}) {
           const disposition=/^content-disposition:\s*form-data;\s*name="(metadata|files)"(?:;\s*filename="([^"\r\n]*)")?\s*$/im.exec(headers);
           if(!disposition)throw new HttpError(400,'上传字段不正确。');
           const file=disposition[1]==='files';
-          if(file&&(disposition[2]===undefined||files.length>=limits.count))throw new HttpError(400,'附件数量或名称不正确。');
+          if(file&&(disposition[2]===undefined||files.length>=maxFiles))throw new HttpError(400,'附件数量或名称不正确。');
           if(!file&&metadata!==null)throw new HttpError(400,'作品信息重复。');
           part={file,name:disposition[2]||'作品附件',type:/^content-type:\s*([^\r\n]+)$/im.exec(headers)?.[1]?.trim()||'',size:0,chunks:[]};
           if(file){part.path=join(directory,randomUUID());part.hash=createHash('sha256');handle=await open(part.path,'wx');}

@@ -5,6 +5,7 @@ import { resolve, join, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createApp } from '../server.mjs';
+import { createApiAccess } from '../api-access.mjs';
 import { HttpError } from '../storage.mjs';
 import { legacySources, modelKey } from '../generation-sources.mjs';
 
@@ -13,59 +14,19 @@ await mkdir(parent, { recursive: true });
 const picture = await readFile(new URL('../assets/aurora.jpg', import.meta.url));
 const modelId = 'test-image-model-with-an-id-longer-than-forty-characters-2026';
 const key = 'offline-key-sentinel';
-const museKey = 'offline-muse-key-sentinel';
 const payload = overrides => ({ requestId: randomUUID(), title: '测试生成', prompt: 'A quiet sea.', negative: '文字', modelId, category: '自然风光', width: 1024, height: 1536, count: 1, ...overrides });
 
 async function setup(t, { timeoutMs = 1000 } = {}) {
   const dir = await mkdtemp(join(parent, 'generation-test-'));
   const calls = [];
-  let mode = 'base64', delay = null, policyBody = '', policyType = 'application/json', museComplete = true;
-  let failMusePoll = false, failMuseDownload = false;
-  let distinctIds = false, museSubmissions = 0, pollDelay = 0, maxInflight = 0, holdMuseSubmission = false;
+  let mode = 'base64', delay = null, policyBody = '', policyType = 'application/json';
+  let inflightDelay = 0, maxInflight = 0;
   let epoch = 0, restartCallCount = 0;
-  // 按发起时的实例编号分桶统计：旧实例在途的轮询不会混进新实例的并发窗口。
-  const inflightByEpoch = new Map(), polledByEpoch = new Map();
-  const bucket = (map, key, initial) => { if (!map.has(key)) map.set(key, initial); return map.get(key); };
+  const inflightByEpoch = new Map();
+  const bucket = (map, k, initial) => { if (!map.has(k)) map.set(k, initial); return map.get(k); };
   const fetchImpl = async (url, options) => {
     calls.push({ url: String(url), options });
     const target = String(url);
-    if (target === 'http://127.0.0.1:18610/v1/models') return Response.json({ data: [{ id: 'muse-image' }] });
-    if (target.endsWith('/images/tasks')) {
-      if (holdMuseSubmission) return new Promise((_, reject) => {
-        const fail = () => reject(new DOMException('timeout', 'TimeoutError'));
-        if (options.signal.aborted) fail(); else options.signal.addEventListener('abort', fail, { once: true });
-      });
-      return Response.json({ id: distinctIds ? 'muse-' + (++museSubmissions) : 'muse-fixture', status: 'queued' }, { status: 202 });
-    }
-    const task = /\/images\/tasks\/([^/?]+)$/.exec(target);
-    if (task) {
-      const started = epoch;
-      // 真实 fetch 会在实例关闭时中止请求；桩必须同样响应，否则旧实例的轮询会算进新实例的窗口。
-      if (options.signal?.aborted) throw options.signal.reason || new DOMException('aborted', 'AbortError');
-      bucket(polledByEpoch, started, new Set()).add(task[1]);
-      if (pollDelay) {
-        const count = bucket(inflightByEpoch, started, 0) + 1;
-        inflightByEpoch.set(started, count);
-        if (started === epoch) maxInflight = Math.max(maxInflight, count);
-        try {
-          await new Promise((resolve, reject) => {
-            const timer = setTimeout(resolve, pollDelay);
-            options.signal?.addEventListener('abort', () => {
-              clearTimeout(timer);
-              reject(options.signal.reason || new DOMException('aborted', 'AbortError'));
-            }, { once: true });
-          });
-        } finally {
-          inflightByEpoch.set(started, Math.max(0, bucket(inflightByEpoch, started, 0) - 1));
-        }
-      }
-      if (failMusePoll) { failMusePoll = false; throw new Error('engine temporarily offline'); }
-      return Response.json(museComplete ? { status: 'completed', data: [{ url: '/v1/media/' + task[1] + '.jpg' }] } : { status: 'processing' });
-    }
-    if (/\/v1\/media\/[^/?]+\.(jpg|jpeg|png|webp|gif)$/i.test(target)) {
-      if (failMuseDownload) { failMuseDownload = false; return Response.json({ error: 'temporary download failure' }, { status: 503 }); }
-      return new Response(picture);
-    }
     if (target.endsWith('/models')) {
       if (mode === 'auth') return Response.json({ error: { message: 'Bearer ' + key } }, { status: 401 });
       return Response.json({ data: [{ id: modelId }, { id: 'text-model' }] });
@@ -74,15 +35,32 @@ async function setup(t, { timeoutMs = 1000 } = {}) {
       assert.equal(options.headers, undefined);
       return new Response(picture);
     }
-    if (delay) {
-      // 真实 fetch 在实例关闭时中止请求；桩必须同样响应，否则旧实例会在测试结束后继续落盘。
-      await Promise.race([
-        delay,
-        new Promise((_, reject) => {
-          if (options.signal?.aborted) reject(options.signal.reason || new DOMException('aborted', 'AbortError'));
-          else options.signal?.addEventListener('abort', () => reject(options.signal.reason || new DOMException('aborted', 'AbortError')), { once: true });
-        })
-      ]);
+    const started = epoch;
+    const count = bucket(inflightByEpoch, started, 0) + 1;
+    inflightByEpoch.set(started, count);
+    if (started === epoch) maxInflight = Math.max(maxInflight, count);
+    try {
+      if (inflightDelay) {
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(resolve, inflightDelay);
+          options.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(options.signal.reason || new DOMException('aborted', 'AbortError'));
+          }, { once: true });
+        });
+      }
+      if (delay) {
+        // 真实 fetch 在实例关闭时中止请求；桩必须同样响应，否则旧实例会在测试结束后继续落盘。
+        await Promise.race([
+          delay,
+          new Promise((_, reject) => {
+            if (options.signal?.aborted) reject(options.signal.reason || new DOMException('aborted', 'AbortError'));
+            else options.signal?.addEventListener('abort', () => reject(options.signal.reason || new DOMException('aborted', 'AbortError')), { once: true });
+          })
+        ]);
+      }
+    } finally {
+      inflightByEpoch.set(started, Math.max(0, bucket(inflightByEpoch, started, 0) - 1));
     }
     if (mode === 'timeout') return new Promise((_, reject) => {
       const fail = () => reject(new DOMException('timeout', 'TimeoutError'));
@@ -99,7 +77,7 @@ async function setup(t, { timeoutMs = 1000 } = {}) {
     if (mode === 'url') return Response.json({ data: [{ url: 'http://image-service.test/output.jpg' }] });
     return Response.json({ data: [{ b64_json: picture.toString('base64') }] }, { headers: { 'x-request-id': 'provider-fixture-id' } });
   };
-  const options = { storageRoot: dir, generationFetch: fetchImpl, generationTimeoutMs: timeoutMs, museImagePollMs: 10, sendAuthCode: async () => ({ delivery: 'email' }) };
+  const options = { storageRoot: dir, generationFetch: fetchImpl, generationTimeoutMs: timeoutMs, imagePollMs: 10, sendAuthCode: async () => ({ delivery: 'email' }) };
   let app = await createApp(options);
   const listen = async () => { app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening'); };
   await listen();
@@ -133,12 +111,6 @@ async function setup(t, { timeoutMs = 1000 } = {}) {
     assert.equal(result.status, 201, JSON.stringify(result.body));
     return result.body.source;
   }
-  async function addMuseSource(overrides = {}) {
-    const result = await api('/api/admin/generation-sources', { method: 'POST', body: { name: 'Muse 生图', kind: 'image', type: 'muse',
-      baseUrl: 'http://127.0.0.1:18610/v1', apiKey: museKey, enabled: true, models: [{ id: 'muse-image', name: 'Muse Image', category: 'Muse Image' }], ...overrides } });
-    assert.equal(result.status, 201, JSON.stringify(result.body));
-    return result.body.source;
-  }
   async function waitFor(requestId, actor = 'member') {
     for (let index = 0; index < 400; index++) {
       const result = await api('/api/generation-tasks/' + requestId, { actor });
@@ -147,11 +119,9 @@ async function setup(t, { timeoutMs = 1000 } = {}) {
     }
     assert.fail('任务未结束：' + requestId);
   }
-  return { dir, calls, users, cookies, api, generate, addSource, addMuseSource, waitFor, url, get app() { return app; }, mode(value) { mode = value; },
-    policy(body, type) { policyBody = body; policyType = type; }, delay(value) { delay = value; }, museComplete(value) { museComplete = value; },
-    failNextMuseReads() { failMusePoll = failMuseDownload = true; }, museDistinctIds() { distinctIds = true; }, musePollDelay(value) { pollDelay = value; },
-    musePolled() { return new Set(polledByEpoch.get(epoch) || []); }, museMaxInflight() { return maxInflight; }, holdMuseSubmission(value) { holdMuseSubmission = value; },
-    resetMuseTraffic() { epoch++; calls.length = 0; polledByEpoch.clear(); inflightByEpoch.clear(); maxInflight = 0; },
+  return { dir, calls, users, cookies, api, generate, addSource, waitFor, url, get app() { return app; }, mode(value) { mode = value; },
+    policy(body, type) { policyBody = body; policyType = type; }, delay(value) { delay = value; },
+    inflightDelay(value) { inflightDelay = value; }, maxInflight() { return maxInflight; },
     // 保留调用记录并记下重启基线：其他用例要判断重启前后是否重新派发。
     async restart(onStopped) { await stop(); epoch++; maxInflight = 0; restartCallCount = calls.length; onStopped?.(); app = await createApp(options); await listen(); },
     callsSinceRestart() { return calls.slice(restartCallCount); } };
@@ -215,52 +185,27 @@ test('服务端按模型能力重新校验数量、比例、自定义尺寸和�
   assert.equal((await env.generate(payload({ modelId: modelKey(noReference.id, modelId) }), [reference])).status, 400);
 });
 
-test('Muse 生图异步接收参考图，重启后按任务快照续传并保存私有成图', async t => {
+test('排队中的通用生图任务在重启后按任务快照续传，且停用来源后仍可完成', async t => {
   const env = await setup(t);
-  env.museComplete(false);
-  const source = await env.addMuseSource();
-  const input = payload({ modelId: modelKey(source.id, 'muse-image'), modelCategory: 'GPT Image', width: 1536, height: 864 });
-  const reference = new File([picture], 'reference.jpg', { type: 'image/jpeg' });
-  const result = await env.generate(input, [reference]);
-  assert.equal(result.status, 202);
-  const path = '/api/generation-tasks/' + input.requestId;
-  assert.equal((await env.api(path, { actor: null })).status, 401);
-  assert.equal((await env.api(path, { actor: 'other' })).status, 404);
-  const replay = await env.generate(input, [reference]);
-  assert.equal(replay.status, 202, JSON.stringify(replay.body));
-  assert.equal((await env.generate({ ...input, prompt: 'changed' }, [reference])).status, 409);
-  await env.api('/api/admin/generation-sources/' + source.id, { method: 'PUT', body: { enabled: false } });
-  const now = Date.now;
-  await env.restart(() => {
-    t.mock.method(Date, 'now', () => now() + 16 * 60_000);
-    env.failNextMuseReads();
-  });
-  const deadline = now() + 3000;
-  let pending;
-  do {
-    pending = await env.api(path, { actor: 'member' });
-    if (pending.status !== 202 || pending.body.job.status === 'processing') break;
-    await new Promise(resolve => setTimeout(resolve, 10));
-  } while (now() < deadline);
-  assert.equal(pending.body.job?.status, 'processing', pending.body.job?.error);
-  env.museComplete(true);
-  const completed = await env.waitFor(input.requestId);
-  assert.equal(completed.status, 200);
-  const record = completed.body.generation;
-  assert.equal(record.provider, 'Muse');
-  assert.equal(record.model, 'Muse Image');
-  assert.equal(record.sourceId, source.id);
-  assert.equal(record.providerResultId, 'muse-fixture');
-  assert.equal(record.authorId, env.users.member.id);
-  const submissions = env.calls.filter(call => call.url.endsWith('/images/tasks'));
-  assert.equal(submissions.length, 1);
-  assert.equal(submissions[0].options.headers.Authorization, 'Bearer ' + museKey);
-  assert.match(submissions[0].options.headers['Idempotency-Key'], /^generation-[0-9a-f-]{36}$/);
-  const args = JSON.parse(submissions[0].options.body);
-  assert.equal(args.aspect_ratio, '16:9');
-  assert.equal(args.images[0], `data:image/jpeg;base64,${picture.toString('base64')}`);
-  assert.equal((await fetch(env.url() + record.media[0].url, { headers: { cookie: env.cookies.admin } })).status, 404);
-  assert.equal((await fetch(env.url() + record.media[0].url, { headers: { cookie: env.cookies.member, range: 'bytes=0-19' } })).status, 206);
+  const source = await env.addSource();
+  const model = modelKey(source.id, modelId);
+  let release;
+  env.delay(new Promise(resolve => { release = resolve; }));
+  const first = payload({ modelId: model });
+  const queued = payload({ modelId: model });
+  assert.equal((await env.generate(first, [], 'member')).status, 202);
+  const queuedRes = await env.generate(queued, [], 'other');
+  assert.equal(queuedRes.status, 202);
+  assert.equal(queuedRes.body.job.status, 'queued');
+  assert.equal((await env.api('/api/generation-tasks/' + queued.requestId, { actor: 'member' })).status, 404);
+  assert.equal((await env.api('/api/generation-tasks/' + queued.requestId, { actor: null })).status, 401);
+  // 停用并改写来源后重启，已排队任务仍使用提交时的连接快照完成。
+  await env.api('/api/admin/generation-sources/' + source.id, { method: 'PUT', body: { enabled: false, baseUrl: 'http://127.0.0.1:19999/v1' } });
+  await env.restart(() => { env.delay(null); release(); });
+  const done = await env.waitFor(queued.requestId, 'other');
+  assert.equal(done.status, 200);
+  assert.equal(done.body.generation.sourceId, source.id);
+  assert.equal(env.callsSinceRestart().some(call => call.url.startsWith('http://127.0.0.1:19999')), false);
 });
 
 test('普通生图统一为持久化异步任务，落盘后重启可续查且不重复扣费', async t => {
@@ -372,80 +317,83 @@ test('落盘失败不能伪造成功，也不会重放相同请求再次调用�
   assert.deepEqual(await readdir(join(env.dir, 'generations')), []);
 });
 
-test('总并发调低后重启，Muse 图片续传先取调度租约，未获租约的任务等前一个完成', async t => {
+test('总并发为 1 时重启续传多个排队生图任务，先取调度租约且全程并发不越界', async t => {
   const env = await setup(t);
-  env.museComplete(false);
-  env.musePollDelay(20);
-  env.museDistinctIds();
-  const scheduler = '/api/admin/generation-scheduler';
-  assert.equal((await env.api(scheduler, { method: 'PUT', body: { total: 2, perUser: 1 } })).status, 200);
-  const source = await env.addMuseSource();
-  const model = modelKey(source.id, 'muse-image');
-  const first = payload({ modelId: model, width: 1024, height: 1024 }), second = payload({ modelId: model, width: 1024, height: 1024 });
+  const source = await env.addSource();
+  const model = modelKey(source.id, modelId);
+  let release;
+  env.delay(new Promise(resolve => { release = resolve; }));
+  const blocker = payload({ modelId: model });
+  const first = payload({ modelId: model });
+  const second = payload({ modelId: model });
+  assert.equal((await env.generate(blocker, [], 'admin')).status, 202);
   assert.equal((await env.generate(first, [], 'member')).status, 202);
   assert.equal((await env.generate(second, [], 'other')).status, 202);
-  assert.equal((await env.api(scheduler, { method: 'PUT', body: { total: 1, perUser: 1 } })).status, 200);
-  await env.restart();
-  for (let index = 0; index < 100 && env.musePolled().size === 0; index++) await new Promise(resolve => setTimeout(resolve, 10));
-  await new Promise(resolve => setTimeout(resolve, 100));
-  assert.equal(env.musePolled().size, 1, '总并发为 1 时只应有一个任务续传');
-  assert.ok(env.museMaxInflight() <= 1, '重启续传不得突破管理员设置的并发上限：' + env.museMaxInflight());
-  env.museComplete(true);
+  for (let i = 0; i < 100 && !env.calls.some(c => c.url.includes('/images/generations')); i++) await new Promise(r => setTimeout(r, 5));
+  await env.restart(() => {
+    env.delay(null);
+    env.inflightDelay(30);
+    release();
+  });
   const [a, b] = await Promise.all([env.waitFor(first.requestId, 'member'), env.waitFor(second.requestId, 'other')]);
   assert.equal(a.body.generation.authorId, env.users.member.id);
   assert.equal(b.body.generation.authorId, env.users.other.id);
-  assert.ok(env.museMaxInflight() >= 1 && env.museMaxInflight() <= 1, '两个任务先后续传，全程并发不超过 1');
-  assert.equal(env.musePolled().size, 2);
-  assert.equal(env.callsSinceRestart().filter(call => call.url.endsWith('/images/tasks')).length, 0, '续传不得重新提交上游任务');
+  assert.ok(env.maxInflight() <= 1, '重启续传不得突破管理员设置的并发上限：' + env.maxInflight());
+  assert.equal(env.callsSinceRestart().filter(call => call.url.endsWith('/images/generations')).length, 2);
 });
 
 test('来源被停用后停止接收新任务，已接收任务继续完成；删除来源需无活动任务且二次确认', async t => {
   const env = await setup(t);
-  env.museComplete(false);
-  const source = await env.addMuseSource();
-  const model = modelKey(source.id, 'muse-image');
+  let release;
+  env.delay(new Promise(resolve => { release = resolve; }));
+  const source = await env.addSource();
+  const model = modelKey(source.id, modelId);
   const input = payload({ modelId: model, width: 1024, height: 1024 });
   assert.equal((await env.generate(input)).status, 202);
+  for (let i = 0; i < 100 && !env.calls.some(c => c.url.includes('/images/generations')); i++) await new Promise(r => setTimeout(r, 5));
   await env.api('/api/admin/generation-sources/' + source.id, { method: 'PUT', body: { enabled: false } });
   assert.equal((await env.generate(payload({ modelId: model }))).status, 400);
   assert.equal((await env.api('/api/admin/generation-sources/' + source.id, { method: 'DELETE', body: {} })).status, 400);
   assert.equal((await env.api('/api/admin/generation-sources/' + source.id, { method: 'DELETE', body: { confirm: true } })).status, 409);
-  env.museComplete(true);
+  env.delay(null);
+  release();
   assert.equal((await env.waitFor(input.requestId)).status, 200);
-  await env.api('/api/admin/generation-sources/' + source.id, { method: 'PUT', body: { models: [{ id: 'muse-image', name: 'Muse Image', category: 'Muse Image', enabled: false }] } });
+  await env.api('/api/admin/generation-sources/' + source.id, { method: 'PUT', body: { models: [{ id: modelId, name: '测试图片模型', category: 'GPT Image', enabled: false }] } });
   assert.equal((await env.api('/api/admin/generation-sources/' + source.id, { method: 'DELETE', body: { confirm: true } })).status, 200);
   assert.equal((await env.api('/api/admin/generation-sources')).body.sources.some(item => item.id === source.id), false);
 });
 
-test('旧配置与旧任务在迁移后仍可查询和续传，迁移不覆盖用户数据', async t => {
+test('旧配置在迁移后仅保留通用生图且忽略已移除的 Muse 任务并释放预占额度', async t => {
   const dir = await mkdtemp(join(parent, 'generation-legacy-'));
   t.after(async () => { assert.ok(dir.startsWith(parent + sep + 'generation-legacy-')); await rm(dir, { recursive: true, force: true }); });
   await writeFile(join(dir, 'generation-config.json'), JSON.stringify({ baseUrl: 'http://image-service.test/v1', apiKey: key, models: [{ id: modelId, name: '旧模型' }], defaultModel: modelId,
-    muse: { baseUrl: 'http://127.0.0.1:18610/v1', apiKey: museKey, enabled: true } }));
-  await writeFile(join(dir, 'video-generation-config.json'), JSON.stringify({ baseUrl: 'http://127.0.0.1:18610/v1', apiKey: museKey, enabled: true }));
+    muse: { baseUrl: 'http://127.0.0.1:18610/v1', apiKey: 'legacy-muse-key', enabled: true } }));
+  await writeFile(join(dir, 'video-generation-config.json'), JSON.stringify({ baseUrl: 'http://127.0.0.1:18610/v1', apiKey: 'legacy-muse-key', enabled: true }));
+  const calls = [];
   const app = await createApp({ storageRoot: dir, generationFetch: async url => {
-    if (String(url).includes('/images/tasks/')) return Response.json({ status: 'completed', data: [{ url: '/v1/media/legacy.jpg' }] });
-    if (String(url).includes('/v1/media/')) return new Response(picture);
+    calls.push(String(url));
     return Response.json({ data: [{ id: modelId }] });
-  }, museImagePollMs: 10, sendAuthCode: async () => ({ delivery: 'email' }) });
+  }, imagePollMs: 10, sendAuthCode: async () => ({ delivery: 'email' }) });
   app.server.listen(0, '127.0.0.1');
   await once(app.server, 'listening');
   t.after(() => { app.server.emit('close'); app.server.closeAllConnections(); app.server.close(); });
   const sources = JSON.parse(await readFile(join(dir, 'generation-sources.json'), 'utf8'));
-  assert.equal(sources.sources.some(source => source.id === legacySources.museImage), true);
-  assert.equal(sources.sources.some(source => source.id === legacySources.museVideo), true);
-  assert.equal(sources.sources.find(source => source.id === legacySources.image).models[0].name, '旧模型');
+  assert.equal(sources.sources.length, 1);
+  assert.equal(sources.sources[0].id, legacySources.image);
+  assert.equal(sources.sources[0].models[0].name, '旧模型');
   assert.equal(JSON.parse(await readFile(join(dir, 'generation-config.json'), 'utf8')).apiKey, key);
-  assert.equal(JSON.parse(await readFile(join(dir, 'video-generation-config.json'), 'utf8')).apiKey, museKey);
+  assert.equal(JSON.parse(await readFile(join(dir, 'video-generation-config.json'), 'utf8')).apiKey, 'legacy-muse-key');
 
-  // 写入旧版 muse-image-job.json 并验证重启后仍可按旧任务续传完成。
+  // 写入遗留未完成的 adapter:'muse' 任务文件，验证重启后直接标记 failed 且释放额度，不向 18610 发请求。
   const member = await app.auth.upsertByEmail('legacy@generation.test', { nickname: 'legacy' });
   const cookie = 'luma_session=' + (await app.auth.createSession(member.id)).token;
   const legacyReqId = randomUUID();
   const hex = (await import('node:crypto')).createHash('sha256').update(member.id + ':' + legacyReqId).digest('hex').slice(0, 32);
   const legacyJobId = 'generation-' + [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
-  await writeFile(join(dir, 'muse-image-job.json'), JSON.stringify({
-    id: legacyJobId, status: 'processing', upstreamId: 'legacy-muse-task',
+  await mkdir(join(dir, 'image-tasks'), { recursive: true });
+  await writeFile(join(dir, 'image-tasks', legacyJobId + '.json'), JSON.stringify({
+    id: legacyJobId, status: 'processing', adapter: 'muse', upstreamId: 'legacy-muse-task',
+    sourceSnapshot: { baseUrl: 'http://127.0.0.1:18610/v1', apiKey: 'legacy-muse-key', type: 'muse' },
     author: { id: member.id, nickname: member.nickname },
     record: { id: legacyJobId, requestId: legacyReqId, requestHash: 'a'.repeat(64),
       title: '旧任务', prompt: 'legacy sea', negative: '', category: '自然风光',
@@ -453,30 +401,31 @@ test('旧配置与旧任务在迁移后仍可查询和续传，迁移不覆盖�
       width: 1024, height: 1024, count: 1, provider: 'Muse', providerResultId: 'legacy-muse-task' }
   }));
   app.server.emit('close'); app.server.closeAllConnections(); await new Promise(done => app.server.close(done));
+  const preAccess = createApiAccess(dir, { isActiveUser: async () => member });
+  await preAccess.reserve(member.id, 'image', 1, legacyJobId);
+  assert.equal((await preAccess.status(member.id)).image.reserved, 1);
   const reopened = await createApp({ storageRoot: dir, generationFetch: async url => {
-    if (String(url).includes('/images/tasks/legacy-muse-task')) return Response.json({ status: 'completed', data: [{ url: '/v1/media/legacy.jpg' }] });
-    if (String(url).includes('/v1/media/')) return new Response(picture);
+    calls.push(String(url));
     return Response.json({ data: [{ id: modelId }] });
-  }, museImagePollMs: 10, sendAuthCode: async () => ({ delivery: 'email' }) });
+  }, imagePollMs: 10, sendAuthCode: async () => ({ delivery: 'email' }) });
   reopened.server.listen(0, '127.0.0.1');
   await once(reopened.server, 'listening');
   t.after(() => { reopened.server.emit('close'); reopened.server.closeAllConnections(); reopened.server.close(); });
   const base = `http://127.0.0.1:${reopened.server.address().port}`;
-  let done;
-  for (let i = 0; i < 100; i++) {
-    const res = await fetch(base + '/api/generation-tasks/' + legacyReqId, { headers: { cookie } });
-    if (res.status === 200) { done = await res.json(); break; }
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
-  assert.equal(done?.generation?.id, legacyJobId);
+  const res = await fetch(base + '/api/generation-tasks/' + legacyReqId, { headers: { cookie } });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.job.status, 'failed');
+  assert.match(body.job.error, /Muse 对话/);
+  const accessRes = await (await fetch(base + '/api/access', { headers: { cookie } })).json();
+  assert.equal(accessRes.image.reserved, 0);
+  assert.equal(calls.some(url => url.includes('18610')), false);
 });
 
 test('重启恢复待确认生图任务经多轮轮询不泄漏并发槽位，并发满载排队的生图任务随后自动派发', async t => {
   const env = await setup(t);
   const source = await env.addSource();
-  const muse = await env.addMuseSource();
   const openAiModel = modelKey(source.id, modelId);
-  const museModelKey = modelKey(muse.id, 'muse-image');
 
   // 制造一条 submission_unknown 任务并重启，等待多轮 resumeTimer 后确认槽位未泄漏。
   env.mode('network');
@@ -488,8 +437,9 @@ test('重启恢复待确认生图任务经多轮轮询不泄漏并发槽位，�
   await new Promise(resolve => setTimeout(resolve, 80));
 
   env.mode('base64');
-  env.museComplete(false);
-  const first = payload({ modelId: museModelKey, width: 1024, height: 1024 });
+  let release;
+  env.delay(new Promise(resolve => { release = resolve; }));
+  const first = payload({ modelId: openAiModel });
   const second = payload({ modelId: openAiModel });
   assert.equal((await env.generate(first, [], 'member')).status, 202);
   // 并发为 1 时，第二个生图任务进入排队。
@@ -497,7 +447,8 @@ test('重启恢复待确认生图任务经多轮轮询不泄漏并发槽位，�
   assert.equal(queued.status, 202);
   assert.equal(queued.body.job.status, 'queued');
 
-  env.museComplete(true);
+  env.delay(null);
+  release();
   const [firstDone, secondDone] = await Promise.all([
     env.waitFor(first.requestId, 'member'),
     env.waitFor(second.requestId, 'other')
@@ -506,25 +457,29 @@ test('重启恢复待确认生图任务经多轮轮询不泄漏并发槽位，�
   assert.equal(secondDone.status, 200);
 });
 
-test('图片来源测试连接返回完整能力字段可直接保存，额度不足 429 恢复后原请求编号可重试', async t => {
+test('图片来源测试连接返回完整能力字段可直接保存，拒绝 muse 适配器，额度不足 429 恢复后原请求编号可重试', async t => {
   const env = await setup(t);
-  for (const type of ['openai', 'muse']) {
-    const baseUrl = type === 'muse' ? 'http://127.0.0.1:18610/v1' : 'http://image-service.test/v1';
-    const tested = await env.api('/api/admin/generation-source-test', {
-      method: 'POST',
-      body: { kind: 'image', type, baseUrl, apiKey: type === 'muse' ? museKey : key }
-    });
-    assert.equal(tested.status, 200);
-    assert.ok(tested.body.models.length > 0);
-    assert.ok(Number.isInteger(tested.body.models[0].minCount));
-    assert.ok(Array.isArray(tested.body.models[0].ratios) && tested.body.models[0].ratios.length > 0);
-    assert.ok(Number.isInteger(tested.body.models[0].maxReferences) && tested.body.models[0].maxReferences >= 1);
-    const saved = await env.api('/api/admin/generation-sources', {
-      method: 'POST',
-      body: { name: '测试直存-' + type, kind: 'image', type, baseUrl, apiKey: type === 'muse' ? museKey : key, enabled: true, models: tested.body.models }
-    });
-    assert.equal(saved.status, 201, JSON.stringify(saved.body));
-  }
+  const rejectedMuse = await env.api('/api/admin/generation-source-test', {
+    method: 'POST',
+    body: { kind: 'image', type: 'muse', baseUrl: 'http://127.0.0.1:18610/v1', apiKey: key }
+  });
+  assert.equal(rejectedMuse.status, 400);
+
+  const baseUrl = 'http://image-service.test/v1';
+  const tested = await env.api('/api/admin/generation-source-test', {
+    method: 'POST',
+    body: { kind: 'image', type: 'openai', baseUrl, apiKey: key }
+  });
+  assert.equal(tested.status, 200);
+  assert.ok(tested.body.models.length > 0);
+  assert.ok(Number.isInteger(tested.body.models[0].minCount));
+  assert.ok(Array.isArray(tested.body.models[0].ratios) && tested.body.models[0].ratios.length > 0);
+  assert.ok(Number.isInteger(tested.body.models[0].maxReferences) && tested.body.models[0].maxReferences >= 1);
+  const saved = await env.api('/api/admin/generation-sources', {
+    method: 'POST',
+    body: { name: '测试直存-openai', kind: 'image', type: 'openai', baseUrl, apiKey: key, enabled: true, models: tested.body.models }
+  });
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
 
   const sources = (await env.api('/api/admin/generation-sources')).body.sources;
   const openAiSource = sources.find(s => s.type === 'openai');
