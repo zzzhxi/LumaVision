@@ -861,7 +861,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     }
 
     if (countEl) {
-      countEl.textContent = pendingFiles.length ? `已附 ${pendingFiles.length}/${MAX_FILES} 个素材` : '支持图片/视频(≤120s)/音频/PDF/Word，单文件 ≤40MB';
+      countEl.textContent = pendingFiles.length ? `已附 ${pendingFiles.length}/${MAX_FILES} 个素材` : '格式以 Muse 支持为准，单文件 ≤40 MB，视频 ≤120 秒';
     }
 
     const blocked = isUnavailable || serviceBlocked || noAccount || bothZero;
@@ -1084,10 +1084,10 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         <div class="mc-composer">
           <div class="mc-pending-files" data-mc-pending hidden></div>
           <div class="mc-composer-box">
-            <textarea rows="2" maxlength="${MAX_PROMPT_CHARS}" placeholder="直接对 Muse 描述想要的画面、视频镜头，或粘贴/拖入参考图…（Enter 发送，Shift+Enter 换行）" data-mc-input></textarea>
+            <textarea rows="2" maxlength="${MAX_PROMPT_CHARS}" placeholder="向 Muse 发送消息，也可以粘贴或拖入参考文件…（Enter 发送，Shift+Enter 换行）" data-mc-input></textarea>
             <div class="mc-composer-bar">
               <div class="mc-composer-left">
-                <input type="file" hidden multiple accept="image/*,video/*,audio/*,.pdf,.doc,.docx" data-mc-file-input>
+                <input type="file" hidden multiple data-mc-file-input>
                 <button type="button" class="button soft mc-attach-btn" data-mc-attach>${mcIcon('paperclip')}<span>添加参考素材</span></button>
                 <span class="mc-file-hint" data-mc-file-count></span>
               </div>
@@ -1279,7 +1279,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     const { user, epoch } = session();
 
     if (!user) {
-      hostEl.innerHTML = `<div class="page-wrap"><div class="page-empty">${navIcon('message-square')}<h3>登录后使用 Muse 对话</h3><p>直接向 Muse 发送文字与参考图，生成记录会自动保存在你的私有对话空间中。</p><button type="button" class="button dark" data-mc-login>登录 / 注册</button></div></div>`;
+      hostEl.innerHTML = `<div class="page-wrap"><div class="page-empty">${navIcon('message-square')}<h3>登录后使用 Muse 对话</h3><p>直接向 Muse 发送文字与参考文件，生成记录会自动保存在你的私有对话空间中。</p><button type="button" class="button dark" data-mc-login>登录 / 注册</button></div></div>`;
       hostEl.querySelector('[data-mc-login]')?.addEventListener('click', () => login?.());
       return;
     }

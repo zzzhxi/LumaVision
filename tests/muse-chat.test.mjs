@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../server.mjs';
 import { createMuseChat } from '../muse-chat.mjs';
 import { MuseAuthError } from '../muse-accounts.mjs';
-import { MuseCancelledError, MuseQuotaExhaustedError, filterNewAttachments, museSideThreadUrl, parseMp4Duration, validateAttachment, waitForMuseReply } from '../muse-engine.mjs';
+import { MuseCancelledError, MuseQuotaExhaustedError, attachMuseReferences, filterNewAttachments, museSideThreadUrl, parseMp4Duration, validateAttachment, waitForMuseReply } from '../muse-engine.mjs';
 import { HttpError } from '../storage.mjs';
 
 const parent = resolve('test-results');
@@ -288,6 +288,89 @@ test('reference PDFs retain UTF-8 and ASCII filenames and their original bytes',
     assert.equal(download.body, contents);
   }
   await waitTurnIdle(env, thread.id);
+});
+
+test('Muse accepts private file references without serving arbitrary content inline', async t => {
+  let received;
+  const env = await setup(t, { async runTurn({ attachments }) {
+    received = await Promise.all(attachments.map(async a => [a.name, await readFile(a.path)]));
+    return { text: 'done', media: [] };
+  } });
+  const chat = env.app.museChat;
+  await chat.saveConfig({ enabled: true });
+  await chat.accounts.importAccounts({ mode: 'batch', batchText: 'A | hatch_sess=fixture-a' });
+  const thread = await chat.createThread(env.users.member);
+  const files = [
+    ['分镜.md', 'text/markdown', '# 场景'],
+    ['sheet.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'PK\x03\x04sheet'],
+    ['notes.zip', 'application/zip', 'PK\x03\x04archive'],
+    ['diagram.svg', 'image/svg+xml', '<svg></svg>'],
+    ['source.html', 'text/html', '<html>sample</html>'],
+    ['no-extension', '', 'text']
+  ];
+  const body = new FormData();
+  body.append('metadata', JSON.stringify({ text: '' }));
+  for (const [name, type, data] of files) body.append('files', new File([data], name, { type }));
+  const res = await env.http('/api/muse-chat/threads/' + thread.id + '/messages', { actor: 'member', method: 'POST', body });
+  assert.equal(res.status, 202);
+  await waitTurnIdle(env, thread.id);
+  assert.deepEqual(received, files.map(([name, , data]) => [name, Buffer.from(data)]));
+  await env.restart();
+  assert.equal(env.app.museChat.listGeneratedMedia('', 1).total, 0);
+  for (const [i, att] of res.body.userMessage.attachments.entries()) {
+    assert.equal(att.type, 'document');
+    const r = await env.http(att.url, { actor: 'member' });
+    assert.equal(r.body, files[i][2]);
+    assert.equal(r.headers.get('content-type'), 'application/octet-stream');
+    assert.match(r.headers.get('content-disposition'), /^attachment;/);
+    assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal((await env.http(att.url, { actor: 'other' })).status, 404);
+  }
+});
+
+test('Muse file picker and browser handoff preserve mixed references at desktop and mobile widths', {
+  timeout: 20_000, skip: skipBrowser
+}, async t => {
+  const env = await setup(t, { async runTurn() { return { text: 'ok', media: [] }; } });
+  const chat = env.app.museChat;
+  await chat.saveConfig({ enabled: true });
+  await chat.accounts.importAccounts({ mode: 'batch', batchText: 'A | hatch_sess=fixture-a' });
+  const thread = await chat.createThread(env.users.member);
+  await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
+    await page.send('Page.navigate', { url: env.base() + '/#muse-chat/' + thread.id });
+    await until(() => page.js('!!document.querySelector("[data-mc-file-input]")').catch(() => false), 'file picker missing');
+    for (const width of [1280, 390]) {
+      await page.send('Emulation.setDeviceMetricsOverride', { width, height: 850, deviceScaleFactor: 1, mobile: width < 500 });
+      const state = await page.js(`(() => {
+        const input = document.querySelector('[data-mc-file-input]');
+        const dt = new DataTransfer();
+        dt.items.add(new File(['text'], '参考.md', {type: 'text/markdown'}));
+        input.files = dt.files;
+        input.dispatchEvent(new Event('change'));
+        const name = document.querySelector('.mc-pending-info strong').textContent;
+        document.querySelector('.mc-pending-remove').click();
+        return [input.accept, input.multiple, name, document.documentElement.scrollWidth <= innerWidth];
+      })()`);
+      assert.deepEqual(state, ['', true, '参考.md', true]);
+    }
+    await page.js(`document.body.innerHTML = '<form><textarea></textarea><input type="file" multiple></form>';
+      document.querySelector('input').onchange = e => {
+        for (const file of e.target.files) {
+          const b = document.createElement('button');
+          b.ariaLabel = 'Remove ' + file.name;
+          e.target.form.append(b);
+        }
+      }`);
+    const refs = [];
+    for (const [i, name] of ['../参考.csv', '参考.csv', 'data.json'].entries()) {
+      const path = join(env.root, i + '.bin');
+      await writeFile(path, String(i));
+      refs.push({ name, path });
+    }
+    await attachMuseReferences(page, join(env.root, 'refs'), refs);
+    const got = await page.js('Promise.all([...document.querySelector("input").files].map(async f => [f.name, await f.text()]))', { awaitPromise: true });
+    assert.deepEqual(got, [['参考.csv', '0'], ['参考.csv', '1'], ['data.json', '2']]);
+  });
 });
 
 test('quota interruption preserves rotated cookies and restart reconciles media exactly once', async t => {
@@ -576,6 +659,7 @@ test('validateAttachment checks magic bytes, rejects forged MIME/HTML, and strea
   const htmlFile = join(root, 'bad.png');
   await writeFile(htmlFile, '<html><script>alert(1)</script></html>');
   await assert.rejects(validateAttachment(htmlFile, 'image/png', 'bad.png'), err => err.status === 415);
+  await assert.rejects(validateAttachment(htmlFile, 'application/octet-stream', 'bad.png'), err => err.status === 415);
 
   const pdfFile = join(root, 'spec.pdf');
   await writeFile(pdfFile, '%PDF-1.7\n1 0 obj\n<<>>\nendobj');

@@ -15,6 +15,7 @@ import {
   MuseQuotaExhaustedError,
   createMuseEngine,
   readVideoDuration,
+  referenceFileName,
   validateAttachment
 } from './muse-engine.mjs';
 import { createMuseQuota, videoQuotaUnits } from './muse-quota.mjs';
@@ -583,7 +584,7 @@ export function createMuseChat(storageRoot, {
         const meta = await validateAttachment(file.tempPath, file.type, file.name);
         validatedFiles.push({
           tempPath: file.tempPath,
-          originalName: String(file.name || '附件').slice(0, 180),
+          originalName: referenceFileName(file.name),
           sha256: file.hash || createHash('sha256').update(await readFile(file.tempPath)).digest('hex'),
           ...meta
         });

@@ -472,8 +472,16 @@ export async function validateAttachment(filePath, declaredMime = '', originalNa
     const rawDeclared = String(declaredMime || '').split(';', 1)[0].trim().toLowerCase();
     const normDeclared = MIME_ALIASES[rawDeclared] || rawDeclared;
     const sniffed = sniffAttachmentMime(head, originalName, normDeclared);
-    if (!sniffed || !MIME_TO_EXT[sniffed]) {
-      throw httpError(415, '不支持的文件类型。仅支持常见图片、视频、音频及 PDF/Word 文档。');
+    const suffix = extname(originalName).toLowerCase();
+    const expected = EXT_TO_MIME[suffix] || ({ '.jpeg': 'image/jpeg', '.m4v': 'video/mp4' })[suffix];
+    // Legacy Office formats share the same compound-file signature.
+    const otherOffice = sniffed === 'application/msword' && ['.xls', '.ppt'].includes(suffix);
+    if (!sniffed || otherOffice) {
+      if (expected || Object.hasOwn(MIME_TO_EXT, normDeclared)) {
+        throw httpError(415, '上传文件的内容与声明类型不匹配。');
+      }
+      // Opaque references stay private, download-only and outside the media library.
+      return { mime: 'application/octet-stream', ext: '.bin', kind: 'document', size: info.size, duration: null };
     }
     if (!GENERIC_MIMES.has(normDeclared) && normDeclared !== sniffed) {
       throw httpError(415, '上传文件的内容与声明类型不匹配。');
@@ -539,15 +547,15 @@ const FILE_INPUT_JS = `(function(){${COMPOSER_ROOTS_JS}
     var hit = inputs.find(function(x){ return r.contains(x); });
     if (hit) return hit;
   }
-  return null;
+  return inputs.length === 1 ? inputs[0] : null;
 })()`;
 
 const ATTACHED_COUNT_JS = `(function(){${COMPOSER_ROOTS_JS}
-  var rx = /remove\\s*attachment|移除附件|删除附件/i;
+  var rx = /^remove\\b|移除|删除附件|删除文件/i;
   var bubble = '[class*=chat-user-bubble], [class*="group/msg"], [class*=hatch-chat-groupable-bubble]';
   var roots = __composerRoots();
   for (var r of roots) {
-    var n = Array.from(r.querySelectorAll('button[aria-label]')).filter(function(b){
+    var n = Array.from(r.querySelectorAll('button[aria-label],[role=button][aria-label]')).filter(function(b){
       return rx.test(b.getAttribute('aria-label') || '') && !b.closest(bubble);
     }).length;
     if (n) return n;
@@ -880,6 +888,45 @@ export async function waitForMuseReply(page, {
     throw new MuseGenerationError('等待 Muse 完整回复超时。');
   }
   return { capturedThreadUrl, lastText, finalAtts, totalBubbles };
+}
+
+export function referenceFileName(value) {
+  let name = String(value || '').split(/[\\/]/).at(-1)
+    .replace(/[<>:"|?*\x00-\x1f]/g, '_').replace(/[ .]+$/, '');
+  if (!name) return 'reference.bin';
+  const suffix = extname(name);
+  const ext = Buffer.byteLength(suffix) <= 48 ? suffix : '';
+  let stem = '';
+  for (const char of name.slice(0, name.length - ext.length)) {
+    if ((stem + char + ext).length > 179 || Buffer.byteLength(stem + char + ext) > 239) break;
+    stem += char;
+  }
+  name = (stem + ext).replace(/[ .]+$/, '') || 'reference.bin';
+  return /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(name) ? '_' + name : name;
+}
+
+export async function attachMuseReferences(page, refsDir, attachments, signal) {
+  const files = [];
+  for (const [i, att] of attachments.entries()) {
+    if (signal?.aborted) throw new MuseCancelledError();
+    // Separate directories preserve duplicate filenames without using a client path.
+    const folder = join(refsDir, String(i));
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    const dst = join(folder, referenceFileName(att.name));
+    await copyFile(att.path, dst);
+    files.push(dst);
+  }
+  const result = await page.send('Runtime.evaluate', { expression: FILE_INPUT_JS, returnByValue: false });
+  const objectId = result?.result?.result?.objectId;
+  if (!objectId) throw new MuseGenerationError('找不到 Muse 上传控件。');
+  await page.send('DOM.setFileInputFiles', { files, objectId }, 60_000);
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw new MuseCancelledError();
+    if (Number(await page.js(ATTACHED_COUNT_JS)) >= files.length) return;
+    await delay(250);
+  }
+  throw new MuseGenerationError('Muse 未确认接收全部参考文件，请检查格式和大小。本轮消息未发送。');
 }
 
 export function createMuseEngine(storageRoot) {
@@ -1492,26 +1539,8 @@ export function createMuseEngine(storageRoot) {
         const knownHashSet = new Set(threadUrl ? (knownMediaHashes || []).filter(Boolean) : []);
 
         const uploadHashes = new Set();
-        if (attachments.length) {
-          await mkdir(refsDir, { recursive: true, mode: 0o700 });
-          for (let i = 0; i < attachments.length; i++) {
-            const att = attachments[i];
-            const dst = join(refsDir, `ref_${i + 1}${att.ext || extname(att.name || '') || '.bin'}`);
-            await copyFile(att.path, dst);
-            if (att.sha256) uploadHashes.add(att.sha256);
-            const evalRes = await page.send('Runtime.evaluate', { expression: FILE_INPUT_JS, returnByValue: false });
-            const objectId = evalRes?.result?.result?.objectId;
-            if (!objectId) throw new MuseGenerationError('找不到 Muse 上传控件。');
-            await page.send('DOM.setFileInputFiles', { files: [dst], objectId }, 60_000);
-            await delay(300);
-          }
-          const attachDeadline = Date.now() + 30_000;
-          while (Date.now() < attachDeadline) {
-            const attached = Number(await page.js(ATTACHED_COUNT_JS).catch(() => 0));
-            if (attached >= attachments.length) break;
-            await delay(250);
-          }
-        }
+        if (attachments.length) await attachMuseReferences(page, refsDir, attachments, signal);
+        for (const att of attachments) if (att.sha256) uploadHashes.add(att.sha256);
 
         if (signal?.aborted) throw new MuseCancelledError();
         if (prompt) {
