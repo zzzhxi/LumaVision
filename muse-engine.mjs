@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { copyFile, mkdir, open, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
-import { extname, join } from 'node:path';
+import { createReadStream, existsSync } from 'node:fs';
+import { copyFile, mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { basename, extname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { connectCdp } from './muse-cdp.mjs';
 import { MuseAuthError } from './muse-accounts.mjs';
@@ -218,10 +218,12 @@ export function filterNewAttachments(atts, baselineSrcs = new Set()) {
   const seen = baselineSrcs instanceof Set ? baselineSrcs : new Set(baselineSrcs || []);
   return (atts || []).filter(a => {
     if (!a) return false;
+    if (a.fileCard) return true;
     const isVid = (a.tid || '').toLowerCase().includes('video') || a.hasVideo;
     const checkSrc = isVid
       ? (a.vSrc || (/\.(mp4|webm|mov)$/i.test(a.src || '') ? a.src : ''))
       : (a.src || '');
+    if (a.previewVideo) return Boolean(a.src && !seen.has(a.src));
     return Boolean(checkSrc && !seen.has(checkSrc));
   });
 }
@@ -647,31 +649,57 @@ const MARK_BASELINE_JS = `(function(){
   });
 })()`;
 
-const ATTACHMENTS_JS = `(function(baseUserCount){
+// Older bubbles can be unmounted as a long conversation scrolls. Anchor both
+// text and media to the same newly submitted message while it remains mounted.
+const TURN_SCOPE_JS = `
   var scope = document.querySelector('main,[class*="chat-scroll"],[class*="hatch-chat-scroll"]') || document.body;
   var userBs = [].slice.call(scope.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
     .filter(function(b){ return /chat-user-bubble/.test(b.className || ''); });
-  var turnAnchor = baseUserCount > 0 ? (userBs[baseUserCount] || null) : null;
+  var turnAnchor = userBs.at(-1);
+  if (turnAnchor && !turnAnchor.hasAttribute('data-luma-baseline') &&
+      (userBs.length > baseUserCount || turnAnchor.hasAttribute('data-luma-turn') ||
+        userBs.some(function(b){ return b.hasAttribute('data-luma-baseline'); }))) {
+    turnAnchor.setAttribute('data-luma-turn', '1');
+  } else turnAnchor = null;
+  function afterUser(el) {
+    return turnAnchor ? Boolean(turnAnchor.compareDocumentPosition(el) & 4) : !baseUserCount;
+  }
+`;
+
+const FILE_CARDS_JS = `
+  function fileCards(container) {
+    var cards = Array.from(container.querySelectorAll('[data-testid^="hatch-chat-file-card-"]'));
+    return cards.length ? cards : Array.from(container.querySelectorAll('a[download],button[aria-label^="Download" i],button[aria-label^="下载"]'));
+  }
+  function fileCardKey(card) {
+    return card.dataset.testid || card.href || card.download || card.innerText || card.ariaLabel;
+  }
+`;
+
+const ATTACHMENTS_JS = `(function(baseUserCount){
+  ${TURN_SCOPE_JS}
+  ${FILE_CARDS_JS}
   var list = []; var seen = new Set();
-  function addEl(el, tid) {
+  function addEl(el, tid, previewIndex) {
     if (!el || seen.has(el)) return;
     seen.add(el);
     if (el.hasAttribute('data-luma-baseline') || el.closest('[data-luma-baseline="1"]')) return;
     if (el.closest('form, [class*=chat-user-bubble], [class*="group/msg"]')) return;
-    if (baseUserCount > 0) {
-      if (!turnAnchor) return;
-      if (!(turnAnchor.compareDocumentPosition(el) & 4)) return;
-    }
+    if (!afterUser(el)) return;
     var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);
     var img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);
     if ((v && v.hasAttribute('data-luma-baseline')) || (img && img.hasAttribute('data-luma-baseline'))) return;
     var isVid = (tid || '').toLowerCase().includes('video') || !!v;
-    var primary = isVid ? (v || img) : (img || v);
+    var primary = isVid && v && (v.currentSrc || v.src) ? v : (img || v);
     var src = primary ? (primary.currentSrc || primary.src || '') : '';
-    if (src && !seen.has(src)) {
-      seen.add(src);
+    var previewVideo = previewIndex !== undefined && !(v && (v.currentSrc || v.src));
+    if (previewVideo && !src) src = el.getAttribute('data-hatch-video-poster') || '';
+    if (previewVideo || (src && !seen.has(src))) {
+      if (src) seen.add(src);
       list.push({
         tid: tid || el.getAttribute('data-testid') || (isVid ? 'video' : 'image'),
+        previewVideo: previewVideo,
+        previewIndex: previewIndex,
         hasVideo: !!v,
         hasImg: !!img,
         src: src,
@@ -683,10 +711,26 @@ const ATTACHMENTS_JS = `(function(baseUserCount){
       });
     }
   }
+  var wrappers = Array.from(document.querySelectorAll('[data-hatch-video-wrapper]'));
   document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"]').forEach(function(a){
-    addEl(a, a.getAttribute('data-testid'));
+    var tid = a.getAttribute('data-testid');
+    if (tid === 'hatch-chat-attachment-presentation-file') {
+      if (!scope.contains(a) || !afterUser(a) || a.closest('[data-luma-baseline],form,[class*=chat-user-bubble],[class*="group/msg"]')) return;
+      fileCards(a).forEach(function(card){
+        var key = fileCardKey(card);
+        if (!key || seen.has(key)) return;
+        seen.add(key);
+        list.push({ tid: tid, fileCard: key });
+      });
+      return;
+    }
+    var cards = a.querySelectorAll('[data-hatch-video-wrapper]');
+    if (cards.length) {
+      cards.forEach(function(card){ addEl(card, tid, wrappers.indexOf(card)); });
+    } else addEl(a, tid);
   });
   document.querySelectorAll('div[class*="hatch-agent-bubble-bg"] img, div[class*="hatch-agent-bubble-bg"] video').forEach(function(m){
+    if (m.closest('[data-testid="hatch-chat-attachment-presentation-file"],[data-hatch-video-wrapper]')) return;
     var s = m.currentSrc || m.src || '';
     if (s && !s.includes('avatar') && !s.includes('emoji')) addEl(m.parentElement || m, 'agent-media');
   });
@@ -723,8 +767,20 @@ const QUOTA_DIALOG_JS = `(() => {
   return d ? (d.innerText || '') : '';
 })()`;
 
-const POLL_STATE_JS = `(function(baseAgentCount){
-  var scope = document.querySelector('main,[class*="chat-scroll"],[class*="hatch-chat-scroll"]') || document.body;
+// The status panel has its own "Stop task" buttons, even during an idle chat.
+const STOP_BUTTON_JS = `(() => {
+  const buttons = document.querySelectorAll('[data-testid="hatch-composer-stop-button"],button[aria-label*="Stop" i],button[aria-label*="停止"]');
+  return [...buttons].find(b => {
+    if (b.closest('[data-hatch-status-panel-card],aside,nav,[role="navigation"],[role="log"],[role="dialog"],[inert]')) return false;
+    if (!b.getClientRects().length || getComputedStyle(b).visibility === 'hidden' || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+    return b.dataset.testid === 'hatch-composer-stop-button'
+      || /^(?:stop(?: generation| generating| response)?|停止(?:生成|回复|回覆)?)$/i.test((b.ariaLabel || '').trim());
+  });
+})()`;
+
+const POLL_STATE_JS = `(function(baseAgentCount, baseUserCount){
+  ${TURN_SCOPE_JS}
+  ${FILE_CARDS_JS}
   var bs = [].slice.call(scope.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
     .filter(function(b){ return /hatch-agent-bubble-bg/.test(b.className || ''); });
   function ser(node) {
@@ -759,14 +815,24 @@ const POLL_STATE_JS = `(function(baseAgentCount){
     }
     return inner;
   }
-  var newBubbles = bs.slice(baseAgentCount);
+  var newBubbles = turnAnchor ? bs.filter(afterUser) : bs.slice(baseAgentCount);
+  newBubbles = newBubbles.filter(function(b){ return !b.hasAttribute('data-luma-baseline'); });
+  var fileSelector = '[data-testid="hatch-chat-attachment-presentation-file"]';
+  var files = Array.from(scope.querySelectorAll(fileSelector)).filter(function(el){
+    return !fileCards(el).length && afterUser(el) && !el.closest('[data-luma-baseline],form,[class*=chat-user-bubble],[class*="group/msg"]');
+  });
+  if (files.length) {
+    newBubbles = newBubbles.concat(files).sort(function(a,b){ return (a.compareDocumentPosition(b) & 4) ? -1 : 1; });
+  }
   var text = newBubbles.map(function(b){
+    if (b.matches(fileSelector)) {
+      var name = (b.innerText || '').trim().replace(/\\s+/g, ' ').slice(0,180);
+      return '【Muse 文件' + (name ? '：' + name : '') + '，未找到下载入口】';
+    }
     var md = ser(b).replace(/\\n{3,}/g, '\\n\\n').trim();
     return md || (b.innerText || '').trim();
   }).filter(Boolean).join('\\n\\n');
-  var hasStop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
-    || document.querySelector('button[aria-label*="Stop" i]')
-    || document.querySelector('button[aria-label*="停止"]'));
+  var hasStop = !!${STOP_BUTTON_JS};
   var tail = document.body ? (document.body.innerText || '').slice(-1200) : '';
   return JSON.stringify({
     totalBubbles: bs.length,
@@ -803,7 +869,6 @@ export async function waitForMuseReply(page, {
   const deadline = Date.now() + timeoutMs;
   const startAt = Date.now();
   let capturedThreadUrl = threadUrl || '';
-  let seenStop = false;
   let lastText = '';
   let stableCount = 0;
   let lastSnapshotKey = '';
@@ -814,20 +879,21 @@ export async function waitForMuseReply(page, {
 
   while (Date.now() < deadline) {
     if (signal?.aborted) {
-      await page.js(`(function(){
-        var b = document.querySelector('[data-testid="hatch-composer-stop-button"]')
-          || document.querySelector('button[aria-label*="Stop" i]')
-          || document.querySelector('button[aria-label*="停止"]');
-        if (b) b.click();
-      })()`).catch(() => {});
+      await page.js(`${STOP_BUTTON_JS}?.click()`).catch(() => {});
       await delay(500);
       throw new MuseCancelledError();
     }
 
     await delay(250);
     await page.js(SCROLL_BOTTOM_JS).catch(() => {});
-    const st = JSON.parse((await page.js(`${POLL_STATE_JS}(${baseAgentCount})`).catch(() => '{}')) || '{}');
-    const atts = JSON.parse((await page.js(`${ATTACHMENTS_JS}(${baseUserCount})`).catch(() => '[]')) || '[]');
+    const state = await page.js(`${POLL_STATE_JS}(${baseAgentCount}, ${baseUserCount})`).catch(() => null);
+    const attachments = await page.js(`${ATTACHMENTS_JS}(${baseUserCount})`).catch(() => null);
+    if (!state || !attachments) {
+      stableCount = 0;
+      continue;
+    }
+    const st = JSON.parse(state);
+    const atts = JSON.parse(attachments);
     totalBubbles = Number(st.totalBubbles || baseAgentCount);
 
     if (!capturedThreadUrl && /^\/thread\/(?!new(?:\/|$))[^/?#]+/.test(st.path || '')) {
@@ -835,9 +901,9 @@ export async function waitForMuseReply(page, {
       onProgress?.({ threadUrl: capturedThreadUrl });
     }
 
-    if (st.hasStop) seenStop = true;
     const curText = st.text || '';
-    if (curText !== lastText) {
+    // A file-only reply may lose its placeholder once the download control mounts.
+    if (curText !== lastText && (curText || atts.some(a => a.fileCard))) {
       lastText = curText;
       onProgress?.({ stage: 'streaming', text: curText });
     }
@@ -862,14 +928,14 @@ export async function waitForMuseReply(page, {
 
     const newAtts = filterNewAttachments(atts, baselineSrcs);
     const pendingVideo = atts.some(a =>
-      (a.tid || '').toLowerCase().includes('video') && !a.vSrc && !baselineSrcs.has(a.src || '')
+      (a.tid || '').toLowerCase().includes('video') && !a.vSrc && !baselineSrcs.has(a.src || '') && !newAtts.includes(a)
     );
 
-    const snapKey = JSON.stringify([totalBubbles, curText, newAtts.map(a => a.vSrc || a.src)]);
+    const snapKey = JSON.stringify([totalBubbles, curText, st.hasStop, pendingVideo, newAtts.map(a => a.fileCard || a.vSrc || a.src)]);
     if (snapKey === lastSnapshotKey) stableCount++;
     else { lastSnapshotKey = snapKey; stableCount = 0; }
 
-    const activeSignal = seenStop || totalBubbles > baseAgentCount || newAtts.length > 0;
+    const activeSignal = curText || newAtts.length > 0;
     if (activeSignal && !st.hasStop && !pendingVideo) {
       if (!newAtts.length && mediaStatusPending(curText)) {
         if (!mediaGraceDeadline) mediaGraceDeadline = Date.now() + 20_000;
@@ -1161,181 +1227,6 @@ export function createMuseEngine(storageRoot) {
     throw new MuseGatewayError('muse.ai 页面加载超时（未就绪聊天输入框）。');
   }
 
-  async function waitDownloadFile(page, turnDownloadDir, beforeFiles, triggerFn, timeoutMs = 180_000) {
-    let completedGuid = null;
-    const activeDownloads = new Set();
-    const unlisten = page.onEvent(ev => {
-      if (ev.method === 'Browser.downloadWillBegin' && ev.params?.guid) {
-        activeDownloads.add(ev.params.guid);
-      } else if (ev.method === 'Browser.downloadProgress' && activeDownloads.has(ev.params?.guid)) {
-        if (ev.params.state === 'completed') completedGuid = ev.params.guid;
-      }
-    });
-    try {
-      await triggerFn();
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        await delay(400);
-        const files = (await readdir(turnDownloadDir).catch(() => []))
-          .filter(name => !beforeFiles.has(name) && !name.endsWith('.crdownload'));
-        if (files.length && (completedGuid || !activeDownloads.size)) {
-          const picked = join(turnDownloadDir, files[files.length - 1]);
-          const st = await stat(picked).catch(() => null);
-          if (st && st.size > 0) return picked;
-        }
-      }
-      return null;
-    } finally {
-      unlisten();
-    }
-  }
-
-  async function extractSingleMedia(page, att, isVideo, turnDownloadDir, viewerSrcSet) {
-    let selectedSrc = (isVideo ? att.vSrc : null) || att.src || '';
-    let outW = Number(att.w || 0) || null;
-    let outH = Number(att.h || 0) || null;
-    let viewerOpened = false;
-
-    if (!isVideo && att.src && Math.max(outW || 0, outH || 0) < 1000) {
-      const opened = await page.js(`(function(src){
-        var allImgs = [...document.querySelectorAll('img')].filter(function(m){ return (m.currentSrc || m.src || '') === src; });
-        var img = allImgs.find(function(m){ return !m.closest('[data-luma-baseline="1"]') && !m.hasAttribute('data-luma-baseline'); }) || allImgs[0];
-        if (!img) return 'no-thumb';
-        var box = img.closest('[data-testid^="hatch-chat-attachment-presentation-"]');
-        var b = img.closest('button,[role=button]');
-        if (!b || !box || !box.contains(b)) return 'no-btn';
-        b.click();
-        return 'clicked';
-      })(${JSON.stringify(att.src)})`).catch(() => 'err');
-
-      if (opened === 'clicked') {
-        viewerOpened = true;
-        let best = null;
-        let stable = 0;
-        const deadline = Date.now() + 18_000;
-        while (Date.now() < deadline) {
-          await delay(450);
-          const raw = await page.js(`(function(src, minW, excluded){
-            var skip = new Set(excluded);
-            var best = null;
-            document.querySelectorAll('img').forEach(function(m){
-              var s = m.currentSrc || m.src || '';
-              if (!s || s === src || skip.has(s) || !m.complete || !(m.naturalWidth > minW)) return;
-              if (m.closest('[data-testid^="hatch-chat-attachment-presentation-"]')) return;
-              var area = m.naturalWidth * m.naturalHeight;
-              if (!best || area > best.area) best = { src: s, w: m.naturalWidth, h: m.naturalHeight, area: area };
-            });
-            return best ? JSON.stringify(best) : '';
-          })(${JSON.stringify(att.src)}, ${outW || 0}, ${JSON.stringify([...viewerSrcSet])})`).catch(() => '');
-          const cur = raw ? JSON.parse(raw) : null;
-          if (!cur) continue;
-          if (best && cur.src === best.src) stable++;
-          else { best = cur; stable = 0; }
-          if (stable >= 2) break;
-        }
-        if (best?.src) {
-          selectedSrc = best.src;
-          outW = best.w;
-          outH = best.h;
-          viewerSrcSet.add(best.src);
-        }
-      }
-    }
-
-    try {
-      if (!selectedSrc) return null;
-      // Check blob size in-page before base64 encoding; large images & all videos use native Chromium downloads.
-      if (!isVideo) {
-        const probeRaw = await page.js(`(async function(src, maxBytes){
-          try {
-            var r = await fetch(src);
-            if (!r.ok) return JSON.stringify({ ok: false });
-            var b = await r.blob();
-            if (b.size > maxBytes) return JSON.stringify({ ok: false, tooLarge: true });
-            var ab = await b.arrayBuffer();
-            var bytes = new Uint8Array(ab);
-            var s = '';
-            for (var i = 0; i < bytes.length; i += 65536) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 65536));
-            return JSON.stringify({ ok: true, mime: b.type || '', b64: btoa(s) });
-          } catch (e) {
-            return JSON.stringify({ ok: false });
-          }
-        })(${JSON.stringify(selectedSrc)}, ${SMALL_EXTRACT_LIMIT})`, { awaitPromise: true, timeoutMs: 60_000 }).catch(() => '');
-
-        const info = probeRaw ? JSON.parse(probeRaw) : null;
-        if (info?.ok && info.b64) {
-          const buf = Buffer.from(info.b64, 'base64');
-          const sha256 = createHash('sha256').update(buf).digest('hex');
-          const ext = pickExt(info.mime, selectedSrc, false);
-          const tempPath = join(turnDownloadDir, `${randomUUID()}${ext}`);
-          await writeFile(tempPath, buf, { mode: 0o600 });
-          return { tempPath, mime: info.mime || EXT_TO_MIME[ext] || 'image/png', name: `muse-image${ext}`, width: outW, height: outH, sha256 };
-        }
-      }
-
-      const beforeFiles = new Set(await readdir(turnDownloadDir).catch(() => []));
-      const downloadedPath = await waitDownloadFile(page, turnDownloadDir, beforeFiles, async () => {
-        await page.js(`(function(src, fallbackSrc){
-          var allMedia = [...document.querySelectorAll('img,video')].filter(function(m){ return (m.currentSrc || m.src || '') === fallbackSrc; });
-          var media = allMedia.find(function(m){ return !m.closest('[data-luma-baseline="1"]') && !m.hasAttribute('data-luma-baseline'); }) || allMedia[0];
-          var node = media && media.closest('[data-testid^="hatch-chat-attachment-presentation-"]');
-          if (node) {
-            var wrap = node.closest('[class*="group/widget-presentation"]') || node;
-            var btn = [...wrap.querySelectorAll('button,[role=button]')].find(function(x){
-              return /下载|保存|download/i.test(x.getAttribute('aria-label') || '');
-            });
-            if (btn) { btn.click(); return 'button'; }
-          }
-          var a = document.createElement('a');
-          a.href = src;
-          a.download = 'muse-media';
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          return 'anchor';
-        })(${JSON.stringify(selectedSrc)}, ${JSON.stringify(att.src || selectedSrc)})`);
-      });
-      if (!downloadedPath) return null;
-      const bytes = await readFile(downloadedPath);
-      const sha256 = createHash('sha256').update(bytes).digest('hex');
-      const head = bytes.subarray(0, 512);
-      const sniffed = sniffAttachmentMime(head, downloadedPath) || (isVideo ? 'video/mp4' : 'image/png');
-      if (isVideo && !sniffed.startsWith('video/')) {
-        throw new MuseGenerationError('Muse 返回的成片不是有效的视频文件。');
-      }
-      let duration = null;
-      if (isVideo) {
-        const fileDuration = await readVideoDuration(downloadedPath, sniffed);
-        const domDuration = Number.isFinite(att.dur) && att.dur > 0 ? att.dur : null;
-        duration = fileDuration ?? domDuration;
-      }
-      return {
-        tempPath: downloadedPath,
-        mime: sniffed,
-        name: `muse-${isVideo ? 'video' : 'image'}${MIME_TO_EXT[sniffed] || (isVideo ? '.mp4' : '.png')}`,
-        width: outW,
-        height: outH,
-        duration,
-        sha256
-      };
-    } finally {
-      if (viewerOpened) {
-        await page.js(`(function(){
-          var t = document.activeElement || document.body;
-          ['keydown','keyup'].forEach(function(k){
-            t.dispatchEvent(new KeyboardEvent(k, { key:'Escape', code:'Escape', keyCode:27, which:27, bubbles:true, cancelable:true }));
-          });
-        })()`).catch(() => {});
-        const closeDeadline = Date.now() + 3000;
-        while (Date.now() < closeDeadline) {
-          const open = await page.js("!!document.querySelector('[role=dialog],[aria-modal=true]')").catch(() => false);
-          if (!open) break;
-          await delay(150);
-        }
-      }
-    }
-  }
-
   async function clickPoint(page, x, y) {
     for (const type of ['mousePressed', 'mouseReleased']) {
       await page.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
@@ -1516,12 +1407,17 @@ export function createMuseEngine(storageRoot) {
               var agentBs = [].slice.call(scope.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
                 .filter(function(b){ return /hatch-agent-bubble-bg/.test(b.className || ''); }).length;
               var attContainers = [].slice.call(document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"]'))
-                .filter(function(a){ return !a.closest('form, [class*=chat-user-bubble], [class*="group/msg"]'); });
-              var loadedAtts = attContainers.filter(function(a){
+                .filter(function(a){ return a.dataset.testid !== 'hatch-chat-attachment-presentation-file'
+                  && !a.closest('form, [class*=chat-user-bubble], [class*="group/msg"]'); });
+              var slots = attContainers.flatMap(function(a){
+                var cards = Array.from(a.querySelectorAll('[data-hatch-video-wrapper]'));
+                return cards.length ? cards : [a];
+              });
+              var loadedAtts = slots.filter(function(a){
                 var m = a.querySelector('video,img');
-                return m && Boolean(m.currentSrc || m.src);
+                return Boolean(a.dataset.hatchVideoPoster || (m && (m.currentSrc || m.src)));
               }).length;
-              return JSON.stringify([agentBs, attContainers.length, loadedAtts]);
+              return JSON.stringify([agentBs, slots.length, loadedAtts]);
             })()`).catch(() => '[0,0,0]');
             const [agentBs, attContainers, loadedAtts] = JSON.parse(snapRaw);
             if (snapRaw === lastSnap) stableCount++;
@@ -1571,25 +1467,17 @@ export function createMuseEngine(storageRoot) {
           threadUrl, baselineSrcs, baseUserCount, baseAgentCount, timeoutMs, signal, onProgress
         });
 
-        onProgress?.({ stage: 'extracting' });
-        const viewerSrcSet = new Set();
-        const media = [];
-        for (const att of finalAtts) {
-          const isVideo = Boolean(att.hasVideo || att.vSrc || /\.(mp4|webm|mov)$/i.test(att.src || ''));
-          const extracted = await extractSingleMedia(page, att, isVideo, turnDownloadDir, viewerSrcSet);
-          if (!extracted) continue;
-          if (uploadHashes.has(extracted.sha256) || knownHashSet.has(extracted.sha256)) {
-            await unlink(extracted.tempPath).catch(() => {});
-            continue;
-          }
-          media.push(extracted);
-        }
+        onProgress?.({ stage: 'downloading', text: lastText });
+        const { media, missing } = await extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
+          uploadHashes, knownHashSet, signal
+        });
 
         const { cookies, expiries } = await readCookies(page);
         return {
           threadUrl: capturedThreadUrl,
           text: lastText,
           museBubbleCount: totalBubbles,
+          missing,
           media,
           rotatedCookies: cookies,
           rotatedExpiries: expiries,
@@ -1633,4 +1521,388 @@ export function createMuseEngine(storageRoot) {
       spawnedProc = null;
     }
   };
+}
+
+// A restored Muse thread can put the WebP poster into the player's video src.
+// Switch within the viewer once, then verify the selected card before download.
+async function reloadMuseVideoPreview(page) {
+  return page.js(`(async () => {
+    const dialog = document.querySelector('[role=dialog],[aria-modal=true]');
+    const cards = () => Array.from(dialog.querySelectorAll('button[aria-label]'))
+      .filter(b => /^(View |查看|檢視)/i.test(b.ariaLabel));
+    if (!dialog) return null;
+    const list = cards();
+    const index = list.findIndex(b => b.ariaCurrent === 'true');
+    if (index < 0) return null;
+    const label = list[index].ariaLabel;
+    const alternative = b => b.ariaLabel !== label && !b.disabled;
+    let other = list.findLastIndex(b => alternative(b) && /\\.(mp4|mov|webm)$/i.test(b.ariaLabel));
+    if (other < 0) other = list.findIndex(alternative);
+    if (other < 0) return null;
+    // Muse can list the same output twice. Resolve its selected thumbnail
+    // before leaving it, or the viewer can jump back to the poster-only copy.
+    const duplicate = list.some((b, i) => i !== index && b.ariaLabel === label);
+    if (duplicate) {
+      await new Promise(resolve => setTimeout(resolve, 5000));
+      list[index].click();
+      await new Promise(resolve => setTimeout(resolve, 5000));
+    }
+    const refreshed = cards();
+    if (refreshed[other]?.ariaLabel !== list[other].ariaLabel) return null;
+    refreshed[other].click();
+    for (let i = 0; i < 32; i++) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      const current = cards();
+      if (current[index]?.ariaLabel !== label || current.length !== list.length) return null;
+      if (current[other].ariaCurrent !== 'true') continue;
+      const v = dialog.querySelector('video');
+      if (duplicate && i < 23) continue;
+      if (v && !v.readyState && i < 11) continue;
+      const neighbor = v?.currentSrc || v?.src || '';
+      current[index].click();
+      return { index, label, neighbor };
+    }
+    return null;
+  })()`, { awaitPromise: true, timeoutMs: 22_000 });
+}
+
+async function triggerMuseFileDownload(page, key, signal, onEditorOpen) {
+  const action = await page.js(`(key => {
+    ${FILE_CARDS_JS}
+    if (document.querySelector('[data-testid="hatch-file-editor"]')) return null;
+    const containers = [...document.querySelectorAll('[data-testid="hatch-chat-attachment-presentation-file"]')];
+    const matches = containers.filter(el => !el.closest('[data-luma-baseline],form,[class*=chat-user-bubble],[class*="group/msg"]'))
+      .flatMap(fileCards).filter(card => fileCardKey(card) === key);
+    if (matches.length !== 1) return null;
+    const card = matches[0];
+    const editor = card.dataset.testid?.startsWith('hatch-chat-file-card-');
+    if (card.href && !['blob:', 'data:'].includes(card.protocol) && card.origin !== location.origin) return null;
+    card.click();
+    return editor ? 'editor' : 'direct';
+  })(${JSON.stringify(key)})`);
+  if (action !== 'editor') return action === 'direct';
+  onEditorOpen();
+
+  const deadline = Date.now() + 12_000;
+  let menuOpened = false;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw new MuseCancelledError();
+    const state = await page.js(`(() => {
+      const editor = document.querySelector('[data-testid="hatch-file-editor"]');
+      if (!editor) return null;
+      const download = editor.querySelector('[data-testid="hatch-file-editor-unsupported-download"]')
+        || document.querySelector('[data-testid="hatch-file-editor-download"]');
+      if (download && !download.disabled && download.getClientRects().length) {
+        download.click();
+        return 'download';
+      }
+      const more = editor.querySelector('[data-testid="hatch-file-editor-more-actions"]');
+      if (!${menuOpened} && more && !more.disabled) {
+        more.focus();
+        return document.activeElement === more ? 'menu' : null;
+      }
+      return null;
+    })()`);
+    if (state === 'download') return true;
+    if (state === 'menu') {
+      menuOpened = true;
+      await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+      await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    }
+    await delay(200);
+  }
+  return false;
+}
+
+export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
+  uploadHashes = new Set(), knownHashSet = new Set(), signal
+} = {}) {
+  async function waitDownloadFile(beforeFiles, triggerFn, timeoutMs = 180_000) {
+    let completedGuid = null;
+    let canceled = false;
+    const activeDownloads = new Set();
+    const unlisten = page.onEvent(ev => {
+      if (['Browser.downloadWillBegin', 'Page.downloadWillBegin'].includes(ev.method) && ev.params?.guid) {
+        activeDownloads.add(ev.params.guid);
+      } else if (['Browser.downloadProgress', 'Page.downloadProgress'].includes(ev.method) && activeDownloads.has(ev.params?.guid)) {
+        if (ev.params.state === 'completed') completedGuid = ev.params.guid;
+        if (ev.params.state === 'canceled') canceled = true;
+      }
+    });
+    try {
+      if (await triggerFn() === false) return null;
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (signal?.aborted) throw new MuseCancelledError();
+        await delay(400);
+        if (canceled) return null;
+        const files = (await readdir(turnDownloadDir).catch(() => []))
+          .filter(name => !beforeFiles.has(name) && !name.endsWith('.crdownload'));
+        if (files.length && (completedGuid || !activeDownloads.size)) {
+          const picked = join(turnDownloadDir, files[files.length - 1]);
+          const st = await stat(picked).catch(() => null);
+          if (st?.isFile() && st.size > 0) return picked;
+        }
+      }
+      return null;
+    } finally {
+      unlisten();
+    }
+  }
+
+  async function extractFile(att) {
+    const before = new Set(await readdir(turnDownloadDir));
+    let opened = false;
+    try {
+      const path = await waitDownloadFile(before, () => triggerMuseFileDownload(page, att.fileCard, signal, () => { opened = true; }));
+      if (!path) return null;
+      let name = referenceFileName(basename(path));
+      // Muse sometimes suggests a bare download id. Its card id encodes the original path.
+      const encoded = /^hatch-chat-file-card-((?:[0-9a-f]{2}){1,2048})$/i.exec(att.fileCard);
+      if (encoded && (!extname(name) || /^(?:download|attachment)(?:\.txt|\.bin)$/i.test(name))) {
+        const original = referenceFileName(Buffer.from(encoded[1], 'hex').toString('utf8'));
+        if (extname(original)) name = original;
+      }
+      const hash = createHash('sha256');
+      let head = Buffer.alloc(0);
+      for await (const chunk of createReadStream(path, { signal })) {
+        if (head.length < 512) head = Buffer.concat([head, chunk.subarray(0, 512 - head.length)]);
+        hash.update(chunk);
+      }
+      // A file card can also contain an image or video. Keep normal media quota rules.
+      const mime = sniffAttachmentMime(head);
+      const isMedia = mime?.startsWith('video/') || mime?.startsWith('image/');
+      const tempPath = join(turnDownloadDir, randomUUID() + (isMedia ? MIME_TO_EXT[mime] : '.bin'));
+      await rename(path, tempPath);
+      return {
+        tempPath, name, type: isMedia ? mime.split('/')[0] : 'document',
+        mime: isMedia ? mime : 'application/octet-stream', sha256: hash.digest('hex')
+      };
+    } finally {
+      if (opened) {
+        await page.js('document.querySelector(\'[data-testid="hatch-file-editor-close"]\')?.click()');
+        for (let i = 0; i < 15 && await page.js('!!document.querySelector(\'[data-testid="hatch-file-editor"]\')'); i++) await delay(100);
+      }
+    }
+  }
+
+  async function extractSingleMedia(att, isVideo) {
+    let selectedSrc = (isVideo ? att.vSrc : null) || att.src || '';
+    let outW = Number(att.w || 0) || null;
+    let outH = Number(att.h || 0) || null;
+    let domDuration = Number.isFinite(att.dur) && att.dur > 0 ? att.dur : null;
+    let viewerOpened = false;
+
+    if (!isVideo && att.src && Math.max(outW || 0, outH || 0) < 1000) {
+      const opened = await page.js(`(function(src){
+        var allImgs = [...document.querySelectorAll('img')].filter(function(m){ return (m.currentSrc || m.src || '') === src; });
+        var img = allImgs.find(function(m){ return !m.closest('[data-luma-baseline="1"]') && !m.hasAttribute('data-luma-baseline'); }) || allImgs[0];
+        if (!img) return 'no-thumb';
+        var box = img.closest('[data-testid^="hatch-chat-attachment-presentation-"]');
+        var b = img.closest('button,[role=button]');
+        if (!b || !box || !box.contains(b)) return 'no-btn';
+        b.click();
+        return 'clicked';
+      })(${JSON.stringify(att.src)})`).catch(() => 'err');
+
+      if (opened === 'clicked') {
+        viewerOpened = true;
+        let best = null;
+        let stable = 0;
+        const deadline = Date.now() + 18_000;
+        while (Date.now() < deadline) {
+          await delay(450);
+          const raw = await page.js(`(function(src, minW, excluded){
+            var skip = new Set(excluded);
+            var best = null;
+            document.querySelectorAll('img').forEach(function(m){
+              var s = m.currentSrc || m.src || '';
+              if (!s || s === src || skip.has(s) || !m.complete || !(m.naturalWidth > minW)) return;
+              if (m.closest('[data-testid^="hatch-chat-attachment-presentation-"]')) return;
+              var area = m.naturalWidth * m.naturalHeight;
+              if (!best || area > best.area) best = { src: s, w: m.naturalWidth, h: m.naturalHeight, area: area };
+            });
+            return best ? JSON.stringify(best) : '';
+          })(${JSON.stringify(att.src)}, ${outW || 0}, ${JSON.stringify([...viewerSrcSet])})`).catch(() => '');
+          const cur = raw ? JSON.parse(raw) : null;
+          if (!cur) continue;
+          if (best && cur.src === best.src) stable++;
+          else { best = cur; stable = 0; }
+          if (stable >= 2) break;
+        }
+        if (best?.src) {
+          selectedSrc = best.src;
+          outW = best.w;
+          outH = best.h;
+          viewerSrcSet.add(best.src);
+        }
+      }
+    }
+
+    try {
+      // Muse mounts the actual video only while this card's viewer is open.
+      if (att.previewVideo) {
+        viewerOpened = await page.js(`((index, poster) => {
+          if (document.querySelector('[role=dialog],[aria-modal=true]')) return false;
+          const card = document.querySelectorAll('[data-hatch-video-wrapper]')[index];
+          if (!card || card.closest('[data-luma-baseline],form,[class*=chat-user-bubble]')) return false;
+          const img = card.querySelector('img');
+          if ((img?.currentSrc || img?.src || card.dataset.hatchVideoPoster) !== poster) return false;
+          card.click();
+          return true;
+        })(${att.previewIndex}, ${JSON.stringify(att.src)})`);
+        if (!viewerOpened) return null;
+        selectedSrc = '';
+        let retry = null;
+        let deadline = Date.now() + 30_000;
+        while (Date.now() < deadline) {
+          if (signal?.aborted) throw new MuseCancelledError();
+          const video = await page.js(`(retry => {
+            const dialog = document.querySelector('[role=dialog],[aria-modal=true]');
+            const v = dialog?.querySelector('video');
+            if (retry) {
+              const selected = Array.from(dialog?.querySelectorAll('button[aria-label]') || [])
+                .filter(b => /^(View |查看|檢視)/i.test(b.ariaLabel))[retry.index];
+              if (selected?.ariaLabel !== retry.label || selected.ariaCurrent !== 'true' ||
+                  !v || (v.currentSrc || v.src) === retry.neighbor) return null;
+            }
+            if (v?.error) return { failed: true };
+            if (!v || !v.readyState || !v.videoWidth) return null;
+            return { src: v.currentSrc || v.src, w: v.videoWidth, h: v.videoHeight, dur: v.duration };
+          })(${JSON.stringify(retry)})`);
+          if (video?.failed && !retry) {
+            retry = await reloadMuseVideoPreview(page);
+            if (!retry) return null;
+            deadline = Date.now() + 45_000;
+          }
+          if (video?.src) {
+            selectedSrc = video.src;
+            outW = video.w;
+            outH = video.h;
+            domDuration = Number.isFinite(video.dur) && video.dur > 0 ? video.dur : null;
+            break;
+          }
+          await delay(250);
+        }
+      }
+      if (!selectedSrc) return null;
+      // Check blob size in-page before base64 encoding; large images & all videos use native Chromium downloads.
+      if (!isVideo) {
+        const probeRaw = await page.js(`(async function(src, maxBytes){
+          try {
+            var r = await fetch(src);
+            if (!r.ok) return JSON.stringify({ ok: false });
+            var b = await r.blob();
+            if (b.size > maxBytes) return JSON.stringify({ ok: false, tooLarge: true });
+            var ab = await b.arrayBuffer();
+            var bytes = new Uint8Array(ab);
+            var s = '';
+            for (var i = 0; i < bytes.length; i += 65536) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 65536));
+            return JSON.stringify({ ok: true, mime: b.type || '', b64: btoa(s) });
+          } catch (e) {
+            return JSON.stringify({ ok: false });
+          }
+        })(${JSON.stringify(selectedSrc)}, ${SMALL_EXTRACT_LIMIT})`, { awaitPromise: true, timeoutMs: 60_000 }).catch(() => '');
+
+        const info = probeRaw ? JSON.parse(probeRaw) : null;
+        if (info?.ok && info.b64) {
+          const buf = Buffer.from(info.b64, 'base64');
+          const sha256 = createHash('sha256').update(buf).digest('hex');
+          const ext = pickExt(info.mime, selectedSrc, false);
+          const tempPath = join(turnDownloadDir, `${randomUUID()}${ext}`);
+          await writeFile(tempPath, buf, { mode: 0o600 });
+          return { tempPath, mime: info.mime || EXT_TO_MIME[ext] || 'image/png', name: `muse-image${ext}`, width: outW, height: outH, sha256 };
+        }
+      }
+
+      const beforeFiles = new Set(await readdir(turnDownloadDir).catch(() => []));
+      const downloadedPath = await waitDownloadFile(beforeFiles, async () => {
+        await page.js(`(function(src, fallbackSrc){
+          var allMedia = [...document.querySelectorAll('img,video')].filter(function(m){ return (m.currentSrc || m.src || '') === fallbackSrc; });
+          var media = allMedia.find(function(m){ return !m.closest('[data-luma-baseline="1"]') && !m.hasAttribute('data-luma-baseline'); }) || allMedia[0];
+          var node = media && media.closest('[data-testid^="hatch-chat-attachment-presentation-"]');
+          if (node) {
+            var wrap = node.closest('[class*="group/widget-presentation"]') || node;
+            var btn = [...wrap.querySelectorAll('button,[role=button]')].find(function(x){
+              return /下载|保存|download/i.test(x.getAttribute('aria-label') || '');
+            });
+            if (btn) { btn.click(); return 'button'; }
+          }
+          var a = document.createElement('a');
+          a.href = src;
+          a.download = '${randomUUID()}';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          return 'anchor';
+        })(${JSON.stringify(selectedSrc)}, ${JSON.stringify(att.previewVideo ? selectedSrc : att.src || selectedSrc)})`);
+      });
+      if (!downloadedPath) return null;
+      const bytes = await readFile(downloadedPath);
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      const head = bytes.subarray(0, 512);
+      const sniffed = sniffAttachmentMime(head, downloadedPath);
+      if (!sniffed?.startsWith(isVideo ? 'video/' : 'image/')) return null;
+      let duration = null;
+      if (isVideo) {
+        const fileDuration = await readVideoDuration(downloadedPath, sniffed);
+        duration = fileDuration ?? domDuration;
+      }
+      return {
+        tempPath: downloadedPath,
+        mime: sniffed,
+        name: `muse-${isVideo ? 'video' : 'image'}${MIME_TO_EXT[sniffed] || (isVideo ? '.mp4' : '.png')}`,
+        width: outW,
+        height: outH,
+        duration,
+        sha256
+      };
+    } finally {
+      if (viewerOpened) {
+        await page.js(`(function(){
+          var t = document.activeElement || document.body;
+          ['keydown','keyup'].forEach(function(k){
+            t.dispatchEvent(new KeyboardEvent(k, { key:'Escape', code:'Escape', keyCode:27, which:27, bubbles:true, cancelable:true }));
+          });
+        })()`).catch(() => {});
+        const closeDeadline = Date.now() + 3000;
+        while (Date.now() < closeDeadline) {
+          const open = await page.js("!!document.querySelector('[role=dialog],[aria-modal=true]')").catch(() => false);
+          if (!open) break;
+          await delay(150);
+        }
+      }
+    }
+  }
+
+  const viewerSrcSet = new Set();
+  const media = [];
+  let missing = 0;
+  for (const att of finalAtts) {
+    if (signal?.aborted) throw new MuseCancelledError();
+    const isVideo = Boolean(att.previewVideo || att.hasVideo || att.vSrc || /\.(mp4|webm|mov)$/i.test(att.src || ''));
+    let extracted;
+    if (att.fileCard) {
+      try {
+        extracted = await extractFile(att);
+      } catch (error) {
+        if (signal?.aborted || error instanceof MuseCancelledError) throw new MuseCancelledError();
+        // Report this attachment as missing without discarding the rest of the turn.
+        missing++;
+        continue;
+      }
+    } else {
+      extracted = await extractSingleMedia(att, isVideo);
+    }
+    if (!extracted) {
+      missing++;
+      continue;
+    }
+    if (uploadHashes.has(extracted.sha256) || knownHashSet.has(extracted.sha256)) {
+      await unlink(extracted.tempPath);
+      continue;
+    }
+    media.push(extracted);
+  }
+  return { media, missing };
 }

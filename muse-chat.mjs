@@ -750,7 +750,7 @@ export function createMuseChat(storageRoot, {
       for (const msg of localThread.messages || []) {
         if (msg.role !== 'assistant') continue;
         for (const att of msg.attachments || []) {
-          expectedMediaCount++;
+          if (att.type === 'image' || att.type === 'video') expectedMediaCount++;
           if (att?.sha256 && !priorMediaHashes.includes(att.sha256)) {
             priorMediaHashes.push(att.sha256);
           }
@@ -940,22 +940,22 @@ export function createMuseChat(storageRoot, {
           for (const item of result.media || []) {
             const info = await stat(item.tempPath).catch(() => null);
             if (!info || !info.size) continue;
-            const mime = String(item.mime || '').toLowerCase();
+            const isFile = item.type === 'document';
+            const mime = isFile ? 'application/octet-stream' : String(item.mime || '').toLowerCase();
             const isVideo = mime.startsWith('video/');
-            const allowed = isVideo ? quotaSnap.allowVideoDelivery : quotaSnap.allowImageDelivery;
+            const allowed = isFile || (isVideo ? quotaSnap.allowVideoDelivery : quotaSnap.allowImageDelivery);
             if (!allowed) {
               if (isVideo) hiddenVideos++;
               else hiddenImages++;
               await unlink(item.tempPath).catch(() => {});
               continue;
             }
-            const ext = extname(item.tempPath) || (isVideo ? '.mp4' : '.png');
+            const ext = isFile ? '.bin' : extname(item.tempPath) || (isVideo ? '.mp4' : '.png');
             const mediaName = `${randomUUID()}${ext}`;
             const dstPath = join(mediaDir, mediaName);
             await copyFile(item.tempPath, dstPath);
             committedFiles.push({ mediaName, dstPath });
-            const buf = await readFile(dstPath);
-            const sha256 = item.sha256 || createHash('sha256').update(buf).digest('hex');
+            const sha256 = item.sha256 || createHash('sha256').update(await readFile(dstPath)).digest('hex');
             let duration = null;
             if (isVideo) {
               duration = Number.isFinite(item.duration) && item.duration > 0 ? item.duration : null;
@@ -963,15 +963,15 @@ export function createMuseChat(storageRoot, {
                 duration = await readVideoDuration(dstPath, mime);
               }
               deliveredVideos += videoQuotaUnits(duration);
-            } else {
+            } else if (!isFile) {
               deliveredImages++;
             }
             deliveredAttachments.push({
               id: mediaName,
               url: `/api/muse-chat/media/${mediaName}`,
-              type: isVideo ? 'video' : 'image',
+              type: isFile ? 'document' : isVideo ? 'video' : 'image',
               mime: mime || EXT_TO_MIME[ext.toLowerCase()] || (isVideo ? 'video/mp4' : 'image/png'),
-              name: String(item.name || `muse-${isVideo ? 'video' : 'image'}${ext}`).slice(0, 180),
+              name: isFile ? referenceFileName(item.name) : String(item.name || `muse-${isVideo ? 'video' : 'image'}${ext}`).slice(0, 180),
               size: info.size,
               duration,
               width: item.width ?? null,
@@ -1007,7 +1007,7 @@ export function createMuseChat(storageRoot, {
               if (deliveredImages || deliveredVideos || hiddenImages || hiddenVideos) {
                 msg.pendingQuotaDate = quotaSnap.acceptedDate;
               }
-              msg.error = null;
+              msg.error = result.missing ? `有 ${result.missing} 个 Muse 附件未能读取，已保留其余回复。` : null;
               msg.updatedAt = now();
             }
             t.version = (t.version || 1) + 1;
@@ -1080,6 +1080,7 @@ export function createMuseChat(storageRoot, {
         if (!msg) throw httpError(404, '对话消息不存在。');
         const att = (msg.attachments || []).find(a => a.id === attachmentId);
         if (!att) throw httpError(404, '对话附件不存在。');
+        if (att.type !== 'image' && att.type !== 'video') throw httpError(415, '仅支持将图片或视频存入生成记录。');
 
         if (att.savedGenerationId) {
           const existing = await generations.get(att.savedGenerationId);

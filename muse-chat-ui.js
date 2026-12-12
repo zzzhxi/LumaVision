@@ -13,7 +13,7 @@ const STAGE_LABELS = {
   preparing: '准备浏览器与登录态…',
   sending: '正在向 Muse 发送内容…',
   waiting: 'Muse 正在生成回复…',
-  downloading: '正在保存生成媒体…',
+  downloading: '正在保存回复附件…',
   completed: '已完成',
   failed: '生成失败',
   cancelled: '已停止'
@@ -569,9 +569,10 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       docLink.className = 'mc-doc-chip';
       docLink.href = url;
       docLink.download = att.name || '附件';
-      docLink.innerHTML = mcIcon('file');
+      docLink.innerHTML = mcIcon(isAssistant ? 'download' : 'file');
       const nameSpan = document.createElement('span');
-      nameSpan.textContent = `${att.name || '附件'} (${formatBytes(att.size)})`;
+      nameSpan.textContent = `${isAssistant ? '下载 ' : ''}${att.name || '附件'} (${formatBytes(att.size)})`;
+      docLink.title = nameSpan.textContent;
       docLink.append(nameSpan);
       card.append(docLink);
     }
@@ -737,7 +738,9 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           }
           const note = document.createElement('div');
           note.className = 'mc-usage-note';
-          note.textContent = parts.length ? `本轮消耗额度：${parts.join(' · ')}` : '纯文字回复（不扣额度）';
+          const hasFiles = msg.attachments?.some(att => att.type === 'document');
+          note.textContent = parts.length ? `本轮消耗额度：${parts.join(' · ')}`
+            : hasFiles ? '文件下载不扣图片或视频额度' : '纯文字回复（不扣额度）';
           bubble.append(note);
 
           const hiddenParts = [];

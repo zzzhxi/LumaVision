@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../server.mjs';
 import { createMuseChat } from '../muse-chat.mjs';
 import { MuseAuthError } from '../muse-accounts.mjs';
-import { MuseCancelledError, MuseQuotaExhaustedError, attachMuseReferences, filterNewAttachments, museSideThreadUrl, parseMp4Duration, validateAttachment, waitForMuseReply } from '../muse-engine.mjs';
+import { MuseCancelledError, MuseQuotaExhaustedError, attachMuseReferences, extractMuseReplyMedia, filterNewAttachments, museSideThreadUrl, parseMp4Duration, validateAttachment, waitForMuseReply } from '../muse-engine.mjs';
 import { HttpError } from '../storage.mjs';
 
 const parent = resolve('test-results');
@@ -463,13 +463,274 @@ test('terminal polling waits for the account outcome and releases the next Muse 
   }
 });
 
+test('Muse downloads only this turn’s file cards, including ZIP, menu and direct downloads', {
+  timeout: 30_000, skip: skipBrowser
+}, async t => {
+  const root = await mkdtemp(join(parent, 'muse-files-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await withBrowser(root, 'http://127.0.0.1', 'luma_session=test', async page => {
+    await page.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: root });
+    await page.js(`(() => {
+      document.body.innerHTML = '<main><div class="hatch-chat-groupable-bubble chat-user-bubble">new</div></main>';
+      const main = document.querySelector('main');
+      const add = (key, name, content) => {
+        const box = document.createElement('div');
+        box.dataset.testid = 'hatch-chat-attachment-presentation-file';
+        const card = document.createElement('span');
+        card.dataset.testid = 'hatch-chat-file-card-' + key;
+        card.innerHTML = '<img alt="icon">下载文件';
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(new Blob([content]));
+        link.download = name;
+        box.append(key === 'direct' ? link : card);
+        main.append(box);
+        card.onclick = () => {
+          const editor = document.createElement('div');
+          editor.dataset.testid = 'hatch-file-editor';
+          const button = (type, fn) => {
+            const b = document.createElement('button');
+            b.dataset.testid = 'hatch-file-editor-' + type;
+            b.textContent = type;
+            b.onclick = fn;
+            editor.append(b);
+          };
+          button('close', () => editor.remove());
+          button('delete', () => { document.body.dataset.deleted = 'true'; });
+          if (key === 'menu') button('more-actions', () => button('download', () => link.click()));
+          else button('unsupported-download', () => link.click());
+          main.append(editor);
+        };
+        return box;
+      };
+      add('old', 'old.zip', 'old').dataset.lumaBaseline = '1';
+      add('user', 'sent.pdf', 'sent').className = 'chat-user-bubble';
+      const archive = add('${Buffer.from('/temp/有声版.zip').toString('hex')}', 'download', 'PK\\x03\\x04zip');
+      const card = archive.firstElementChild;
+      archive.textContent = '有声版 ZIP';
+      setTimeout(() => archive.replaceChildren(card), 700);
+      add('menu', '记录.csv', 'a,b');
+      add('direct', '记录.csv', 'c,d');
+      add('video', '演示.mp4', '1234ftypisom');
+    })()`);
+    const reply = await waitForMuseReply(page, {
+      baseUserCount: 0, baseAgentCount: 0, baselineSrcs: new Set(), timeoutMs: 6500
+    });
+    assert.equal(reply.lastText, '');
+    assert.equal(reply.finalAtts.length, 4);
+    const cards = [...reply.finalAtts];
+    cards.splice(1, 0, { fileCard: 'removed' });
+    const { media, missing } = await extractMuseReplyMedia(page, cards, root, { signal: AbortSignal.timeout(18000) });
+    assert.equal(missing, 1);
+    assert.deepEqual(media.map(m => m.name), ['有声版.zip', '记录.csv', '记录.csv', '演示.mp4']);
+    assert.deepEqual(await Promise.all(media.map(m => readFile(m.tempPath, 'utf8'))), ['PK\x03\x04zip', 'a,b', 'c,d', '1234ftypisom']);
+    assert.deepEqual(media.map(m => m.type), ['document', 'document', 'document', 'video']);
+    assert.equal(media.at(-1).mime, 'video/mp4');
+    for (const item of media) {
+      assert.equal(item.sha256, createHash('sha256').update(await readFile(item.tempPath)).digest('hex'));
+    }
+    assert.equal(await page.js('!!document.querySelector("[data-testid=hatch-file-editor]") || !!document.body.dataset.deleted'), false);
+  });
+});
+
+test('Muse file replies use the owner download route after restart without changing media quotas', async t => {
+  const bytes = Buffer.from('PK\x03\x04fixture');
+  const env = await setup(t, { async runTurn() {
+    const tempPath = join(env.root, 'result.zip');
+    await writeFile(tempPath, bytes);
+    return { text: '已打包', media: [{ type: 'document', tempPath, name: '../有声版.zip', mime: 'application/zip' }] };
+  } });
+  const chat = env.app.museChat;
+  const user = env.users.member;
+  await chat.saveConfig({ enabled: true });
+  await chat.accounts.importAccounts({ mode: 'batch', batchText: 'A | hatch_sess=fixture-a' });
+  const thread = await chat.createThread(user);
+  await chat.sendMessage(user, thread.id, { text: 'ZIP' });
+  await waitTurnIdle(env, thread.id);
+  await env.restart();
+  const saved = await env.app.museChat.getThread(user, thread.id);
+  const msg = saved.thread.messages.at(-1);
+  const att = msg.attachments[0];
+  assert.equal(att.name, '有声版.zip');
+  assert.equal(att.type, 'document');
+  assert.equal(saved.quota.image.used, 0);
+  assert.equal(saved.quota.video.used, 0);
+  assert.equal(env.app.museChat.listGeneratedMedia('', 1).total, 0);
+  const response = await fetch(env.base() + att.url, { headers: { cookie: env.cookies.member, range: 'bytes=0-3' } });
+  assert.equal(response.status, 206);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes.subarray(0, 4));
+  assert.equal(response.headers.get('content-type'), 'application/octet-stream');
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(decodeURIComponent(response.headers.get('content-disposition').split("filename*=UTF-8''")[1]), att.name);
+  assert.equal((await env.http(att.url, { actor: 'other' })).status, 404);
+  await assert.rejects(env.app.museChat.saveAttachmentToGeneration(user, thread.id, {
+    messageId: msg.id, attachmentId: att.id
+  }), err => err.status === 415);
+});
+
+test('Muse reply download works at desktop and mobile widths in Chromium', {
+  timeout: 20_000, skip: skipBrowser
+}, async t => {
+  const env = await setup(t, { async runTurn() {
+    const tempPath = join(env.root, 'sample.bin');
+    await writeFile(tempPath, 'first,second\n1,2');
+    return { media: [{ type: 'document', tempPath, name: '测试数据.csv' }] };
+  } });
+  const chat = env.app.museChat;
+  await chat.saveConfig({ enabled: true });
+  await chat.accounts.importAccounts({ mode: 'batch', batchText: 'A | hatch_sess=fixture-a' });
+  const thread = await chat.createThread(env.users.member);
+  await chat.sendMessage(env.users.member, thread.id, { text: 'csv' });
+  await waitTurnIdle(env, thread.id);
+  await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
+    await page.send('Page.navigate', { url: env.base() + '/#muse-chat/' + thread.id });
+    await until(() => page.js('!!document.querySelector(".is-assistant a[download]")').catch(() => false), 'download missing');
+    for (const width of [1280, 390]) {
+      const folder = join(env.root, 'download-' + width);
+      await mkdir(folder);
+      await page.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: folder });
+      await page.send('Emulation.setDeviceMetricsOverride', { width, height: 850, deviceScaleFactor: 1, mobile: width < 500 });
+      const state = await page.js(`(() => {
+        const link = document.querySelector('.is-assistant a[download]');
+        link.click();
+        return [link.download, link.innerText.includes('下载'), document.documentElement.scrollWidth <= innerWidth,
+          document.querySelector('.is-assistant .mc-usage-note').innerText];
+      })()`);
+      assert.deepEqual(state, ['测试数据.csv', true, true, '文件下载不扣图片或视频额度']);
+      const body = await until(() => readFile(join(folder, '测试数据.csv'), 'utf8').catch(() => null), 'file was not saved');
+      assert.equal(body, 'first,second\n1,2');
+    }
+  });
+});
+
+test('Muse reply ignores status panel tasks and saves each video behind a poster in Chromium', {
+  timeout: 25_000,
+  skip: skipBrowser
+}, async t => {
+  const root = await mkdtemp(join(parent, 'muse-preview-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await withBrowser(root, 'http://127.0.0.1', 'luma_session=test', async page => {
+    await page.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: root });
+    const bytes = await readFile(WEBM_URL);
+    await page.js(`(() => {
+      document.body.innerHTML = '<div data-hatch-status-panel-card><button aria-label="Stop task"></button></div>'
+        + '<main><div class="hatch-chat-groupable-bubble chat-user-bubble" data-luma-baseline="1">old</div>'
+        + '<div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-luma-baseline="1">旧回复</div>'
+        + '<div data-testid="hatch-chat-attachment-presentation-video"><div data-hatch-video-wrapper="true"><img src="blob:old"></div></div>'
+        + '<div class="hatch-chat-groupable-bubble chat-user-bubble">user</div>'
+        + '<div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">预览</div>'
+        + '<div data-testid="hatch-chat-attachment-presentation-video"></div>'
+        + '<div data-testid="hatch-chat-attachment-presentation-file"><img src="data:image/png;base64,${PNG_BYTES.toString('base64')}">打包.zip</div>'
+        + '<div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">完成</div>'
+        + '<form><textarea></textarea><button hidden aria-label="Stop"></button></form></main>';
+      const bytes = Uint8Array.from(atob('${bytes.toString('base64')}'), c => c.charCodeAt(0));
+      for (let i = 0; i < 2; i++) {
+        const card = document.createElement('div');
+        card.setAttribute('role', 'button');
+        card.dataset.hatchVideoWrapper = 'true';
+        card.dataset.hatchVideoReady = 'false';
+        card.dataset.hatchThreadMedia = 'video';
+        const img = document.createElement('img');
+        img.src = URL.createObjectURL(new Blob([Uint8Array.from(atob('${PNG_BYTES.toString('base64')}'), c => c.charCodeAt(0))], { type: 'image/png' }));
+        card.dataset.hatchVideoPoster = img.src;
+        card.append(img);
+        card.onclick = () => {
+          const dlg = document.createElement('dialog');
+          const video = document.createElement('video');
+          video.src = URL.createObjectURL(new Blob([bytes, new Uint8Array([i])], { type: 'video/webm' }));
+          dlg.setAttribute('role', 'dialog');
+          dlg.append(video);
+          if (i === 1) {
+            const original = video.src;
+            video.src = img.src;
+            const cards = ['View neighbor.mp4', 'View target.mp4'].map((label, index) => {
+              const b = document.createElement('button');
+              b.ariaLabel = label;
+              b.ariaCurrent = String(index === 1);
+              b.onclick = () => {
+                for (const item of cards) item.ariaCurrent = String(item === b);
+                video.src = index ? original : URL.createObjectURL(new Blob([bytes], { type: 'video/webm' }));
+              };
+              dlg.append(b);
+              return b;
+            });
+          }
+          document.body.append(dlg);
+          dlg.showModal();
+          dlg.onkeydown = e => {
+            if (e.key === 'Escape') {
+              URL.revokeObjectURL(video.src);
+              dlg.remove();
+            }
+          };
+        };
+        document.querySelectorAll('[data-testid$="-video"]')[1].append(card);
+      }
+    })()`);
+    const reply = await waitForMuseReply(page, {
+      // One earlier exchange has already scrolled out of the DOM.
+      baseUserCount: 2, baseAgentCount: 2, baselineSrcs: new Set(), timeoutMs: 6000
+    });
+    assert.equal(reply.lastText, '预览\n\n【Muse 文件：打包.zip，未找到下载入口】\n\n完成');
+    assert.equal(reply.finalAtts.length, 2);
+    const { media, missing } = await extractMuseReplyMedia(page, reply.finalAtts, root);
+    assert.equal(missing, 0);
+    assert.equal(media.length, 2);
+    for (const [i, item] of media.entries()) {
+      assert.equal(item.mime, 'video/webm');
+      assert.ok(item.duration > 0);
+      assert.deepEqual(await readFile(item.tempPath), Buffer.concat([bytes, Buffer.from([i])]));
+    }
+    assert.equal(await page.js('document.querySelectorAll("dialog").length'), 0);
+    await page.js(`document.querySelector('form button').hidden = false;
+      document.querySelector('form button').onclick = e => { e.preventDefault(); window.cancelled = 'reply'; };
+      document.querySelector('[aria-label="Stop task"]').onclick = () => { window.cancelled = 'task'; };`);
+    const options = { baseUserCount: 2, baseAgentCount: 2, baselineSrcs: new Set(), timeoutMs: 3500 };
+    await assert.rejects(waitForMuseReply(page, options), /等待 Muse 完整回复超时/);
+    await assert.rejects(waitForMuseReply(page, { ...options, signal: AbortSignal.abort() }), MuseCancelledError);
+    assert.equal(await page.js('window.cancelled'), 'reply');
+  });
+});
+
+test('Muse reply keeps delivered video and charges only its duration when another preview expires', async t => {
+  const bytes = buildMp4DurationFixture(14);
+  const env = await setup(t, { async runTurn() {
+    const downloadDir = await mkdtemp(join(parent, 'muse-partial-'));
+    const page = { async js() { return false; } };
+    const expired = { previewVideo: true, previewIndex: 1, src: 'blob:expired' };
+    const result = await extractMuseReplyMedia(page, [expired], downloadDir);
+    const tempPath = join(downloadDir, 'clip.mp4');
+    await writeFile(tempPath, bytes);
+    result.media.push({ tempPath, mime: 'video/mp4' });
+    return { ...result, text: '两段成片', downloadDir };
+  } });
+  const chat = env.app.museChat;
+  const user = env.users.member;
+  await chat.saveConfig({ enabled: true });
+  await chat.accounts.importAccounts({ mode: 'batch', batchText: 'A | hatch_sess=fixture-a' });
+  const thread = await chat.createThread(user);
+  await chat.sendMessage(user, thread.id, { text: 'fixture' });
+  const { thread: saved, quota } = await waitTurnIdle(env, thread.id);
+  const reply = saved.messages.at(-1);
+  assert.equal(reply.text, '两段成片');
+  assert.equal(reply.stage, 'completed');
+  assert.match(reply.error, /1 个 Muse 附件未能读取/);
+  assert.equal(reply.attachments.length, 1);
+  assert.equal(quota.image.used, 0);
+  assert.equal(quota.video.used, 2);
+  const url = reply.attachments[0].url;
+  const range = await fetch(env.base() + url, { headers: { cookie: env.cookies.member, range: 'bytes=0-15' } });
+  assert.equal(range.status, 206);
+  assert.deepEqual(Buffer.from(await range.arrayBuffer()), bytes.subarray(0, 16));
+  assert.equal((await env.http(url, { actor: 'other' })).status, 404);
+});
+
 test('Muse reply timeout retains partial text while an upstream video is still pending', async () => {
   const text = 'The video is still rendering.';
   const video = { tid: 'hatch-chat-attachment-presentation-video', src: 'blob:placeholder' };
   let pending = true;
   const page = {
     async js(source) {
-      if (source.startsWith('(function(baseAgentCount)')) {
+      if (source.startsWith('(function(baseAgentCount,')) {
         return JSON.stringify({ totalBubbles: 1, text, hasStop: false });
       }
       if (source.startsWith('(function(baseUserCount)')) return JSON.stringify(pending ? [video] : []);
