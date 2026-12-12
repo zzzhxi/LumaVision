@@ -11,7 +11,7 @@ import { createGenerationService } from './generation-service.mjs';
 import { createVideoGeneration } from './video-generation.mjs';
 import { createApiAccess } from './api-access.mjs';
 import { createGenerationScheduler } from './generation-scheduler.mjs';
-import { createGenerationSources } from './generation-sources.mjs';
+import { createGenerationSources, maxReferenceLimit } from './generation-sources.mjs';
 import { createMuseChat } from './muse-chat.mjs';
 import { serveMuseChat } from './muse-chat-routes.mjs';
 import { queryWorks, workCard } from './work-query.mjs';
@@ -155,7 +155,7 @@ async function serveFile(req,res,file,size,mtimeMs,{cacheInMemory=false,mime:exp
   if(req.method==='HEAD'||!size){res.end();return;}
   const stream=createReadStream(file,{start,end});stream.on('error',()=>res.destroy());res.on('close',()=>stream.destroy());stream.pipe(res);
 }
-export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,sendAuthCode,ffmpeg,generationFetch,generationTimeoutMs,imagePollMs,videoFetch,videoPollMs,videoWaitMs,museChatDriver,museSessionFetch,captchaFactory,registrationEmailDomains}={}){
+export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,sendAuthCode,ffmpeg,generationFetch,generationTimeoutMs,imagePollMs,videoFetch,videoPollMs,videoWaitMs,museChatDriver,museSessionFetch,captchaFactory,authClock,registrationEmailDomains}={}){
   let publicSite;
   if(publicOrigin!==undefined&&URL.canParse(publicOrigin))publicSite=new URL(publicOrigin);
   if(publicOrigin!==undefined&&(!publicSite||publicSite.protocol!=='https:'||
@@ -174,7 +174,7 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
   const store=createStore(storageRoot);
   const auth=createAuthStore(storageRoot,{
     sendCode:sendAuthCode??(input=>sendConfiguredAuthCode(input,mailOptions)),
-    captchaFactory,registrationEmailDomains,seedFirstAdmin:!publicSite
+    captchaFactory,clock:authClock,registrationEmailDomains,seedFirstAdmin:!publicSite
   });
   const generations=createGenerationStore(storageRoot);
   const isActiveUser=async id=>{const user=await auth.userById(id);return user&&!user.disabledAt&&!user.deletedAt?user:null;};
@@ -199,15 +199,15 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
   async function withAuthors(works){
     const profiles=await auth.profilesByIds([...new Set(works.map(work=>work.authorId).filter(Boolean))]);
     const enabled=await derivatives.ready;
-    return works.map(work=>{
+    return works.map(({historyMediaIds,approvedMediaIds,privateMediaIds,draftMediaIds,...work})=>{
       const profile=profiles.get(work.authorId)||null;
       return {...work,author:profile?.deleted?'已注销用户':work.author,media:work.media.map(media=>({...media,...(enabled?{thumbnailUrl:`/thumbnails/${media.id}/640.jpg`,thumbnailSmall:`/thumbnails/${media.id}/320.jpg`,thumbnailLarge:`/thumbnails/${media.id}/1280.jpg`}:{})})),authorProfile:profile};
     });
   }
-  async function listResponse(req,works,extra={}){
+  async function listResponse(req,works,extra={},collectionIds){
     const params=new URL(req.url,'http://localhost').searchParams;
-    if(!params.has('limit')&&!params.has('cursor')&&!params.has('cards'))return {works:await withAuthors(works),...extra};
-    const result=queryWorks(works,params);
+    if(!collectionIds&&!params.has('limit')&&!params.has('cursor')&&!params.has('cards'))return {works:await withAuthors(works),...extra};
+    const result=queryWorks(works,params,collectionIds);
     return {...result,works:await withAuthors(result.works.map(workCard)),...extra};
   }
   const requireUser=async req=>{
@@ -267,23 +267,36 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
         sameOrigin(req);const actor=await requireAdmin(req);json(res,200,await scheduler.save(await readJson(req),actor.id,id=>auth.assertActiveAdmin(id)));return;
       }
       if(path==='/api/admin/access'&&req.method==='GET'){
-        await requireAdmin(req);json(res,200,{pending:await access.pending()});return;
+        await requireAdmin(req);
+        const pending=(await access.pending()).map(job=>generationService.canReconcile(job.jobId)?{...job,canReconcile:true}:job);
+        json(res,200,{pending});return;
+      }
+      if(path==='/api/admin/access/reconcile-image'&&req.method==='POST'){
+        sameOrigin(req);
+        const actor=await requireAdmin(req),{jobId,userId,note,confirmed}=await readJson(req);
+        assert(typeof jobId==='string'&&/^generation-[0-9a-f-]{36}$/.test(jobId)&&typeof userId==='string'&&/^user-[0-9a-f-]{36}$/.test(userId),'任务编号不正确。');
+        assert(confirmed===true&&typeof note==='string'&&note.trim()&&note.length<=200,'请确认任务已结束，并填写 200 字以内的核对依据。');
+        const result=await auth.withAuthLock(async()=>{
+          await auth.assertActiveAdmin(actor.id);
+          return generationService.reconcile(jobId,userId,actor.id,note.trim());
+        });
+        json(res,200,result);return;
       }
       if(path==='/api/admin/access/release'&&req.method==='POST'){
         sameOrigin(req);const actor=await requireAdmin(req);const input=await readJson(req);
-        await auth.assertActiveAdmin(actor.id);
         assert(/^user-[0-9a-f-]{36}$/.test(input.userId||'')&&typeof input.jobId==='string','待对账任务不正确。');
         json(res,200,await auth.withAuthLock(async()=>{
+          await auth.assertActiveAdmin(actor.id);
           const job=await access.lookupJob(input.userId,input.jobId);
           assert(job&&job.status==='pending','待对账任务不存在。',404);
           if(job.kind==='video'){
             const saved=await readFile(join(storageRoot,'video-jobs',job.jobId+'.json'),'utf8').then(text=>JSON.parse(text),error=>{if(error.code==='ENOENT')return null;throw error;});
-            assert(!saved||saved.status==='failed'||saved.status==='submission_unknown'||saved.status==='deleted','任务仍在处理中，不能释放预占。',409);
+            assert(['failed','submission_unknown','deleted'].includes(saved?.status),'任务仍在处理中，不能释放预占。',409);
           }else{
             const ordinary=await readFile(join(storageRoot,'image-jobs',job.jobId+'.json'),'utf8').then(()=>true,error=>{if(error.code==='ENOENT')return false;throw error;});
             assert(!ordinary,'普通生图结果待确认，请先核对生成记录，不能直接释放预占。',409);
             const task=await readFile(join(storageRoot,'image-tasks',job.jobId+'.json'),'utf8').then(text=>JSON.parse(text),error=>{if(error.code==='ENOENT')return null;throw error;});
-            assert(!task||task.status==='failed'||task.status==='completed','生图任务仍在处理中或结果待确认，不能释放预占。',409);
+            assert(task?.status==='failed'&&!(await generations.get(job.jobId)),'生图任务仍在处理中或结果待确认，不能释放预占。',409);
           }
           return access.release(input.userId,job.kind,input.jobId);
         }));return;
@@ -367,7 +380,7 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
         activeUploads++;uploadBytes+=reserved;
         let upload;
         try{
-          upload=await readMultipart(req,{maxBytes:maximum});
+          upload=await readMultipart(req,{maxBytes:maximum,maxFiles:maxReferenceLimit});
           const user=await requireUser(req);
           const job=await videos.submit(upload.metadata,upload.files,user);
           json(res,202,{job});return;
@@ -405,7 +418,7 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
         activeUploads++;uploadBytes+=reserved;
         let upload,released=false;
         try{
-          upload=await readMultipart(req);
+          upload=await readMultipart(req,{maxFiles:maxReferenceLimit});
           activeUploads--;uploadBytes-=reserved;released=true;
           const result=await generationService.generate(upload.metadata,upload.files,user);
           json(res,result.job?202:200,result);return;
@@ -462,19 +475,22 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
       }
       if(path==='/api/auth/register'&&req.method==='POST'){
         sameOrigin(req);const input=await readJson(req);
-        const user=await auth.register(input);
+        const {email,code,challengeId,password,captchaId,captcha}=input;
+        const user=await auth.register({email,code,challengeId,password,captchaId,captcha});
         const {token}=await auth.createSession(user.id);
         res.setHeader('Set-Cookie',sessionCookie(token,SESSION_TTL/1000));
         json(res,200,{user:auth.publicUser(user)});return;
       }
       if(path==='/api/auth/password/reset'&&req.method==='POST'){
         sameOrigin(req);const input=await readJson(req);
-        await auth.resetPassword(input);
+        const {email,code,challengeId,password}=input;
+        await auth.resetPassword({email,code,challengeId,password});
         json(res,200,{ok:true});return;
       }
       if(path==='/api/user/password'&&req.method==='POST'){
         sameOrigin(req);const user=await requireUser(req);
-        const updated=await auth.changePassword(user.id,await readJson(req));
+        const {code,challengeId,password}=await readJson(req);
+        const updated=await auth.changePassword(user.id,{code,challengeId,password});
         json(res,200,{ok:true,user:auth.publicUser(updated)});return;
       }
       if(path==='/api/user/onboarding'&&req.method==='PATCH'){
@@ -515,12 +531,10 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
       const generationRecord=/^\/api\/generations\/(generation-[0-9a-f-]{36})$/.exec(path);
       if(generationRecord&&req.method==='DELETE'){
         sameOrigin(req);const user=await requireUser(req);
-        const record=await generations.get(generationRecord[1]);
-        assert(record&&record.authorId===user.id,'生成记录不存在。',404);
-        // 投稿作品以生成记录作为来源凭证，必须先移除对应作品再删除记录。
-        const submitted=(await store.listByAuthor(user.id)).some(work=>work.generationId===record.id);
-        assert(!submitted,'这条生成记录已用于投稿，请先在「我的作品」中下架并删除对应作品。',409);
-        const removed=await generations.remove(record.id,user.id);
+        const removed=await generations.remove(generationRecord[1],user.id,async record=>{
+          const submitted=(await store.listByAuthor(user.id)).some(work=>work.generationId===record.id);
+          assert(!submitted,'这条生成记录已用于投稿，请先在「我的作品」中下架并删除对应作品。',409);
+        });
         await Promise.all(removed.media.map(media=>derivatives.remove(media.id)));
         json(res,200,{deleted:removed.id});return;
       }
@@ -558,6 +572,12 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
         json(res,200,{user:auth.publicUser(user)});return;
       }
       // ---- 作品 ----
+      if(path==='/api/works/collections'&&req.method==='POST'){
+        sameOrigin(req);
+        const {ids}=await readJson(req,2*1024**2);
+        assert(Array.isArray(ids)&&ids.every(id=>typeof id==='string'&&/^work-[0-9a-f-]{36}$/.test(id)),'收藏作品编号不正确。');
+        json(res,200,await listResponse(req,await store.list(),{limits},ids));return;
+      }
       if(path==='/api/works'&&req.method==='GET'){json(res,200,await listResponse(req,await store.list(),{limits}));return;}
       const detail=/^\/api\/works\/(work-[0-9a-f-]{36})$/.exec(path);
       if(detail&&req.method==='GET'){
@@ -585,29 +605,32 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
         if(existing?.authorId&&existing.authorId!==user.id&&user.role!=='admin')throw new HttpError(403,'只能修改自己发布的作品。');
         // 新发布需要创作者身份（编辑已有作品仅要求作者本人）。
         if((!existing||existing.status==='draft')&&(user.creatorStatus||'none')!=='approved'&&user.role!=='admin')throw new HttpError(403,'发布作品需要创作者身份，请在个人资料页申请认证。');
-        let generation=null;
+        const saveWork=generation=>store.save(metadata,files,{id:user.id,nickname:user.nickname,generation});
+        let work;
         if(metadata?.generationId){
-          const record=await generations.get(metadata.generationId);
-          assert(record&&record.authorId===user.id,'只能投稿本人在创作台生成的结果。',403);
-          assert(!existing||existing.generationId===record.id,'已有作品不能改为其他生成结果。',409);
-          const indexes=[],usedOutputs=new Set();
-          assert(Array.isArray(metadata.media),'附件信息不正确。');
-          for(const item of metadata.media){
-            const output=record.media.find(media=>media.id===item?.existing);
-            if(!output)continue;
-            assert(!usedOutputs.has(output.id),'生成结果不能重复投稿到同一作品。');usedOutputs.add(output.id);
-            const index=files.length;files.push(await generations.outputFile(output));indexes.push(index);
-            item.file=index;delete item.existing;
-          }
-          assert(indexes.length>0||existing?.generationMediaIds?.some(id=>metadata.media.some(item=>item?.existing===id)),'投稿需要保留创作台生成的结果。');
-          if(record.type==='video')metadata.model=record.model;
-          generation={id:record.id,indexes,modelId:record.modelId};
+          work=await generations.withRecord(metadata.generationId,async record=>{
+            assert(record&&record.authorId===user.id,'只能投稿本人在创作台生成的结果。',403);
+            assert(!existing||existing.generationId===record.id,'已有作品不能改为其他生成结果。',409);
+            const indexes=[],usedOutputs=new Set();
+            assert(Array.isArray(metadata.media),'附件信息不正确。');
+            for(const item of metadata.media){
+              const output=record.media.find(media=>media.id===item?.existing);
+              if(!output)continue;
+              assert(!usedOutputs.has(output.id),'生成结果不能重复投稿到同一作品。');usedOutputs.add(output.id);
+              const index=files.length;files.push(await generations.outputFile(output));indexes.push(index);
+              item.file=index;delete item.existing;
+            }
+            assert(indexes.length>0||existing?.generationMediaIds?.some(id=>metadata.media.some(item=>item?.existing===id)),'投稿需要保留创作台生成的结果。');
+            if(record.type==='video')metadata.model=record.model;
+            return saveWork({id:record.id,indexes,modelId:record.modelId});
+          });
         }else if(existing?.generationId&&Array.isArray(metadata?.media)&&
           existing.generationMediaIds?.some(id=>metadata.media.some(item=>item?.existing===id))){
           const record=await generations.get(existing.generationId);
           if(record?.type==='video')metadata.model=record.model;
         }
-        const work=await store.save(metadata,files,{id:user.id,nickname:user.nickname,generation});json(res,200,{work:(await withAuthors([work]))[0]});return;
+        if(!work)work=await saveWork(null);
+        json(res,200,{work:(await withAuthors([work]))[0]});return;
         }finally{activeUploads--;uploadBytes-=reserved;await upload?.cleanup();}
       }
       const withdrawAction=/^\/api\/works\/(work-[0-9a-f-]{36})\/withdraw$/.exec(path);
@@ -619,10 +642,17 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
       }
       const workAction=/^\/api\/works\/(work-[0-9a-f-]{36})(\/restore)?$/.exec(path);
       if(workAction&&((!workAction[2]&&req.method==='DELETE')||(workAction[2]&&req.method==='POST'))){
-        sameOrigin(req);const {user,authorDeleted}=await requireWorkOwner(req,workAction[1]);
+        sameOrigin(req);const {user,work,authorDeleted}=await requireWorkOwner(req,workAction[1]);
         let input;try{input=JSON.parse((await body(req,1024)).toString());}catch(error){if(error instanceof HttpError)throw error;throw new HttpError(400,'请求格式不正确。');}
         if(!input||typeof input!=='object'||Array.isArray(input))throw new HttpError(400,'请求格式不正确。');
-        json(res,200,{work:(await withAuthors([await store.setDeleted(workAction[1],!workAction[2],input.revision,user.id,{allowDeletedAuthor:user.role==='admin'&&authorDeleted})]))[0]});return;
+        const change=()=>store.setDeleted(work.id,!workAction[2],input.revision,user.id,{allowDeletedAuthor:user.role==='admin'&&authorDeleted});
+        const updated=workAction[2]&&work.generationId
+          ? await generations.withRecord(work.generationId,record=>{
+            assert(record&&record.authorId===work.authorId,'原生成记录已删除，无法恢复该投稿。',409);
+            return change();
+          })
+          : await change();
+        json(res,200,{work:(await withAuthors([updated]))[0]});return;
       }
       if(!['GET','HEAD'].includes(req.method))throw new HttpError(405,'不支持此请求方式。');
       const generatedThumbnail=generatedThumbnailPath.exec(path);
@@ -673,7 +703,7 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
   server.requestTimeout=300000;
   server.on('listening',()=>{videos.start();void generationService.start();museChat.start();});
   server.on('close',()=>{void museChat.close();generationService.close();videos.close();store.close();generations.close();derivatives.close();});
-  return {server,store,auth,generations,metrics,museChat};
+  return {server,store,auth,generations,metrics,museChat,access,scheduler};
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
   const publicOrigin=process.env.LUMA_PUBLIC_ORIGIN,storageRoot=process.env.LUMA_STORAGE_ROOT;

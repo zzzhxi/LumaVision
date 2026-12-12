@@ -1,6 +1,7 @@
-import { mkdir, readFile, writeFile, rename, unlink, readdir, copyFile, open } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, unlink, readdir, copyFile, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { renameWithRetry } from './write-lock.mjs';
 import { HttpError, identify, limits } from './storage.mjs';
 import { readBounded, redact, upstreamDetail } from './generation-service.mjs';
 import { maxReferenceLimit, sourceConnection, videoModel } from './generation-sources.mjs';
@@ -16,7 +17,7 @@ async function writeJson(path, value) {
   const temp = path + '.' + randomUUID() + '.tmp';
   try {
     await writeFile(temp, JSON.stringify(value), { flag: 'wx', mode: 0o600 });
-    await rename(temp, path);
+    await renameWithRetry(temp, path);
   } finally { await remove(temp); }
 }
 
@@ -71,24 +72,51 @@ export function createVideoGeneration(storageRoot, generations, { fetchImpl = fe
     await Promise.all(job.references.map((_, index) => remove(refPath(job, index))));
   }
 
-  async function finish(job, status, error = '') {
-    const settleQuota = Boolean(access && job.quotaJobId && status !== 'submission_unknown');
-    await update(job, {
-      status, error, progress: status === 'succeeded' ? 100 : job.progress,
-      ...(settleQuota ? { quotaSettled: false } : {})
+  const cleanupRetry = new Map();
+  function releaseLease(id) {
+    leases.get(id)?.();
+    leases.delete(id);
+  }
+
+  async function settleTerminalQuota(job) {
+    const reserved = await access.lookupJob(job.authorId, job.quotaJobId);
+    if (reserved?.status === 'pending') {
+      await access.settle(job.authorId, 'video', job.quotaJobId, job.status === 'succeeded' ? 1 : 0);
+    }
+  }
+
+  async function cleanupTerminal(job) {
+    if (jobs.get(job.id)?.status === 'deleted') return;
+    const settleQuota = access && job.quotaJobId && job.status !== 'submission_unknown';
+    // 两步互不阻塞，均可重放。只有全部完成后才清除恢复标记。
+    const results = await Promise.allSettled([
+      clearReferences(job),
+      settleQuota ? settleTerminalQuota(job) : undefined
+    ]);
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
+    await update(job, { cleanupPending: false, ...(settleQuota ? { quotaJobId: null, quotaSettled: true } : {}) });
+    cleanupRetry.delete(job.id);
+  }
+
+  function retryCleanup(job) {
+    return serial(() => cleanupTerminal(job)).catch(error => {
+      cleanupRetry.set(job.id, Date.now() + Math.max(250, pollMs));
+      console.error('视频任务清理待重试', job.id, error.code || error.name);
     });
-    await clearReferences(job);
-    if (settleQuota) {
-      const reserved = await access.lookupJob(job.authorId, job.quotaJobId);
-      if (reserved?.status === 'pending') {
-        await access.settle(job.authorId, 'video', job.quotaJobId, status === 'succeeded' ? 1 : 0);
-      }
-      job = await update(jobs.get(job.id), { quotaJobId: null, quotaSettled: true });
-    }
-    if (status !== 'submission_unknown' || access) {
-      leases.get(job.id)?.();
-      leases.delete(job.id);
-    }
+  }
+
+  async function finish(job, status, error = '') {
+    const terminal = {
+      ...job, status, error, progress: status === 'succeeded' ? 100 : job.progress,
+      cleanupPending: true,
+      ...(access && job.quotaJobId && status !== 'submission_unknown' ? { quotaSettled: false } : {})
+    };
+    // 先让终态可以恢复，再释放执行槽。首次结算完成前不向轮询方宣告结束。
+    await writeJson(jobPath(job), terminal);
+    releaseLease(job.id);
+    await retryCleanup(terminal);
+    if (jobs.get(job.id) === job) jobs.set(job.id, terminal);
   }
 
   const ready = (async () => {
@@ -114,13 +142,18 @@ export function createVideoGeneration(storageRoot, generations, { fetchImpl = fe
         }
         continue;
       }
+      if (job.cleanupPending && !active.has(job.status)) {
+        await retryCleanup(job);
+        continue;
+      }
       if (job.status === 'submitting') {
         await finish(job, 'submission_unknown', unknownMessage);
+        continue;
       }
       else if (job.status !== 'accepted' && job.status !== 'deleted') await clearReferences(job);
       if (job.status !== 'deleted' && job.quotaEnforced === true && job.quotaSettled === false) {
         const record = await generations.get(job.generationId);
-        if (record) await finish(job, 'succeeded');
+        if (record) { await finish(job, 'succeeded'); continue; }
         else if (!active.has(job.status) && job.status !== 'submission_unknown') await finish(job, job.status, job.error || '');
         else if (active.has(job.status) && job.status !== 'submitting' && access) {
           const reserved = await access.lookupJob(job.authorId, job.quotaJobId || job.id);
@@ -256,14 +289,22 @@ export function createVideoGeneration(storageRoot, generations, { fetchImpl = fe
 
   async function tick() {
     if (lifetime.signal.aborted) return;
-    for (const job of [...jobs.values()].filter(item => active.has(item.status))) {
+    for (const job of jobs.values()) {
+      if (polling.has(job.id)) continue;
+      if (!active.has(job.status)) {
+        if (job.cleanupPending && !(cleanupRetry.get(job.id) > Date.now())) {
+          polling.set(job.id, true);
+          void retryCleanup(job).finally(() => polling.delete(job.id));
+        }
+        continue;
+      }
       if ((job.status === 'accepted' || ['queued', 'processing', 'saving'].includes(job.status)) && !leases.has(job.id)) {
         if (scheduler) {
           try { leases.set(job.id, scheduler.acquire('video', job.authorId, job.id)); }
           catch { continue; }
         }
       }
-      if ((!scheduler || leases.has(job.id)) && !polling.has(job.id)) {
+      if (!scheduler || leases.has(job.id)) {
         polling.set(job.id, true);
         void advance(job, job.sourceSnapshot).catch(error => {
           if (lifetime.signal.aborted) return;
@@ -386,6 +427,7 @@ export function createVideoGeneration(storageRoot, generations, { fetchImpl = fe
         const deleted = { id, authorId, requestId: job.requestId, status: 'deleted' };
         await writeJson(jobPath(job), deleted);
         jobs.set(id, deleted);
+        cleanupRetry.delete(id);
         return { deleted: id };
       });
     }

@@ -1,9 +1,9 @@
-import { mkdir, readFile, writeFile, rename, unlink, readdir } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, unlink, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
+import { renameWithRetry } from './write-lock.mjs';
 import { HttpError, identify, limits } from './storage.mjs';
-import { imageModel, legacySources, sourceConnection } from './generation-sources.mjs';
+import { imageModel, legacySources, modelKeyLimit, sourceConnection } from './generation-sources.mjs';
 
 const defaultBaseUrl = 'http://127.0.0.1:38650/v1';
 const defaultModelCategory = 'GPT Image';
@@ -66,13 +66,7 @@ async function writePrivate(path, value) {
   const temp = path + '.' + randomUUID() + '.tmp';
   try {
     await writeFile(temp, JSON.stringify(value, null, 2), { flag: 'wx', mode: 0o600 });
-    for (let attempt = 0; ; attempt++) {
-      try { await rename(temp, path); break; }
-      catch (error) {
-        if (!['EPERM', 'EBUSY'].includes(error.code) || attempt === 9) throw error;
-        await delay(10 * (attempt + 1));
-      }
-    }
+    await renameWithRetry(temp, path);
   } finally { await removeFile(temp); }
 }
 
@@ -145,6 +139,7 @@ export function createGenerationService(storageRoot, generations, {
   const running = new Set();
   const writes = new Map();
   let resumeTimer = null;
+  const retryAt = new Map();
 
   const taskPath = id => join(taskDirectory, id + '.json');
   const serialized = operation => {
@@ -186,12 +181,7 @@ export function createGenerationService(storageRoot, generations, {
   }
 
   function drainQueue() {
-    for (const queued of [...jobs.values()]) void resume(queued);
-  }
-
-  function updateJob(job, fields) {
-    Object.assign(job, fields);
-    return persist(job);
+    for (const queued of jobs.values()) schedule(queued);
   }
 
   async function upstream(url, options, key, max, signal) {
@@ -244,44 +234,36 @@ export function createGenerationService(storageRoot, generations, {
     }));
   }
 
-  async function saveRecord(job, files) {
-    const record = await generations.record(job.record, files, job.author);
-    if (access) await settleOnce(job, record.media.length);
-    return record;
-  }
-
   async function settleOnce(job, actual) {
     const reserved = await access.lookupJob(job.author.id, job.id);
     // 只结算仍在预占的任务；已结算或已释放的账本保持原状，避免重复结算冲突。
     if (reserved?.status === 'pending') await access.settle(job.author.id, 'image', job.id, actual);
   }
 
-  async function completeFromRecord(job, record) {
-    if (access) await settleOnce(job, record.media.length);
-    job.status = 'completed';
+  // 交付和结算分开。持久化待结算数量后即使用户删掉原图也不会重新派发或退款。
+  async function finalize(job, outcome = job.outcome) {
+    job.status = 'settling';
+    job.outcome = outcome;
     job.error = null;
     job.references = [];
     await persist(job);
-    releaseLease(job);
-    jobs.delete(job.id);
-    drainQueue();
+    if (access && outcome.actual !== null) await settleOnce(job, outcome.actual);
+    const terminal = { ...job, status: outcome.status, error: outcome.error, outcome: undefined };
+    await persist(terminal);
+    Object.assign(job, terminal);
+    if (job.status === 'completed') jobs.delete(job.id);
   }
 
-  async function finish(job, error = null) {
-    if (error) {
-      job.error = error instanceof HttpError ? jsonError(error) : { message: '无法保存生成图片。', status: 500 };
-      job.status = error.definitive ? 'failed' : 'submission_unknown';
-      if (access && error.definitive) await settleOnce(job, 0);
-      if (job.status === 'failed') job.references = [];
-    } else {
-      job.status = 'completed';
-      job.error = null;
-      job.references = [];
-    }
-    await persist(job);
-    releaseLease(job);
-    if (job.status === 'completed') jobs.delete(job.id);
-    drainQueue();
+  function completeFromRecord(job, record) {
+    return finalize(job, { status: 'completed', actual: record.media.length, error: null });
+  }
+
+  function failTask(job, error) {
+    return finalize(job, {
+      status: error.definitive ? 'failed' : 'submission_unknown',
+      actual: error.definitive ? 0 : null,
+      error: error instanceof HttpError ? jsonError(error) : { message: '无法保存生成图片。', status: 500 }
+    });
   }
 
   async function runOpenAi(job) {
@@ -345,70 +327,58 @@ export function createGenerationService(storageRoot, generations, {
     }
     const upstreamId = data.id || response.headers.get('x-request-id');
     job.record.providerResultId = typeof upstreamId === 'string' && upstreamId.length <= 180 && !upstreamId.includes(snapshot.apiKey) ? upstreamId : null;
-    await saveRecord(job, files);
+    return generations.record(job.record, files, job.author);
   }
 
   async function execute(job) {
-    if (running.has(job.id)) return;
-    running.add(job.id);
-    let dispatched = false;
-    try {
-      const record = await generations.get(job.id);
-      if (record) {
-        await completeFromRecord(job, record);
-        return;
+    if (job.outcome) return finalize(job);
+    const record = await generations.get(job.id);
+    if (record) return completeFromRecord(job, record);
+    if (job.status === 'submitting') {
+      return failTask(job, new HttpError(409, '普通生图提交结果待确认，请先核对生成记录，避免重复生成。'));
+    }
+    if (access) {
+      const reserved = await access.lookupJob(job.author.id, job.id);
+      if (reserved?.status !== 'pending') {
+        const error = new HttpError(409, '预占已结束，请使用新请求重新生成。');
+        error.definitive = true;
+        return failTask(job, error);
       }
-      job.status = 'submitting';
-      await persist(job);
-      await runOpenAi(job);
-      await finish(job);
+    }
+    await persist({ ...job, status: 'submitting' });
+    job.status = 'submitting';
+    let saved;
+    try {
+      saved = await runOpenAi(job);
     } catch (error) {
       if (lifetime.signal.aborted) return;
-      if (!(error instanceof HttpError)) console.error('Image task failed:', job.id, error.stack || error);
-      // 上游已受理或已返回图片后的失败属于明确失败；只有提交阶段结果未知才保持待确认。
-      const settled = Boolean(job.record.providerResultId || error.definitive);
-      if (settled && !error.definitive) error.definitive = true;
-      await finish(job, error);
-    } finally { running.delete(job.id); }
+      // 原图可能已提交，清理或回读出错时先查凭证，绝不把已交付结果按失败结算。
+      const committed = await generations.get(job.id);
+      if (committed) return completeFromRecord(job, committed);
+      if (job.record.providerResultId) error.definitive = true;
+      return failTask(job, error);
+    }
+    return completeFromRecord(job, saved);
   }
 
   function schedule(job) {
-    if (lifetime.signal.aborted || running.has(job.id)) return;
-    if (scheduler && !leases.has(job.id)) {
-      try { leases.set(job.id, scheduler.acquire('image', job.author.id, job.id)); }
-      catch { return; }
-    }
-    void execute(job);
-  }
-
-  async function resume(job) {
-    if (lifetime.signal.aborted || running.has(job.id)) return;
+    if (lifetime.signal.aborted || running.has(job.id) || retryAt.get(job.id) > Date.now()) return;
     if (['completed', 'failed', 'submission_unknown'].includes(job.status)) return;
-    if (job.error && !['queued', 'processing'].includes(job.status)) return;
-    // 先取调度槽位再做任何上游或记录操作，避免多个续传任务同时越过并发上限。
-    if (scheduler && !leases.has(job.id)) {
+    if (scheduler && !job.outcome) {
       try { leases.set(job.id, scheduler.acquire('image', job.author.id, job.id)); }
       catch { return; }
     }
-    try {
-      const record = await generations.get(job.id);
-      if (record) {
-        await completeFromRecord(job, record);
-        return;
-      }
-      if (job.status === 'submitting') {
-        job.error = { message: '普通生图提交结果待确认，请先核对生成记录，避免重复生成。', status: 409 };
-        job.status = 'submission_unknown';
-        await persist(job);
-        releaseLease(job);
-        drainQueue();
-        return;
-      }
-      void execute(job);
-    } catch (error) {
+    running.add(job.id);
+    retryAt.delete(job.id);
+    void execute(job).catch(error => {
+      if (lifetime.signal.aborted) return;
+      retryAt.set(job.id, Date.now() + Math.max(250, pollMs));
+      console.error('生图任务存储待重试', job.id, error.code || error.name);
+    }).finally(() => {
+      running.delete(job.id);
       releaseLease(job);
-      throw error;
-    }
+      drainQueue();
+    });
   }
 
   async function readTask(file) {
@@ -433,11 +403,15 @@ export function createGenerationService(storageRoot, generations, {
       .map(name => join(taskDirectory, name));
     for (const file of files) {
       const job = await readTask(file);
-      if (!job || job.status === 'completed' || job.status === 'failed') continue;
+      if (!job) continue;
+      if (job.status === 'completed' || job.status === 'failed') continue;
+      if (job.outcome) { jobs.set(job.id, job); continue; }
       if (jobs.has(job.id)) continue;
       const record = await generations.get(job.id);
       if (record) {
-        await completeFromRecord(job, record);
+        job.status = 'settling';
+        job.outcome = { status: 'completed', actual: record.media.length, error: null };
+        jobs.set(job.id, job);
         continue;
       }
       if (job.adapter === 'muse' || job.sourceSnapshot?.type === 'muse') {
@@ -467,6 +441,10 @@ export function createGenerationService(storageRoot, generations, {
         continue;
       }
       if (jobs.has(saved.id)) continue;
+      const previous = await readTask(taskPath(saved.id)).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (previous?.reconciliation || previous?.status === 'completed') continue;
       const job = { id: saved.id, status: 'submission_unknown', adapter: 'openai', modelId: saved.modelId || '',
         sourceId: legacySources.image, sourceName: '通用生图', sourceSnapshot: { baseUrl: config.baseUrl, apiKey: config.apiKey, type: 'openai' },
         author: { id: saved.authorId, nickname: saved.author || '' }, record: { id: saved.id, requestId: saved.requestId || '', requestHash: saved.requestHash,
@@ -504,9 +482,9 @@ export function createGenerationService(storageRoot, generations, {
     assert(input && typeof input === 'object', '生成参数不正确。');
     const requestId = input.requestId;
     const id = generationId(author.id, requestId);
-    const modelId = requiredText(input.modelId, 200, '模型 ID');
+    const modelId = requiredText(input.modelId, sources ? modelKeyLimit : 200, '模型 ID');
     const selected = await resolveModel(modelId);
-    const requestedCategory = (input.modelCategory || '').trim();
+    const requestedCategory = typeof input.modelCategory === 'string' ? input.modelCategory.trim() : '';
     assert(input.modelCategory === undefined || typeof input.modelCategory === 'string' && requestedCategory.length <= 30, '模型分类不正确。');
     const title = input.title ? requiredText(input.title, 70, '创作名称') : '未命名创作';
     const prompt = requiredText(input.prompt, 8000, '提示词');
@@ -543,6 +521,7 @@ export function createGenerationService(storageRoot, generations, {
       const persisted = previous || await readTask(taskPath(id)).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
       if (persisted) {
         assert(persisted.record.requestHash === requestHash, '相同请求编号的参数不一致。', 409);
+        assert(persisted.status !== 'completed', '该生成记录已删除，请使用新请求重新生成。', 409);
         if (persisted.error && persisted.status !== 'submitting') {
           // 已结束或待确认的任务不得重放为新的派发，只提示原状态。
           throw new HttpError(409, persisted.status === 'submission_unknown'
@@ -566,7 +545,10 @@ export function createGenerationService(storageRoot, generations, {
           provider: 'OpenAI-compatible', providerResultId: null, requestId, requestHash },
         error: null
       };
-      if (access) await access.reserve(author.id, 'image', input.count, id);
+      if (access) {
+        const reservation = await access.reserve(author.id, 'image', input.count, id, { retryUnsent: true });
+        assert(reservation.status === 'pending', '该请求已结算，请重新生成。', 409);
+      }
       try { await persist(job); }
       catch (error) {
         if (access) await settleOnce(job, 0).catch(() => {});
@@ -580,12 +562,39 @@ export function createGenerationService(storageRoot, generations, {
 
   return {
     ready,
+    canReconcile(id) {
+      return jobs.get(id)?.status === 'submission_unknown' && !running.has(id);
+    },
+    reconcile(id, userId, actorId, note) {
+      return serializedTask(async () => {
+        const job = jobs.get(id) || await readTask(taskPath(id)).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+        assert(job?.author.id === userId, '待对账任务不存在。', 404);
+        if (job.reconciliation && !job.outcome) return job.reconciliation;
+        assert(this.canReconcile(id), '仅可核对提交结果待确认的生图任务。', 409);
+        const reserved = await access.lookupJob(userId, id);
+        assert(reserved?.status === 'pending' && reserved.kind === 'image', '预占已结束。', 409);
+        const record = await generations.get(id);
+        const actual = record?.media.length || 0;
+        job.reconciliation = { actorId, note, actual, confirmedAt: Date.now() };
+        running.add(job.id);
+        try {
+          if (record) await completeFromRecord(job, record);
+          else await finalize(job, { status: 'failed', actual, error: { status: 409, message: '管理员已核实任务结束，未交付图片，已释放预占。' } });
+        } finally {
+          running.delete(job.id);
+          if (job.outcome) schedule(job);
+        }
+        return job.reconciliation;
+      });
+    },
     async start() {
       await ready;
       if (lifetime.signal.aborted) return;
-      resumeTimer = setInterval(() => { for (const job of [...jobs.values()]) void resume(job); }, pollMs);
+      resumeTimer = setInterval(drainQueue, pollMs);
       resumeTimer.unref?.();
-      for (const job of [...jobs.values()]) void resume(job);
+      drainQueue();
     },
     close() { clearInterval(resumeTimer); lifetime.abort(); },
     async settings(admin = false) {
@@ -616,6 +625,10 @@ export function createGenerationService(storageRoot, generations, {
       const id = generationId(author.id, requestId);
       const job = jobs.get(id);
       if (job) return publicJob(job);
+      const task = await readTask(taskPath(id)).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (task?.author.id === author.id && task.status === 'failed') return publicJob(task);
       const generation = await generations.get(id);
       assert(generation?.authorId === author.id, '找不到生图任务。', 404);
       return { generation };

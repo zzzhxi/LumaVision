@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
+import { skipBrowser, withBrowser } from './browser-fixture.mjs';
 import { createApp } from '../server.mjs';
 import { createStore } from '../storage.mjs';
 import { createAuthStore } from '../auth.mjs';
@@ -19,9 +20,9 @@ import { createRecordIndex } from '../record-index.mjs';
 
 const picture=await readFile(new URL('../assets/aurora.jpg',import.meta.url));
 const meta=(extra={})=>({id:'work-'+randomUUID(),revision:0,requestId:randomUUID(),title:'边界测试',prompt:'private prompt',model:'GPT Image',category:'自然风光',ratio:'3:4',type:'image',media:[{file:0}],...extra});
-async function setup(t){
+async function setup(t,options={}){
   const dir=await mkdtemp(join(tmpdir(),'lumavision-improvements-'));
-  const app=await createApp({storageRoot:dir,sendAuthCode:async()=>({delivery:'email'})});
+  const app=await createApp({...options,storageRoot:dir,sendAuthCode:async()=>({delivery:'email'})});
   app.server.listen(0,'127.0.0.1');await once(app.server,'listening');
   t.after(async()=>{await new Promise(resolve=>app.server.close(resolve));await rm(dir,{recursive:true,force:true});});
   const admin=await app.auth.upsertByEmail('admin@test.dev'),author=await app.auth.upsertByEmail('author@test.dev'),other=await app.auth.upsertByEmail('other@test.dev');
@@ -254,4 +255,87 @@ test('static assets send ETag, Last-Modified, Vary and honor 304 revalidation wi
   const assetEtag=asset.headers.get('etag');
   assert.ok(assetEtag);
   assert.equal((await fetch(env.url+'/assets/aurora.jpg',{headers:{'If-None-Match':assetEtag}})).status,304);
+});
+
+test('首次过审前移除的图片始终私有，公开详情不含内部历史清单',async t=>{
+  const env=await setup(t),first=await save(env,meta());
+  const rejected=await env.store.review(first.id,{decision:'reject',note:'请换图',expectedRevision:first.revision});
+  const next=await env.store.save({...rejected,requestId:randomUUID(),media:[]},[],env.author);
+  await env.store.review(first.id,{decision:'approve',expectedRevision:next.revision});
+  const detail=await (await fetch(env.url+'/api/works/'+first.id)).json();
+  assert.equal(detail.work.status,'published');
+  assert.ok(!JSON.stringify(detail).includes(first.media[0].id));
+  for(const options of [{},{method:'HEAD'},{headers:{Range:'bytes=0-10'}}]){
+    assert.equal((await fetch(env.url+first.media[0].url,options)).status,404);
+  }
+  assert.equal((await fetch(env.url+'/thumbnails/'+first.media[0].id+'/640.jpg')).status,404);
+  assert.equal((await fetch(env.url+first.media[0].url,{headers:{cookie:env.cookies[env.author.id]}})).status,200);
+});
+
+test('大收藏列表使用请求体，保持公开过滤、全局排序、游标一致性', async t => {
+  const env=await setup(t);
+  const ids=Array.from({length:550},()=> 'work-'+randomUUID());
+  for(const id of ids.slice(0,3)){
+    const work=await save(env,meta({id}));
+    if(id!==ids[2])await env.store.review(id,{decision:'approve',expectedRevision:work.revision});
+  }
+  const page=(selected,cursor)=>fetch(env.url+'/api/works/collections?limit=1&sort=updated'+(cursor?'&cursor='+cursor:''),{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:selected})
+  });
+  const first=await (await page(ids)).json();
+  assert.equal(first.total,2);
+  assert.equal(first.works[0].id,ids[1]);
+  const second=await (await page(ids,first.nextCursor)).json();
+  assert.equal(second.works[0].id,ids[0]);
+  assert.equal((await page(ids.slice(1),first.nextCursor)).status,409);
+  assert.equal((await (await page([])).json()).total,0);
+  assert.equal((await page(['invalid'])).status,400);
+});
+
+test('桌面与窄屏下的大收藏、最近更新和管理员生图对账', { skip:skipBrowser,timeout:30000 },async t=>{
+  const env=await setup(t,{generationFetch:async()=>{throw new Error('offline');}});
+  const cookie=env.cookies[env.admin.id];
+  await env.auth.completeOnboarding(env.admin.id,{accountType:'personal'});
+  const ids=Array.from({length:520},()=> 'work-'+randomUUID());
+  for(const [index,id] of ids.slice(0,37).entries()){
+    await env.store.save(meta({id,media:[]}),[],{...env.author,importCreated:index+1,
+      importSource:{platform:'x',account:'fixture',tweetId:String(10000000000+index),url:'https://x.com/fixture/status/'+(10000000000+index)}});
+  }
+  const oldest=await env.store.get(ids[0]);
+  const edit=await env.store.save({...oldest,requestId:randomUUID()},[],env.author);
+  await env.store.review(oldest.id,{decision:'approve',expectedRevision:edit.revision});
+  const source=await fetch(env.url+'/api/admin/generation-sources',{method:'POST',headers:{cookie},
+    body:JSON.stringify({name:'测试来源',kind:'image',baseUrl:'http://fixture.test/v1',apiKey:'fixture',enabled:true,models:[{id:'fixture'}]})});
+  const modelId=(await source.json()).source.id+':fixture';
+  await withBrowser(env.dir,env.url,cookie,async(page,until)=>{
+    const wait=expression=>until(()=>page.js(expression).catch(()=>false),expression);
+    await page.send('Page.navigate',{url:env.url+'/'});
+    await wait('document.querySelector(\'[data-view="admin"]\')?.hidden === false');
+    await page.js('localStorage.setItem("luma-saved",'+JSON.stringify(JSON.stringify(ids))+')');
+    for(const width of [1280,390]){
+      await page.send('Emulation.setDeviceMetricsOverride',{width,height:850,deviceScaleFactor:1,mobile:false});
+      await page.send('Page.navigate',{url:env.url+'/?width='+width+'#collections'});
+      await wait('document.querySelector("#saved-count")?.textContent === "520" && document.querySelectorAll("#cards .card-open").length===36');
+      await page.js('document.querySelector(\'[data-action="gallery-next"]\').click()');
+      await wait('document.querySelectorAll("#cards .card-open").length===1');
+      assert.equal(await page.js('document.querySelector("#saved-count").textContent'),'520');
+      await page.js('location.hash="#recent"');
+      await wait('document.querySelectorAll("#cards .card-open").length===36 && document.querySelector("#cards .card-open")?.dataset.open==='+JSON.stringify(oldest.id));
+      assert.ok(await page.js('document.documentElement.scrollWidth <= innerWidth'));
+      const form=new FormData();
+      form.set('metadata',JSON.stringify({...meta(),modelId,count:1,width:1024,height:1024}));
+      assert.equal((await fetch(env.url+'/api/generations',{method:'POST',headers:{cookie},body:form})).status,202);
+      await until(async()=> (await (await fetch(env.url+'/api/admin/access',{headers:{cookie}})).json()).pending.some(job=>job.canReconcile),'unknown image');
+      await page.js('location.hash="#admin/generation"');
+      await wait('!!document.querySelector(\'[data-action="admin-generation-access"]\')');
+      await page.js('document.querySelector(\'[data-action="admin-generation-access"]\').click()');
+      await wait('document.querySelector("[data-release-index]")?.textContent==="核对生图结果"');
+      await page.js('document.querySelector("[data-release-index]").click()');
+      await wait('!!document.querySelector("#confirm-note")');
+      assert.ok(await page.js('document.querySelector("#confirm").scrollWidth <= document.querySelector("#confirm").clientWidth'));
+      await page.js('document.querySelector("#confirm-note").value="离线核对完成";document.querySelector("#confirm form").requestSubmit()');
+      await until(async()=>!(await env.access.pending()).length,'reconciliation failed');
+      await wait('!document.querySelector("[data-release-index]")');
+    }
+  });
 });

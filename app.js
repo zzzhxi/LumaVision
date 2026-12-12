@@ -528,18 +528,24 @@ let sessionEpoch=0,detailSeq=0;
 let galleryKey='',galleryCursor=null,galleryTotal=0,galleryLoading=false,gallerySeq=0;
 let galleryHistory=[],galleryCurrentCursor=null;
 function galleryParams(){
-  const params=new URLSearchParams({limit:'36',cards:'1',type:state.type,category:state.category==='全部灵感'?'all':state.category,model:state.model,q:state.query,sort:state.view==='creations'?'updated':state.sort==='popular'?'popular':'newest'});
-  if(state.view==='collections')params.set('ids',[...state.saved].filter(id=>id.startsWith('work-')).join(','));
+  const params=new URLSearchParams({limit:'36',cards:'1',type:state.type,category:state.category==='全部灵感'?'all':state.category,model:state.model,q:state.query,sort:['creations','recent'].includes(state.view)?'updated':state.sort==='popular'?'popular':'newest'});
   if(state.view==='creations')params.set('workStatus',state.workStatus==='all'?'visible':state.workStatus);
   return params;
 }
-function galleryEndpoint(){return state.view==='creations'?'/api/user/works':['explore','recent','collections'].includes(state.view)?'/api/works':null;}
+function galleryEndpoint(){
+  if(state.view==='creations')return '/api/user/works';
+  if(state.view==='collections')return '/api/works/collections';
+  return ['explore','recent'].includes(state.view)?'/api/works':null;
+}
 async function loadGalleryPage(cursor=null){
   const endpoint=galleryEndpoint();if(!endpoint||endpoint==='/api/user/works'&&!state.user)return;
   const params=galleryParams(),key=endpoint+'?'+params,seq=++gallerySeq,epoch=sessionEpoch;
   galleryKey=key;galleryLoading=true;if(cursor)params.set('cursor',cursor);
   try{
-    const data=await requestJson(endpoint+'?'+params);
+    const options=state.view==='collections'
+      ? {method:'POST',body:{ids:[...state.saved].filter(id=>/^work-[0-9a-f-]{36}$/.test(id))}}
+      : {};
+    const data=await requestJson(endpoint+'?'+params,options);
     if(seq!==gallerySeq||epoch!==sessionEpoch||key!==galleryKey)return;
     if(endpoint==='/api/user/works')state.myWorks=data.works||[];else state.works=data.works||[];
     galleryCursor=data.nextCursor;galleryTotal=data.total;galleryCurrentCursor=cursor;
@@ -1951,7 +1957,7 @@ function render({ animateGallery = true } = {}) {
   pager.hidden=!galleryEndpoint()||(state.view==='creations'&&!state.user);pager.innerHTML=!pager.hidden?`<button class="button soft" data-action="gallery-prev" ${!galleryHistory.length||galleryLoading?'disabled':''}>上一页</button><span>${galleryLoading?'正在加载…':`第 ${galleryHistory.length+1} 页 · ${galleryTotal} 件上传作品`}</span><button class="button soft" data-action="gallery-next" ${!galleryCursor||galleryLoading?'disabled':''}>下一页</button>`:'';
   $('#result-count').textContent=state.view==='drafts'?`${items.length} ${ {drafts:'份草稿',generations:'条生成记录',submissions:'件投稿'}[state.studioTab]}`:`${items.length} 个灵感`;
   announceGallery(items);
-  const savedCount=allPrompts().filter(p=>state.saved.has(p.id)).length;$('#saved-count').textContent=savedCount?savedCount:'';
+  $('#saved-count').textContent=state.saved.size||'';
   $('#empty').hidden=items.length>0;
   if(!items.length){$('#empty h3').textContent=state.view==='collections'&&!state.query?'把喜欢的灵感，留在这里':state.view==='creations'?'展示你的第一件作品':state.view==='recent'?'还没有上传过作品':state.view==='drafts'?'从你的第一份提示词开始':'还没有找到这份灵感';$('#empty p').textContent=state.view==='collections'?'点击作品上的收藏按钮，留下喜欢的灵感。':state.view==='creations'?(state.user?.accountType==='creator'?'点击右上角「发布作品」，上传已经完成的图片或视频。':state.user?'可在个人资料中申请创作者，通过后发布自己的作品。':'登录后查看自己的作品，创作者账号还可以发布作品。'):state.view==='recent'?'发布图片或视频后，最新上传的内容会出现在这里。':state.view==='drafts'?'点击右上角「开始创作」，编辑提示词并保存草稿。':'换一个关键词，或清除筛选重新探索。';}
   document.querySelectorAll('[data-type]').forEach(b=>{b.classList.toggle('selected',b.dataset.type===state.type);b.setAttribute('aria-pressed',String(b.dataset.type===state.type));});
@@ -2773,10 +2779,10 @@ async function removeWorkById(work){
     toast('已删除作品，可撤销',15000,' <button class="undo-button" data-action="undo-remove">撤销</button>');
   }catch(error){toast(error.message||'移除失败，请重试。');}
 }
-function confirmDelete({title,description,label,confirmText}){
+function confirmDelete({title,description,label,confirmText,noteLabel}){
   const dialog=$('#confirm');
   if(dialog.open)return Promise.resolve(false);
-  const requirement=confirmText?`<label class="field">输入 <strong>${escape(confirmText)}</strong> 确认<input id="confirm-text" autocomplete="off" value=""></label><p id="confirm-error" class="auth-error" role="alert" hidden></p>`:'';
+  const requirement=noteLabel?`<label class="field">${escape(noteLabel)}<input id="confirm-note" required maxlength="200" autocomplete="off" pattern=".*\\S.*"></label>`:confirmText?`<label class="field">输入 <strong>${escape(confirmText)}</strong> 确认<input id="confirm-text" autocomplete="off" value=""></label><p id="confirm-error" class="auth-error" role="alert" hidden></p>`:'';
   dialog.innerHTML=`<form class="mini-form"><button type="button" class="icon-button close" data-close="confirm" aria-label="关闭">${icon('x')}</button><p class="eyebrow">PLEASE CONFIRM</p><h2 id="confirm-title">${escape(title)}</h2><p class="confirm-copy">${escape(description)}</p>${requirement}<div class="mini-form-actions"><button type="button" class="button soft" data-close="confirm"${confirmText?'':' autofocus'}>取消</button><button type="submit" class="button dark">${escape(label)}</button></div></form>`;
   return new Promise(resolve=>{
     let settled=false;
@@ -2787,7 +2793,7 @@ function confirmDelete({title,description,label,confirmText}){
         const input=$('#confirm-text'),error=$('#confirm-error');
         if(input.value.trim()!==confirmText){error.textContent='请输入完整账号邮箱确认。';error.hidden=false;input.focus();return;}
       }
-      finish(true);
+      finish(noteLabel?$('#confirm-note').value.trim():true);
     });
     dialog.addEventListener('close',()=>finish(false),{once:true});
     dialog.showModal();

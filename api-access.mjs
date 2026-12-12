@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { renameWithRetry } from './write-lock.mjs';
 import { HttpError } from './storage.mjs';
 
 const defaultLimits = { imageDaily: 20, videoDaily: 5 };
@@ -112,7 +113,7 @@ export function createApiAccess(storageRoot, { isActiveUser, now = Date.now }) {
     const temp = path + '.' + randomUUID() + '.tmp';
     try {
       await writeFile(temp, JSON.stringify(next), { flag: 'wx', mode: 0o600, flush: true });
-      await rename(temp, path);
+      await renameWithRetry(temp, path);
     } catch (error) {
       if (error.code !== 'EEXIST') {
         await unlink(temp).catch(cleanupError => {
@@ -242,7 +243,7 @@ export function createApiAccess(storageRoot, { isActiveUser, now = Date.now }) {
         return statusFor(user, beijingDate.format(now()));
       });
     },
-    reserve(userId, kind, amount, jobId) {
+    reserve(userId, kind, amount, jobId, { retryUnsent = false } = {}) {
       return serial(async () => {
         validateJob(userId, kind, jobId);
         check(isCount(amount) && amount > 0, '预占数量必须为正整数。');
@@ -250,7 +251,8 @@ export function createApiAccess(storageRoot, { isActiveUser, now = Date.now }) {
         if (jobOwners.has(jobId)) {
           const existing = own(account.jobs, jobId);
           check(existing?.kind === kind && existing.amount === amount, '任务编号已绑定其他额度请求。', 409);
-          return { ...existing, created: false };
+          // 只有任务从未落盘且已回滚的请求才能重新核算，其他重试沿用原账本。
+          if (!retryUnsent || existing.status !== 'released') return { ...existing, created: false };
         }
         const acceptedAt = now();
         const acceptedDate = beijingDate.format(acceptedAt);

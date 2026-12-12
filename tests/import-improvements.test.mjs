@@ -56,7 +56,7 @@ test('independent Node writers serialize revision checks instead of overwriting 
   const actor={id:'user-'+randomUUID(),nickname:'隔离作者'};
   const work=await store.save({id:'work-'+randomUUID(),revision:0,requestId:randomUUID(),title:'初始',prompt:'提示词',model:'GPT Image',category:'自然风光',ratio:'3:4',type:'image',media:[]},[],actor);
   const moduleUrl=new URL('../storage.mjs',import.meta.url).href;
-  const code=`import {createStore} from ${JSON.stringify(moduleUrl)};const store=createStore(process.argv[1]);try{await store.ready;const work=JSON.parse(process.argv[2]);await store.save(work,[],JSON.parse(process.argv[3]));}catch(error){console.error(error.status);process.exitCode=1;}finally{store.close();}`;
+  const code=`import {createStore} from ${JSON.stringify(moduleUrl)};const store=createStore(process.argv[1]);try{await store.ready;const work=JSON.parse(process.argv[2]);await store.save(work,[],JSON.parse(process.argv[3]));}catch(error){console.error(error.status || error.code, error.syscall);process.exitCode=1;}finally{store.close();}`;
   const outcomes=await Promise.allSettled(['甲','乙'].map(title=>run(process.execPath,['--input-type=module','-e',code,root,JSON.stringify({...work,title,requestId:randomUUID(),media:[]}),JSON.stringify(actor)])));
   assert.equal(outcomes.filter(item=>item.status==='fulfilled').length,1);
   assert.match(outcomes.find(item=>item.status==='rejected').reason.stderr,/409/);

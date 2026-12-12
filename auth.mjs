@@ -73,7 +73,7 @@ function cleanNickname(value){
   return nickname;
 }
 
-export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=defaultCaptchaFactory,registrationEmailDomains=REGISTRATION_EMAIL_DOMAIN_VALUES,seedFirstAdmin=true}={}){
+export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=defaultCaptchaFactory,registrationEmailDomains=REGISTRATION_EMAIL_DOMAIN_VALUES,seedFirstAdmin=true,clock=Date.now}={}){
   const authDir=join(directory,'auth');
   let queue=Promise.resolve();
   const loginFailures=new Map();
@@ -192,7 +192,7 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
   return {
     ready,
     normalizeEmail,
-    async requestCode(rawEmail,options={},now=Date.now()){
+    async requestCode(rawEmail,options={},now=clock()){
       if(typeof options==='number'){now=options;options={};}
       const {purpose='register',requireNew=false,requireExisting=false}=options;
       await ready;
@@ -240,7 +240,7 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
         throw error;
       }finally{clearTimeout(timer);}
     },
-    async createCaptcha(now=Date.now()){
+    async createCaptcha(now=clock()){
       await ready;
       const generated=captchaFactory();
       const text=String(generated.text).toUpperCase();
@@ -255,7 +255,7 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
       });
       return {challengeId,image:`data:image/png;base64,${Buffer.from(generated.image).toString('base64')}`,expiresAt:now+CAPTCHA_TTL};
     },
-    async register({email:rawEmail,code,challengeId,password,captchaId,captcha,now=Date.now()}={}){
+    async register({email:rawEmail,code,challengeId,password,captchaId,captcha}={}){
       await ready;
       const email=normalizeEmail(rawEmail);
       assert(!email.endsWith('@import.lumavision.local'),'该邮箱不能用于注册。',403);
@@ -265,6 +265,7 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
       assert(typeof captchaId==='string'&&captchaId.length<=80,'请先获取图形验证码。');
       const cleanedPassword=cleanPassword(password);
       return serial(async()=>{
+        const now=clock();
         const data=await loadUsers();
         assert(!Object.values(data.users).some(user=>user.email===email),'该邮箱已注册，请直接登录。',409);
         const captchas=await loadCaptchas();
@@ -301,13 +302,14 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
       loginFailures.delete(email);
       return user;
     },
-    async resetPassword({email:rawEmail,code,challengeId,password,now=Date.now()}={}){
+    async resetPassword({email:rawEmail,code,challengeId,password}={}){
       await ready;
       const email=normalizeEmail(rawEmail);
       assert(typeof code==='string'&&/^\d{6}$/.test(code),'请输入 6 位数字验证码。');
       assert(typeof challengeId==='string'&&challengeId.length<=80,'请先获取验证码。');
       const cleanedPassword=cleanPassword(password);
       return serial(async()=>{
+        const now=clock();
         const data=await loadUsers(),user=Object.values(data.users).find(item=>item.email===email);
         assert(user&&activeUser(user),'验证码已失效，请重新获取。',401);
         const codes=await loadCodes();
@@ -322,12 +324,13 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
         return user;
       });
     },
-    async changePassword(userId,{code,challengeId,password,now=Date.now()}={}){
+    async changePassword(userId,{code,challengeId,password}={}){
       await ready;
       assert(typeof code==='string'&&/^\d{6}$/.test(code),'请输入 6 位数字验证码。');
       assert(typeof challengeId==='string'&&challengeId.length<=80,'请先获取验证码。');
       const cleanedPassword=cleanPassword(password);
       return serial(async()=>{
+        const now=clock();
         const data=await loadUsers(),user=data.users[userId];
         assert(user,'用户不存在。',404);
         assert(activeUser(user),'该账号已停用，请联系管理员。',403);
@@ -343,7 +346,7 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
         return user;
       });
     },
-    async completeOnboarding(userId,{nickname,accountType:type,social,now=Date.now()}={}){
+    async completeOnboarding(userId,{nickname,accountType:type,social}={}){
       await ready;
       assert(type==='personal'||type==='creator','请选择个人用户或创作者。');
       const links=type==='creator'?socialLinks(social===undefined?{}:social):{};
@@ -356,7 +359,7 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
         user.accountType=type;
         user.social=links;
         user.creatorStatus=type==='creator'?'pending':'none';
-        user.creatorRequestedAt=type==='creator'?now:null;
+        user.creatorRequestedAt=type==='creator'?clock():null;
         user.creatorNote=null;
         user.onboardingComplete=true;
         await writeJson('users.json',data);

@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { HttpError } from './storage.mjs';
 
-export function queryWorks(works, params) {
+export function queryWorks(works, params, collectionIds) {
   const q=(params.get('q')||'').toLowerCase().trim(),type=params.get('type')||'all',category=params.get('category')||'all',model=params.get('model')||'all';
-  const status=params.get('workStatus')||'all',sort=params.get('sort')||'newest',ids=params.has('ids')?new Set(params.get('ids').split(',')):null;
+  const status=params.get('workStatus')||'all',sort=params.get('sort')||'newest',ids=collectionIds ? new Set(collectionIds) : params.has('ids')?new Set(params.get('ids').split(',')):null;
   if(q.length>500||params.toString().length>20000)throw new HttpError(400,'查询条件过长。');
   const words=q.split(/\s+/).filter(Boolean);
   const filtered=works.filter(work=>(!ids||ids.has(work.id))&&(type==='all'||work.media.some(media=>media.type===type)||(!work.media.length&&work.type===type))&&(category==='all'||work.category===category||work.tags?.includes(category))&&(model==='all'||work.model===model)&&(status==='all'||(status==='visible'?work.status!=='withdrawn':work.status===status))&&words.every(word=>[work.title,work.subtitle,work.prompt,work.category,work.model,...(work.tags||[])].join(' ').toLowerCase().includes(word)));

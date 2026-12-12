@@ -527,6 +527,17 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
     });
   }
 
+  async function claimAccount(account) {
+    busy.add(account.id);
+    try {
+      await updateFields(account.id, { last_used: now() / 1000, use_count: (account.use_count || 0) + 1 });
+      return getRawSnapshot(account.id);
+    } catch (error) {
+      busy.delete(account.id);
+      throw error;
+    }
+  }
+
   function getRawSnapshot(aid) {
     const acc = findAccount(aid);
     return structuredClone(acc);
@@ -740,10 +751,7 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
         if (busy.has(accountId)) {
           throw httpError(409, '该对话绑定的 Muse 账号正在处理其他任务，请稍后重试。', 'account_busy');
         }
-        busy.add(accountId);
-        const usedAt = now() / 1000;
-        await updateFields(accountId, { last_used: usedAt, use_count: (acc.use_count || 0) + 1 });
-        return getRawSnapshot(accountId);
+        return claimAccount(acc);
       }
 
       const live = state.accounts.filter(acc => acc.enabled !== false && acc.cookies?.hatch_sess);
@@ -778,11 +786,7 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
         candidates = freeWithQuota.slice();
       }
       candidates.sort((a, b) => ((a.last_used || 0) - (b.last_used || 0)) || ((a.use_count || 0) - (b.use_count || 0)));
-      const chosen = candidates[0];
-      busy.add(chosen.id);
-      const usedAt = now() / 1000;
-      await updateFields(chosen.id, { last_used: usedAt, use_count: (chosen.use_count || 0) + 1 });
-      return getRawSnapshot(chosen.id);
+      return claimAccount(candidates[0]);
     },
     release(aid) {
       if (aid) busy.delete(aid);

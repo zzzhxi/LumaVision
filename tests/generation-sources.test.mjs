@@ -130,3 +130,14 @@ test('来源校验拒绝非法地址、重复模型、越界能力与启用但�
   assert.throws(() => normalizeSource({ ...base, kind: 'video', models: [{ id: 'm', durations: [5, 5.5, '6'] }] }), /视频时长范围/);
   assert.throws(() => normalizeSource({ ...base, models: [null] }), /模型配置不正确/);
 });
+
+test('未改时长的来源编辑保留离散秒数，改范围才展开', async t => {
+  const { root, sources } = await setup(t);
+  const source = await sources.save({ name: '旧来源', kind: 'video', baseUrl: 'http://video.test/v1',
+    models: [{ id: 'v', durations: [5, 10] }] });
+  const edit = maxDuration => ({ name: '新名称', models: [{ id: 'v', minDuration: 5, maxDuration }] });
+  await sources.save(edit(10), source.id);
+  const reopened = createGenerationSources(root);
+  assert.deepEqual((await reopened.get(source.id)).models[0].durations, [5, 10]);
+  assert.deepEqual((await reopened.save(edit(8), source.id)).models[0].durations, [5, 6, 7, 8]);
+});

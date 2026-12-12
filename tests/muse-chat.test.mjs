@@ -1,18 +1,15 @@
 import test from 'node:test';
+import { skipBrowser, withBrowser } from './browser-fixture.mjs';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../server.mjs';
-import { SESSION_COOKIE } from '../auth.mjs';
 import { createMuseChat } from '../muse-chat.mjs';
 import { MuseAuthError } from '../muse-accounts.mjs';
-import { connectCdp } from '../muse-cdp.mjs';
-import { MuseCancelledError, MuseQuotaExhaustedError, filterNewAttachments, findChromiumBinary, museSideThreadUrl, parseMp4Duration, validateAttachment, waitForMuseReply } from '../muse-engine.mjs';
+import { MuseCancelledError, MuseQuotaExhaustedError, filterNewAttachments, museSideThreadUrl, parseMp4Duration, validateAttachment, waitForMuseReply } from '../muse-engine.mjs';
 import { HttpError } from '../storage.mjs';
 
 const parent = resolve('test-results');
@@ -404,12 +401,16 @@ test('Muse reply timeout retains partial text while an upstream video is still p
   assert.deepEqual((await waitForMuseReply(page, { ...options, timeoutMs: 6500 })).finalAtts, []);
 });
 
-const chromium = findChromiumBinary();
+
 test('a delayed Muse send leaves the newly selected thread and its draft intact in Chromium', {
   timeout: 15_000,
-  skip: existsSync(chromium) ? false : 'Chromium not installed'
+  skip: skipBrowser
 }, async t => {
-  const env = await setup(t, { async runTurn() { return { text: 'Fixture reply', media: [] }; } });
+  const env = await setup(t, { async runTurn() {
+    const tempPath = join(env.root, 'reference.png');
+    await writeFile(tempPath, PNG_BYTES);
+    return { text: 'Fixture reply', media: [{ tempPath, mime: 'image/png' }] };
+  } });
   const chat = env.app.museChat;
   const user = env.users.member;
   await chat.saveConfig({ enabled: true });
@@ -425,69 +426,46 @@ test('a delayed Muse send leaves the newly selected thread and its draft intact 
     await gate;
     return send(...args);
   });
-  async function until(check, message) {
-    for (let i = 0; i < 80; i++) {
-      const value = await check();
-      if (value) return value;
-      await delay(50);
-    }
-    assert.fail(message);
-  }
-
-  const profile = join(env.root, 'chromium-test-profile');
-  const chromiumProcess = spawn(chromium, [
-    '--headless=new', '--disable-gpu', '--no-sandbox', '--no-first-run', '--disable-background-networking',
-    '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'
-  ], { stdio: 'ignore', windowsHide: true });
-  let browser;
-  let page;
   try {
-    await once(chromiumProcess, 'spawn');
-    const portFile = join(profile, 'DevToolsActivePort');
-    const endpoint = await until(() => readFile(portFile, 'utf8').catch(error => {
-      if (error.code !== 'ENOENT' && error.code !== 'EBUSY') throw error;
-    }), 'Chromium did not start CDP');
-    const [port, browserPath] = endpoint.trim().split(/\r?\n/);
-    const wsOrigin = 'ws://127.0.0.1:' + port;
-    browser = await connectCdp(wsOrigin + browserPath, { timeoutMs: 3000 });
-    const { result: { targetId } } = await browser.send('Target.createTarget', { url: 'about:blank' });
-    page = await connectCdp(wsOrigin + '/devtools/page/' + targetId, { timeoutMs: 3000 });
-    await page.send('Network.enable');
-    await page.send('Network.setCookie', { name: SESSION_COOKIE, value: env.cookies.member.slice(SESSION_COOKIE.length + 1), url: env.base(), httpOnly: true });
-    await page.send('Page.navigate', { url: env.base() + '/' });
-    await until(() => page.js('document.querySelector(\'[data-view="muse-chat"]\')?.hidden === false').catch(() => false),
-      'signed-in navigation did not load');
-    await page.js('location.hash = ' + JSON.stringify('#muse-chat/' + first.id));
-    await until(() => page.js('Boolean(document.querySelector("[data-mc-input]")) && document.querySelector(".mc-main")?.innerText.includes("Fixture A")').catch(() => false),
-      'initial thread did not render');
-    await page.js('document.querySelector("[data-mc-input]").value="Send in A"; document.querySelector("[data-mc-send]").click()');
-    await until(() => entered, 'send did not reach the server');
-    await page.js('document.querySelector(' + JSON.stringify('[data-mc-select="' + second.id + '"]') + ').click()');
-    await until(() => page.js('document.querySelector(".mc-main")?.innerText.includes("Fixture B")'),
-      'the newly selected thread did not render');
-    await page.js('const input = document.querySelector("[data-mc-input]"); input.value="Draft for B"; input.dispatchEvent(new Event("input", { bubbles: true }))');
-    release();
-    await waitTurnIdle(env, first.id);
-    await until(() => page.js('!document.querySelector("[data-mc-send]").disabled'), 'send response was not handled');
-    const current = await page.js('({ hash: location.hash, header: document.querySelector(".mc-main").innerText, draft: document.querySelector("[data-mc-input]").value })');
-    assert.equal(current.hash, '#muse-chat/' + second.id);
-    assert.match(current.header, /Fixture B/);
-    assert.equal(current.draft, 'Draft for B');
+    await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
+      await page.send('Page.navigate', { url: env.base() + '/' });
+      await until(() => page.js('document.querySelector(\'[data-view="muse-chat"]\')?.hidden === false').catch(() => false),
+        'signed-in navigation did not load');
+      await page.js('location.hash = ' + JSON.stringify('#muse-chat/' + first.id));
+      await until(() => page.js('Boolean(document.querySelector("[data-mc-input]")) && document.querySelector(".mc-main")?.innerText.includes("Fixture A")').catch(() => false),
+        'initial thread did not render');
+      await page.js('document.querySelector("[data-mc-input]").value="Send in A"; document.querySelector("[data-mc-send]").click()');
+      await until(() => entered, 'send did not reach the server');
+      await page.js('document.querySelector(' + JSON.stringify('[data-mc-select="' + second.id + '"]') + ').click()');
+      await until(() => page.js('document.querySelector(".mc-main")?.innerText.includes("Fixture B")'),
+        'the newly selected thread did not render');
+      await page.js('const input = document.querySelector("[data-mc-input]"); input.value="Draft for B"; input.dispatchEvent(new Event("input", { bubbles: true }))');
+      release();
+      await waitTurnIdle(env, first.id);
+      await until(() => page.js('!document.querySelector("[data-mc-send]").disabled'), 'send response was not handled');
+      const current = await page.js('({ hash: location.hash, header: document.querySelector(".mc-main").innerText, draft: document.querySelector("[data-mc-input]").value })');
+      assert.equal(current.hash, '#muse-chat/' + second.id);
+      assert.match(current.header, /Fixture B/);
+      assert.equal(current.draft, 'Draft for B');
+      const select = id => page.js('document.querySelector(' + JSON.stringify('[data-mc-select="' + id + '"]') + ').click()');
+      await select(first.id);
+      await until(() => page.js('!!document.querySelector(".mc-media-actions button:last-child")'), 'missing media');
+      await page.js(`window.originalFetch=window.fetch;
+        window.fetch=async (url,options)=>{
+          const res=await window.originalFetch(url,options);
+          if(String(url).includes('/muse-chat/media/')) await new Promise(resolve=>window.resumeRef=resolve);
+          return res;
+        };
+        document.querySelector('.mc-media-actions button:last-child').click()`);
+      await until(() => page.js('!!window.resumeRef'), 'reference not requested');
+      await select(second.id);
+      await until(() => page.js('document.querySelector(".mc-main")?.innerText.includes("Fixture B")'), 'second thread');
+      await page.js('window.fetch=window.originalFetch;window.resumeRef()');
+      await delay(100);
+      assert.equal(await page.js('document.querySelectorAll(".mc-pending-item").length'), 0);
+    });
   } finally {
     release();
-    page?.close();
-    if (browser) {
-      await browser.send('Browser.close', {}, 1000).catch(() => {});
-      browser.close();
-    }
-    if (chromiumProcess.exitCode === null && chromiumProcess.signalCode === null && chromiumProcess.pid) {
-      const exited = once(chromiumProcess, 'exit');
-      if (!browser) chromiumProcess.kill();
-      await Promise.race([exited, delay(1000)]);
-      if (chromiumProcess.exitCode === null && chromiumProcess.signalCode === null) chromiumProcess.kill();
-      await Promise.race([exited, delay(1000)]);
-    }
-    await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -838,6 +816,8 @@ test('media ownership, admin retention across deletion and restart, and save-gen
 
   // Delete generation -> allow re-save.
   assert.equal((await env.http(`/api/generations/${saveImg.body.generation.id}`, { actor: 'member', method: 'DELETE' })).status, 200);
+  const reloaded = await env.http(`/api/muse-chat/threads/${thread.id}`, { actor: 'member' });
+  assert.equal(reloaded.body.thread.messages[1].attachments.find(item => item.id === imgAtt.id).savedGenerationId, null);
   const saveImgRe = await env.http(`/api/muse-chat/threads/${thread.id}/save-generation`, {
     actor: 'member',
     method: 'POST',
@@ -1369,6 +1349,7 @@ test('Muse video quota bills stitched videos per 10s, allows in-flight overage, 
   const runs = await env.http('/api/admin/muse-chat/runs?status=completed');
   assert.equal(runs.status, 200);
   assert.equal(runs.body.items[0].videos, 6);
+  assert.equal(runs.body.items[0].videoCount, 1);
 
   const savedGen = await env.http(`/api/muse-chat/threads/${thread.id}/save-generation`, {
     actor: 'member',

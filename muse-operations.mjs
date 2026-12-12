@@ -93,6 +93,7 @@ export function createMuseOperations(chatDir, mediaDir, writeJsonAtomic) {
       status,
       reason: status === 'failed' ? (Object.hasOwn(reasons, message.failureKind) ? reasons[message.failureKind] : reasons.generation) : null,
       images: message.usage?.images ?? generatedMedia.filter(item => item.type === 'image').length,
+      videoCount: generatedMedia.filter(item => item.type === 'video').length,
       videos: message.usage?.videos ?? generatedMedia.filter(item => item.type === 'video').length,
       media: generatedMedia
     };

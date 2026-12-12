@@ -80,7 +80,7 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
         <div class="access-job-main"><strong>${label} · ${status}</strong></div>
         ${canRelease ? `<span>用户 ID <code>${escape(job.userId)}</code></span>` : ''}
         <span class="access-job-id"${canRelease ? ` id="access-job-${globalIndex}"` : ''}>任务 ID <code>${escape(job.jobId)}</code> <span class="access-job-date">${escape(job.acceptedDate)}</span></span>
-      </div>${canRelease ? `<button type="button" class="button soft" data-release-index="${globalIndex}" aria-describedby="access-job-${globalIndex}">释放预占</button>` : ''}</li>`;
+      </div>${canRelease ? `<button type="button" class="button soft" data-release-index="${globalIndex}" aria-describedby="access-job-${globalIndex}">${job.canReconcile ? '核对生图结果' : '释放预占'}</button>` : ''}</li>`;
     }).join('');
     return `<ul class="access-jobs${compact ? ' compact' : ''}">${rows}</ul>`;
   }
@@ -386,18 +386,24 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
       adminPending.addEventListener('click', event => {
         const button = event.target.closest('[data-release-index]');
         if (!button) return;
-        const { userId, jobId } = adminPendingList.getJobs()[Number(button.dataset.releaseIndex)];
+        const { userId, jobId, canReconcile } = adminPendingList.getJobs()[Number(button.dataset.releaseIndex)];
         run(adminStatus, button, '', async () => {
-          if (!await confirmAction({ title: '释放额度预占', description: `确认任务 ${jobId} 已停止且没有结果？释放后该任务的预占额度将返还。`, label: '确认释放' }) || !current()) return '';
-          adminStatus.textContent = '正在释放预占…';
-          await request(`${adminAccessPath}/release`, { method: 'POST', body: { userId, jobId } });
+          const confirmation = await confirmAction(canReconcile ? {
+            title: '核对生图结果', label: '确认已核实并结算', noteLabel: '核对依据（请勿填写密钥等敏感信息）',
+            description: `请先在来源服务核实任务 ${jobId} 已结束。系统会按站内已保存的图片数量结算，没有图片则释放预占。此操作不会重新提交任务。`
+          } : { title: '释放额度预占', description: `确认任务 ${jobId} 已停止且没有结果？释放后该任务的预占额度将返还。`, label: '确认释放' });
+          if (!confirmation || !current()) return '';
+          adminStatus.textContent = canReconcile ? '正在结算…' : '正在释放预占…';
+          const result = canReconcile
+            ? await request(`${adminAccessPath}/reconcile-image`, { method: 'POST', body: { userId, jobId, confirmed: true, note: confirmation } })
+            : await request(`${adminAccessPath}/release`, { method: 'POST', body: { userId, jobId } });
           if (current()) {
             const restoreFocus = document.activeElement === button;
             adminPendingList.setJobs(adminPendingList.getJobs().filter(job => job.userId !== userId || job.jobId !== jobId));
             if (restoreFocus) refreshAdmin.focus();
             if (userId === user.id) loadPersonal();
           }
-          return '预占额度已释放。';
+          return canReconcile ? `已核对，按 ${result.actual} 张图片结算。` : '预占额度已释放。';
         });
       });
       dialog.showModal();

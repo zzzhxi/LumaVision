@@ -100,13 +100,18 @@ export function createGenerationStore(root){
       return new File([await readFile(join(mediaDir,media.id))],media.name,{type:media.mime});
     },
     // 仅记录作者可以删除；先移除记录，再清理原图，避免记录指向已删除的文件。
-    async remove(id,authorId){
+    async withRecord(id, operation) {
+      assert(typeof id === 'string' && idRule.test(id), '生成记录编号不正确。');
+      return withWriteLock(root, id, async () => operation(await get(id)));
+    },
+    async remove(id,authorId,verifyUnreferenced){
       await ready;
       assert(idRule.test(id),'生成记录编号不正确。');
       return withWriteLock(root,id,async()=>{
         const record=await get(id);
         assert(record,'生成记录不存在。',404);
         assert(record.authorId===authorId,'生成记录不存在。',404);
+        await verifyUnreferenced?.(record);
         try{await unlink(join(recordsDir,id+'.json'));}
         catch(error){if(error.code==='ENOENT')throw new HttpError(404,'生成记录不存在。');throw error;}
         index.invalidate();

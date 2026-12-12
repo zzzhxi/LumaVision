@@ -247,6 +247,11 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   let mounted = false;
   let hostEl = null;
   let mountSeq = 0;
+  const referenceDownloads = new Set();
+  function cancelReferenceDownloads() {
+    for (const controller of referenceDownloads) controller.abort();
+    referenceDownloads.clear();
+  }
   let pollTimer = null;
   let statusData = null;
   let threads = [];
@@ -399,7 +404,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
 
   function addFilesToPending(fileList) {
     const incoming = Array.from(fileList || []).filter(Boolean);
-    if (!incoming.length) return;
+    if (!incoming.length) return 0;
+    const before = pendingFiles.length;
     let totalBytes = pendingFiles.reduce((s, item) => s + item.file.size, 0);
     for (const file of incoming) {
       if (pendingFiles.length >= MAX_FILES) {
@@ -426,6 +432,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     }
     renderPendingFiles();
     updateComposerControls();
+    return pendingFiles.length - before;
   }
 
   function renderQuotaCard() {
@@ -608,19 +615,24 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       refBtn.className = 'button soft';
       refBtn.innerHTML = `${mcIcon('image')}<span>作参考</span>`;
       refBtn.addEventListener('click', async () => {
+        const controller = new AbortController();
+        const epoch = session().epoch, seq = mountSeq, threadId = activeThread?.id;
+        const current = () => mounted && !controller.signal.aborted && seq === mountSeq &&
+          session().epoch === epoch && threadId === activeThread?.id;
+        referenceDownloads.add(controller);
         refBtn.disabled = true;
         try {
-          const resp = await fetch(url, { cache: 'no-store' });
+          const resp = await fetch(url, { cache: 'no-store', signal: controller.signal });
           if (!resp.ok) throw new Error('读取媒体失败');
           const blob = await resp.blob();
           const file = new File([blob], att.name || `muse-ref.${att.type === 'video' ? 'mp4' : 'png'}`, {
             type: att.mime || blob.type || (att.type === 'video' ? 'video/mp4' : 'image/png')
           });
-          addFilesToPending([file]);
-          toast('已添加到下一轮参考素材。');
+          if (current() && addFilesToPending([file])) toast('已添加到下一轮参考素材。');
         } catch (err) {
-          toast(err.message || '添加到参考素材失败。');
+          if (current()) toast(err.message || '添加到参考素材失败。');
         } finally {
+          referenceDownloads.delete(controller);
           refBtn.disabled = false;
         }
       });
@@ -898,6 +910,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   }
 
   async function selectThread(threadId, { resetScroll = false } = {}) {
+    cancelReferenceDownloads();
     const seq = ++mountSeq;
     clearPoll();
     try {
@@ -922,6 +935,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   }
 
   async function createNewThread({ switchTo = true } = {}) {
+    if (switchTo) cancelReferenceDownloads();
     const seq = switchTo ? ++mountSeq : mountSeq;
     try {
       const data = await apiJson('api/muse-chat/threads', { method: 'POST', body: {} });
@@ -1304,6 +1318,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
 
   function unmount() {
     mounted = false;
+    cancelReferenceDownloads();
     mountSeq++;
     clearPoll();
     closeLightbox();
@@ -1378,7 +1393,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         <dl><div><dt>用户 ID</dt><dd>${esc(item.userId)}</dd></div><div><dt>Muse 账号</dt><dd>${esc(item.accountLabel || '—')}</dd></div>
         <div><dt>耗时</dt><dd>${spent}</dd></div>${deletion ? `<div><dt>站内会话 ID</dt><dd>${esc(item.threadId)}</dd></div>
         ${item.remoteThreadId ? `<div><dt>官网会话 ID</dt><dd>${esc(item.remoteThreadId)}</dd></div>` : ''}`
-          : `<div><dt>出件</dt><dd>${item.images} 图 / ${item.videos} 视频</dd></div>`}</dl>
+          : `<div><dt>出件</dt><dd>${item.images} 张图${Number.isInteger(item.videoCount) ? ' / ' + item.videoCount + ' 段视频' : ''}</dd></div>
+          <div><dt>视频额度</dt><dd>${item.videos} 个</dd></div>`}</dl>
         ${item.reason ? `<p class="mc-library-reason">${esc(item.reason)}</p>` : ''}
       </li>`;
     }

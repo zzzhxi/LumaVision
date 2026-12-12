@@ -210,28 +210,33 @@ test('邮箱注册需验证码、密码和图形验证码；登录使用邮箱�
 });
 
 test('验证码校验：错误次数、邮箱绑定、过期、重发替换和并发防重放',async t=>{
-  const env=await setup(t),now=Date.now();
+  const now=Date.now();
+  let time=now;
+  const env=await setup(t,null,{authClock:()=>time});
   const email='attempts@test.dev',challenge=await env.auth.requestCode(email,{purpose:'register',requireNew:true},now);
   const code=env.codes.get(`register:${email}`),wrong=code==='000000'?'111111':'000000';
   for(let i=0;i<5;i++){
     const captcha=await env.auth.createCaptcha(now+100+i);
-    await assert.rejects(env.auth.register({email,code:wrong,challengeId:challenge.challengeId,password:PASSWORD,captchaId:captcha.challengeId,captcha:CAPTCHA,now:now+100+i}),{status:401});
+    await assert.rejects(env.auth.register({email,code:wrong,challengeId:challenge.challengeId,password:PASSWORD,captchaId:captcha.challengeId,captcha:CAPTCHA}),{status:401});
   }
   let captcha=await env.auth.createCaptcha(now+200);
-  await assert.rejects(env.auth.register({email,code,challengeId:challenge.challengeId,password:PASSWORD,captchaId:captcha.challengeId,captcha:CAPTCHA,now:now+200}),{status:429});
+  await assert.rejects(env.auth.register({email,code,challengeId:challenge.challengeId,password:PASSWORD,captchaId:captcha.challengeId,captcha:CAPTCHA}),{status:429});
   await env.restart();
   captcha=await env.auth.createCaptcha(now+300);
-  await assert.rejects(env.auth.register({email,code,challengeId:challenge.challengeId,password:PASSWORD,captchaId:captcha.challengeId,captcha:CAPTCHA,now:now+300}),{status:429});
+  await assert.rejects(env.auth.register({email,code,challengeId:challenge.challengeId,password:PASSWORD,captchaId:captcha.challengeId,captcha:CAPTCHA}),{status:429});
   const replacement=await env.auth.requestCode(email,{purpose:'register',requireNew:true},now+60001);
   const replacementCode=env.codes.get(`register:${email}`);
-  captcha=await env.auth.createCaptcha(now+60002);
-  await assert.rejects(env.auth.register({email,code,challengeId:challenge.challengeId,password:PASSWORD,captchaId:captcha.challengeId,captcha:CAPTCHA,now:now+60002}),{status:401});
-  captcha=await env.auth.createCaptcha(now+60002);
-  await assert.rejects(env.auth.register({email:'other@test.dev',code:replacementCode,challengeId:replacement.challengeId,password:PASSWORD,captchaId:captcha.challengeId,captcha:CAPTCHA,now:now+60002}),{status:401});
-  captcha=await env.auth.createCaptcha(now+60002);
-  await assert.rejects(env.auth.register({email,code:replacementCode,challengeId:replacement.challengeId,password:PASSWORD,captchaId:captcha.challengeId,captcha:CAPTCHA,now:replacement.expiresAt}),{status:401});
-  const captchas=await Promise.all([0,1].map(()=>env.auth.createCaptcha(now+60002)));
-  const results=await Promise.allSettled(captchas.map(item=>env.auth.register({email,code:replacementCode,challengeId:replacement.challengeId,password:PASSWORD,captchaId:item.challengeId,captcha:CAPTCHA,now:now+60002})));
+  time=now+60002;
+  captcha=await env.auth.createCaptcha();
+  await assert.rejects(env.auth.register({email,code,challengeId:challenge.challengeId,password:PASSWORD,captchaId:captcha.challengeId,captcha:CAPTCHA}),{status:401});
+  captcha=await env.auth.createCaptcha();
+  await assert.rejects(env.auth.register({email:'other@test.dev',code:replacementCode,challengeId:replacement.challengeId,password:PASSWORD,captchaId:captcha.challengeId,captcha:CAPTCHA}),{status:401});
+  time=replacement.expiresAt;
+  captcha=await env.auth.createCaptcha();
+  await assert.rejects(env.auth.register({email,code:replacementCode,challengeId:replacement.challengeId,password:PASSWORD,captchaId:captcha.challengeId,captcha:CAPTCHA,now}),{status:401});
+  time=now+60002;
+  const captchas=await Promise.all([0,1].map(()=>env.auth.createCaptcha()));
+  const results=await Promise.allSettled(captchas.map(item=>env.auth.register({email,code:replacementCode,challengeId:replacement.challengeId,password:PASSWORD,captchaId:item.challengeId,captcha:CAPTCHA})));
   assert.equal(results.filter(item=>item.status==='fulfilled').length,1);
   assert.equal(results.find(item=>item.status==='rejected').reason.status,409);
 });
@@ -481,3 +486,23 @@ test('Google 登录入口已移除，配置凭据也不能启用',async t=>{
   const response=await json(env,'/api/auth/me');assert.equal(response.body.googleEnabled,undefined);
 });
 
+
+test('注册、重置和改密按服务器时钟判定过期，不接受客户端时间', async t=>{
+  const start=Date.now();
+  let time=start;
+  const env=await setup(t,null,{authClock:()=>time});
+  const email='reset-clock@test.dev';
+  const {cookie}=await login(env,email);
+  const reset=await env.auth.requestCode(email,{purpose:'reset'});
+  const change=await env.auth.requestCode(email,{purpose:'password'});
+  const other='registration-clock@test.dev';
+  const registration=await env.auth.requestCode(other);
+  const captcha=await env.auth.createCaptcha();
+  time=start+300000;
+  const send=(path,body)=>json(env,path,{method:'POST',headers:{cookie},body:{password:'Replacement123',now:start,...body}});
+  assert.equal((await send('/api/auth/register',{email:other,code:env.codes.get(other),challengeId:registration.challengeId,captchaId:captcha.challengeId,captcha:CAPTCHA})).status,401);
+  time=reset.expiresAt;
+  assert.equal((await send('/api/auth/password/reset',{email,code:env.codes.get('reset:'+email),challengeId:reset.challengeId})).status,401);
+  assert.equal((await send('/api/user/password',{code:env.codes.get('password:'+email),challengeId:change.challengeId})).status,401);
+  assert.equal((await authenticate(env,email)).status,200);
+});

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises';
 import { resolve, join, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -563,4 +563,121 @@ test('参考图使用 edits multipart、URL 图片下载不带认证头、投稿
     media: work.media.map(m => ({ existing: m.id })) }, [], env.users.member);
   assert.equal(edited.modelId, modelId);
   assert.equal(edited.ratio, '77:100');
+});
+
+test('生图暂时无法结算时保留交付记录，释放并发且重试或重启只扣一次', async t => {
+  for (const restart of [false, true]) {
+    const env = await setup(t);
+    const source = await env.addSource();
+    const input = payload({ modelId: modelKey(source.id, modelId) });
+    if (restart) env.mode('url');
+    const settle = env.app.access.settle;
+    let blocked = true, attempts = 0;
+    env.app.access.settle = async (...args) => {
+      attempts++;
+      if (blocked) throw new HttpError(503, '模拟账本暂不可写');
+      return settle(...args);
+    };
+    const created = await env.generate(input);
+    const id = created.body.job.id;
+    for (let n = 0; n < 150 && attempts < 2; n++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(attempts >= 2);
+    assert.equal((await env.app.generations.get(id)).status, 'succeeded');
+    assert.equal((await env.app.access.lookupJob(env.users.member.id, id)).status, 'pending');
+    env.app.scheduler.acquire('video', env.users.member.id, randomUUID())();
+    if (restart) await env.restart();
+    else blocked = false;
+    assert.equal((await env.waitFor(input.requestId)).body.generation.id, id);
+    const status = await env.app.access.status(env.users.member.id);
+    assert.equal(status.image.used, 1);
+    assert.equal(status.image.reserved, 0);
+    assert.equal(env.calls.filter(call => call.url.endsWith('/images/generations')).length, 1);
+  }
+});
+
+test('首次任务写入失败回滚，同请求重试须重新检查余额', async t => {
+  const env = await setup(t);
+  const source = await env.addSource();
+  const input = payload({ modelId: modelKey(source.id, modelId) });
+  const dir = join(env.dir, 'image-tasks');
+  await writeFile(dir, '模拟目录不可用', { flag: 'wx' });
+  assert.equal((await env.generate(input)).status, 500);
+  await unlink(dir);
+  assert.equal(env.calls.length, 0);
+  const limits = imageDaily => env.app.access.setLimits(env.users.admin.id, env.users.member.id, { imageDaily, videoDaily: 1 });
+  await limits(0);
+  assert.equal((await env.generate(input)).status, 429);
+  await limits(1);
+  assert.equal((await env.generate(input)).status, 202);
+  assert.ok((await env.waitFor(input.requestId)).body.generation);
+  assert.equal((await env.app.access.status(env.users.member.id)).image.used, 1);
+  assert.equal(env.calls.length, 1);
+});
+
+test('未知生图只能由管理员核实，重复核对与重启不重复扣费或派发', async t => {
+  const env = await setup(t);
+  const source = await env.addSource();
+  env.mode('network');
+  const input = payload({ modelId: modelKey(source.id, modelId) });
+  const created = await env.generate(input);
+  const path = '/api/admin/access/reconcile-image';
+  const body = { userId: env.users.member.id, jobId: created.body.job.id, confirmed: true, note: '上游确认未接收' };
+  assert.equal((await env.waitFor(input.requestId)).body.job.status, 'submission_unknown');
+  assert.equal((await env.api('/api/admin/access')).body.pending[0].canReconcile, true);
+  assert.equal((await env.api(path, { method: 'POST', actor: 'member', body })).status, 403);
+  assert.equal((await env.api(path, { method: 'POST', body: { ...body, confirmed: false } })).status, 400);
+  assert.equal((await env.api('/api/admin/access/release', { method: 'POST', body })).status, 409);
+  const first = await env.api(path, { method: 'POST', body });
+  assert.equal(first.status, 200);
+  assert.equal(first.body.actual, 0);
+  assert.equal(first.body.actorId, env.users.admin.id);
+  await env.restart();
+  assert.deepEqual(await env.api(path, { method: 'POST', body }), first);
+  assert.equal((await env.generate(input)).status, 409);
+  assert.equal((await env.app.access.pending()).length, 0);
+  assert.equal(env.calls.length, 1);
+});
+
+test('长组合标识和参考图数量按模型能力校验，作品附件限制独立', async t => {
+  const env = await setup(t);
+  const id = '图'.repeat(199) + '/';
+  const source = await env.addSource({ models: [{ id, maxReferences: 20 }] });
+  const files = Array.from({ length: 21 }, () => new File([picture], 'ref.jpg', { type: 'image/jpeg' }));
+  for (const count of [12, 13, 20, 21]) {
+    const input = payload({ modelId: modelKey(source.id, id) });
+    const response = await env.generate(input, files.slice(0, count));
+    assert.equal(response.status, count > 20 ? 400 : 202);
+    if (count <= 20) {
+      const done = await env.waitFor(input.requestId);
+      assert.equal(done.body.generation.modelId, id);
+      assert.equal(env.calls.at(-1).options.body.getAll('image[]').length, count);
+    }
+  }
+});
+
+test('活动生图不能人工结算，未知请求按核对时已保存的部分图片计费', async t => {
+  const env = await setup(t);
+  const source = await env.addSource();
+  const input = payload({ modelId: modelKey(source.id, modelId), count: 2 });
+  env.mode('network');
+  let release;
+  env.delay(new Promise(resolve => { release = resolve; }));
+  const created = await env.generate(input);
+  assert.equal(created.status, 202);
+  const jobId = created.body.job.id, userId = env.users.member.id;
+  const reconcile = () => env.api('/api/admin/access/reconcile-image', {
+    method: 'POST', body: { userId, jobId, confirmed: true, note: '已核实来源任务结束' }
+  });
+  assert.equal((await reconcile()).status, 409);
+  release();
+  assert.equal((await env.waitFor(input.requestId)).body.job.status, 'submission_unknown');
+  const task = JSON.parse(await readFile(join(env.dir, 'image-tasks', jobId + '.json'), 'utf8'));
+  await env.app.generations.record(task.record, [new File([picture], 'one.jpg', { type: 'image/jpeg' })], task.author);
+  const confirmed = await reconcile();
+  assert.equal(confirmed.status, 200);
+  assert.equal(confirmed.body.actual, 1);
+  assert.deepEqual(await reconcile(), confirmed);
+  assert.equal((await env.app.access.status(userId)).image.used, 1);
+  assert.equal((await env.app.access.pending(userId)).length, 0);
+  assert.equal(env.calls.length, 1);
 });

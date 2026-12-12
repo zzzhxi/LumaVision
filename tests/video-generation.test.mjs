@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
@@ -453,4 +453,61 @@ test('作者删除待确认视频任务保留额度预占待管理员释放；�
   })).status, 200);
   const accessAfter = await (await env.http('/api/access', { actor: 'member' })).json();
   assert.equal(accessAfter.video.reserved, 0);
+});
+
+test('视频账本故障不占住调度槽，后台恢复后只结算一次', async t => {
+  const env = await setup(t, async url => {
+    if (url.endsWith('/videos')) return Response.json({ id: 'task_retry' });
+    if (url.endsWith('/task_retry')) return Response.json({ status: 'completed', url: '/v1/media/out.webm' });
+    return new Response(video);
+  });
+  const source = await env.addSource({ models: [{ id: 'generic-video', maxReferences: 20 }] });
+  const settle = env.app.access.settle;
+  let blocked = true;
+  env.app.access.settle = async (...args) => {
+    if (blocked) throw new Error('模拟结算失败');
+    return settle(...args);
+  };
+  const body = new FormData();
+  body.set('metadata', JSON.stringify(metadata({ modelId: env.modelId(source) })));
+  for (let i = 0; i < 13; i++) body.append('files', new File([picture], 'ref.jpg', { type: 'image/jpeg' }));
+  const response = await env.http(jobs, { method: 'POST', body, actor: 'member' });
+  assert.equal(response.status, 202);
+  const { job } = await response.json();
+  await env.until(job.id, 'succeeded', 'member');
+  const userId = env.users.member.id;
+  env.app.scheduler.acquire('image', userId, randomUUID())();
+  assert.equal((await env.app.access.lookupJob(userId, job.id)).status, 'pending');
+  blocked = false;
+  for (let n = 0; n < 100 && (await env.app.access.pending(userId)).length; n++) await delay(15);
+  assert.equal((await env.app.access.status(userId)).video.used, 1);
+  assert.equal(env.calls.filter(url => url.endsWith('/videos')).length, 1);
+});
+
+test('视频参考图无法清理时照常结算，恢复后自动完成清理且不重派', async t => {
+  let reference;
+  const env = await setup(t, async url => {
+    if (url.endsWith('/videos')) return Response.json({ id: 'task_cleanup' });
+    if (url.endsWith('/task_cleanup')) {
+      const [reservation] = await env.app.access.pending(env.users.member.id);
+      reference = join(env.storageRoot, 'video-jobs', reservation.jobId + '-ref-0');
+      // 参考图在上游接收后已移除。用空目录模拟该位置无法执行 unlink。
+      await mkdir(reference);
+      return Response.json({ status: 'completed', url: '/v1/media/out.webm' });
+    }
+    return new Response(video);
+  });
+  const source = await env.addSource();
+  const { job } = await env.submit(metadata({ modelId: env.modelId(source) }), true, 'member');
+  await env.until(job.id, 'succeeded', 'member');
+  const userId = env.users.member.id;
+  env.app.scheduler.acquire('image', userId, randomUUID())();
+  const saved = async () => JSON.parse(await readFile(join(env.storageRoot, 'video-jobs', job.id + '.json'), 'utf8'));
+  assert.equal((await saved()).cleanupPending, true);
+  assert.equal((await env.app.access.status(userId)).video.used, 1);
+  await rmdir(reference);
+  for (let n = 0; n < 100 && (await saved()).cleanupPending; n++) await delay(15);
+  assert.equal((await saved()).cleanupPending, false);
+  assert.equal((await env.app.access.status(userId)).video.used, 1);
+  assert.equal(env.calls.filter(url => url.endsWith('/videos')).length, 1);
 });

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { connectCdp } from '../muse-cdp.mjs';
 import {
@@ -351,4 +351,23 @@ test('quota tracking skips exhausted accounts, enforces 503 when all exhausted, 
   const q1AfterCookie = await store.getPublic(q1.id);
   assert.equal(q1AfterCookie.quotaExhausted, false);
   assert.equal(q1AfterCookie.quota, null);
+});
+
+test('账号统计写入失败后指定和自动选择都释放占用', async t => {
+  const root = await tempRoot(t, 'muse-claim-');
+  const store = createMuseAccounts(root);
+  await store.importAccounts({ mode: 'single', label: 'A', cookieText: 'hatch_sess=fixture' });
+  const account = await store.acquire();
+  store.release(account.id);
+  const path = join(root, 'muse', 'accounts.json');
+  for (const accountId of [account.id, null]) {
+    await rename(path, path + '.saved');
+    await mkdir(path);
+    await assert.rejects(store.acquire({ accountId }));
+    await rename(path, path + '.' + (accountId || 'auto'));
+    await rename(path + '.saved', path);
+    assert.equal((await store.getPublic(account.id)).busy, false);
+    assert.equal((await store.acquire({ accountId })).id, account.id);
+    store.release(account.id);
+  }
 });

@@ -35,10 +35,12 @@ const boolean = (value, fallback, label) => {
   return value;
 };
 
+// 200 个 UTF-16 码元，每个最多编码为 3 个 %XX 字节，另加 UUID 和分隔符。
+export const modelKeyLimit = 37 + 200 * 9;
 export const modelKey = (sourceId, modelId) => sourceId + ':' + encodeURIComponent(modelId);
 
 export function splitModelKey(value) {
-  const match = typeof value === 'string' && value.length <= 700 && /^([0-9a-f-]{36}):(.+)$/.exec(value);
+  const match = typeof value === 'string' && value.length <= modelKeyLimit && /^([0-9a-f-]{36}):(.+)$/.exec(value);
   if (!match || !sourceIdRule.test(match[1])) return null;
   try {
     const modelId = decodeURIComponent(match[2]);
@@ -109,9 +111,10 @@ export function videoModel(input = {}, previous = null) {
     1, 60, '最长视频时长');
   assert(minDuration <= maxDuration, '视频时长范围不正确。');
   const expanded = Array.from({ length: maxDuration - minDuration + 1 }, (_, index) => minDuration + index);
-  // 明确提交的旧列表优先保留；只有范围字段时展开为连续秒数。
+  // 旧模型可能只支持离散时长，编辑其他字段时保留原列表，修改范围才展开。
   const submittedList = Array.isArray(input.durations) && input.durations.length ? [...new Set(input.durations)] : null;
-  const durations = submittedList ?? (ranged ? expanded : (legacy ?? defaultDurations));
+  const unchanged = previous?.durations?.length && previous.minDuration === minDuration && previous.maxDuration === maxDuration;
+  const durations = submittedList ?? (unchanged ? [...previous.durations] : ranged ? expanded : (legacy ?? defaultDurations));
   assert(durations.every(value => Number.isInteger(value) && value >= minDuration && value <= maxDuration), '视频时长范围不正确。');
   return {
     id,

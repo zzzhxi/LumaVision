@@ -1,9 +1,9 @@
-import { mkdir, readFile, writeFile, rename, readdir, unlink, stat, open, copyFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, readdir, unlink, stat, open, copyFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { createRecordIndex, limitedRead } from './record-index.mjs';
-import { withWriteLock } from './write-lock.mjs';
+import { renameWithRetry, withWriteLock } from './write-lock.mjs';
 
 export const limits = { count:12, image:20*1024**2, video:100*1024**2, total:200*1024**2 };
 export class HttpError extends Error {
@@ -23,6 +23,13 @@ export function identify(bytes) {
   if(bytes.toString('ascii',4,8)==='ftyp'&&/^(isom|iso[2-9]|mp4[12]|avc1|M4V |MSNV)/.test(bytes.toString('ascii',8,12)))return {mime:'video/mp4',ext:'mp4',type:'video'};
   if(bytes.subarray(0,4).equals(Buffer.from([26,69,223,163]))&&bytes.subarray(0,256).includes(Buffer.from('webm')))return {mime:'video/webm',ext:'webm',type:'video'};
   return null;
+}
+// 历史记录只信任当前已发布的附件和有明确审核凭证的旧附件。
+function approvedMediaIds(work) {
+  return [...new Set([
+    ...(work?.approvedMediaIds || []),
+    ...(work && (work.status || 'published') === 'published' ? work.media.map(item => item.id) : [])
+  ])];
 }
 function cleanText(value,name,max,required=false){
   assert(typeof value==='string',`${name}格式不正确。`);const result=value.trim();
@@ -48,7 +55,7 @@ export function createStore(directory){
   async function all(){await ready;return [...(await index.snapshot()).records.values()];}
   async function commit(work){
     const temp=join(worksDir,`${work.id}.${randomUUID()}.tmp`);
-    try{await writeFile(temp,JSON.stringify(work,null,2),{flag:'wx'});await rename(temp,join(worksDir,`${work.id}.json`));index.upsert(work);}
+    try{await writeFile(temp,JSON.stringify(work,null,2),{flag:'wx'});await renameWithRetry(temp,join(worksDir,`${work.id}.json`));index.upsert(work);}
     finally{await unlink(temp).catch(error=>{if(error.code!=='ENOENT')console.warn('storage: 临时记录清理失败',work.id,error.code);});}
   }
   return {
@@ -101,7 +108,10 @@ export function createStore(directory){
           assert(typeof note==='string'&&note.trim().length>0&&note.trim().length<=200,'请填写 200 字以内的未通过原因。');
           reviewNote=note.trim();
         }
-        const work={...existing,status:decision==='approve'?'published':'rejected',reviewNote,reviewedAt:Date.now(),revision:existing.revision+1,updated:Date.now(),requestId:null};
+        const approved = decision === 'approve'
+          ? [...new Set([...approvedMediaIds(existing), ...existing.media.map(item => item.id)])]
+          : approvedMediaIds(existing);
+        const work={...existing,approvedMediaIds:approved,status:decision==='approve'?'published':'rejected',reviewNote,reviewedAt:Date.now(),revision:existing.revision+1,updated:Date.now(),requestId:null};
         await commit(work);return work;
       });
     },
@@ -175,6 +185,7 @@ export function createStore(directory){
           const work={id,title,prompt,model,category,ratio,type:attachments.some(m=>m.type==='video')?'video':attachments.length?'image':metadata.type,media:attachments,
             ...(actor?.generation?.modelId||existing?.modelId?{modelId:actor?.generation?.modelId||existing.modelId}:{}),
             ...(existing?.source||source?{source:existing?.source||source}:{}),
+            approvedMediaIds:approvedMediaIds(existing),
             historyMediaIds:[...new Set([...(existing?.historyMediaIds||[]),...(existing?.media||[]).map(item=>item.id)])],
             revision:(existing?.revision||0)+1,requestId:metadata.requestId,custom:true,uploaded:true,tags:[category],likes:0,
             status:source?'published':isDraft?'draft':isWithdrawn?'withdrawn':'pending',reviewNote:null,reviewedAt:source?Date.now():null,
@@ -203,7 +214,7 @@ export function createStore(directory){
         if(existing.status==='withdrawn')return existing;
         assert(existing.status!=='draft','发布草稿尚未发布，无需下架。',409);
         const now=Date.now();
-        const work={...existing,status:'withdrawn',withdrawnAt:now,withdrawnBy:actorId,withdrawnNote:requireNote?note.trim():null,revision:existing.revision+1,updated:now,requestId:null,
+        const work={...existing,approvedMediaIds:approvedMediaIds(existing),status:'withdrawn',withdrawnAt:now,withdrawnBy:actorId,withdrawnNote:requireNote?note.trim():null,revision:existing.revision+1,updated:now,requestId:null,
           privateMediaIds:[...new Set([...(existing.privateMediaIds||[]),...existing.media.map(item=>item.id)])]};
         await commit(work);return work;
       });
@@ -228,7 +239,7 @@ export function createStore(directory){
         const works=await Promise.all([...owners].map(get));
         assert(works.every(Boolean),'附件不存在。',404);
         assert(works.every(work=>work.media?.some(item=>item.id===name)||work.historyMediaIds?.includes(name)||work.privateMediaIds?.includes(name)||work.draftMediaIds?.includes(name)),'附件不存在。',404);
-        const publicMedia=works.every(work=>!work.deletedAt&&(work.status||'published')==='published'&&!work.privateMediaIds?.includes(name)&&!work.draftMediaIds?.includes(name));
+        const publicMedia=works.every(work=>!work.deletedAt&&(work.status||'published')==='published'&&approvedMediaIds(work).includes(name)&&!work.privateMediaIds?.includes(name)&&!work.draftMediaIds?.includes(name));
         return {path,size:info.size,mtimeMs:info.mtimeMs,private:!publicMedia,privateOwnerIds:works.map(work=>work.authorId).filter(Boolean)};
       }
       catch(error){if(error.code==='ENOENT')throw new HttpError(404,'附件不存在。');throw error;}

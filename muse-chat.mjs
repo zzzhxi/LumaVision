@@ -480,6 +480,14 @@ export function createMuseChat(storageRoot, {
       if (version !== undefined && Number(version) === thread.version) {
         return { unchanged: true, version: thread.version, quota: quotaStatus };
       }
+      // 生成记录可独立删除。只修正本次读取的副本，避免覆盖并发写入的对话。
+      const saved = thread.messages.flatMap(message => message.attachments || []).filter(item => item.savedGenerationId);
+      if (saved.length) {
+        const ids = new Set((await generations.listByAuthor(user.id)).map(record => record.id));
+        for (const attachment of saved) {
+          if (!ids.has(attachment.savedGenerationId)) attachment.savedGenerationId = null;
+        }
+      }
       return { thread, quota: quotaStatus };
     },
     async renameThread(user, threadId, { title }) {

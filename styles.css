@@ -316,7 +316,7 @@ footer>button{font-size:11px}
 .mini-form{padding:34px;display:flex;flex-direction:column;gap:14px;position:relative;max-width:440px;margin:auto}
 .mini-form h2{margin:0;font-size:22px;font-weight:600;letter-spacing:-.6px}
 .mini-form-actions{display:flex;justify-content:flex-end;gap:9px;margin-top:4px}
-.confirm-copy{margin:0;font-size:12px;line-height:1.85;color:#74747c}
+.confirm-copy{overflow-wrap:anywhere;margin:0;font-size:12px;line-height:1.85;color:#74747c}
 .mini-dialog{width:min(440px,calc(100vw - 24px))}
 .password-code-row{display:grid;grid-template-columns:1fr auto;gap:8px;align-items:end}
 .password-code-row .button{min-height:46px;white-space:nowrap}

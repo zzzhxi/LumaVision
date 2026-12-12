@@ -107,4 +107,9 @@ test('生成记录仅作者本人可永久删除，删除后图片与记录不�
   await assert.rejects(readFile(join(env.dir,'generations',record.id+'.json')),error=>error.code==='ENOENT');
   await assert.rejects(readFile(join(env.dir,'generated-media',record.media[0].id)),error=>error.code==='ENOENT');
   assert.equal((await remove(record.id,'creator')).status,404);
+  const restore=await fetch(env.url()+'/api/works/'+work.id+'/restore',{
+    method:'POST',headers:{cookie:env.users.creator.cookie},body:JSON.stringify({revision:work.revision+1})
+  });
+  assert.equal(restore.status,409);
+  assert.ok((await env.app.store.get(work.id)).deletedAt);
 });
