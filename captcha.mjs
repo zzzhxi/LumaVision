@@ -79,7 +79,7 @@ function encodePng(width, height, pixels) {
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     pngChunk('IHDR', header),
-    pngChunk('IDAT', deflateSync(rows, { level: 9 })),
+    pngChunk('IDAT', deflateSync(rows, { level: 2 })),
     pngChunk('IEND', Buffer.alloc(0))
   ]);
 }

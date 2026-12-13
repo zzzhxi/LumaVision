@@ -67,6 +67,7 @@ async function setup(t, { timeoutMs = 1000 } = {}) {
       if (options.signal.aborted) fail(); else options.signal.addEventListener('abort', fail, { once: true });
     });
     if (mode === 'network') throw new Error('network failure ' + key);
+    if (mode === 'gateway504') return new Response('gateway timeout', { status: 504 });
     if (mode === 'auth') return Response.json({ error: { message: key } }, { status: 401 });
     if (mode === 'rate') return Response.json({ error: { message: 'rate limit' } }, { status: 429 });
     if (mode === 'size') return Response.json({ error: { message: 'unsupported size ' + key } }, { status: 400 });
@@ -680,4 +681,27 @@ test('活动生图不能人工结算，未知请求按核对时已保存的部�
   assert.equal((await env.app.access.status(userId)).image.used, 1);
   assert.equal((await env.app.access.pending(userId)).length, 0);
   assert.equal(env.calls.length, 1);
+});
+
+test('终态生图任务剥离明文密钥；上游 504 进入待确认并保留额度', async t => {
+  const env = await setup(t);
+  const source = await env.addSource();
+  const okInput = payload({ modelId: modelKey(source.id, modelId) });
+  const okCreated = await env.generate(okInput);
+  assert.equal(okCreated.status, 202);
+  const okDone = await env.waitFor(okInput.requestId);
+  assert.equal(okDone.body.generation.status, 'succeeded');
+  const okSaved = await readFile(join(env.dir, 'image-tasks', okDone.body.generation.id + '.json'), 'utf8');
+  assert.equal(okSaved.includes(key), false);
+
+  env.mode('gateway504');
+  const timeoutInput = payload({ modelId: modelKey(source.id, modelId) });
+  const created504 = await env.generate(timeoutInput);
+  assert.equal(created504.status, 202);
+  const done504 = await env.waitFor(timeoutInput.requestId);
+  assert.equal(done504.body.job.status, 'submission_unknown');
+  const saved504 = await readFile(join(env.dir, 'image-tasks', created504.body.job.id + '.json'), 'utf8');
+  assert.equal(saved504.includes(key), false);
+  const access = (await env.api('/api/access', { actor: 'member' })).body;
+  assert.equal(access.image.reserved, 1);
 });

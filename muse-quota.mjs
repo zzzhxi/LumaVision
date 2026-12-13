@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { HttpError } from './storage.mjs';
+import { renameWithRetry } from './write-lock.mjs';
 
 const DEFAULT_LIMITS = { imageDaily: 20, videoDaily: 5 };
 const RECENT_LIMIT = 20;
@@ -11,7 +12,7 @@ export const VIDEO_QUOTA_UNIT_SECONDS = 10;
 export const VIDEO_QUOTA_TOLERANCE_SECONDS = 0.5;
 
 export function videoQuotaUnits(duration) {
-  if (!Number.isFinite(duration) || duration <= 0) return 1;
+  if (!Number.isFinite(duration) || duration <= 0 || duration > 86400) return 1;
   if (duration <= VIDEO_QUOTA_UNIT_SECONDS + VIDEO_QUOTA_TOLERANCE_SECONDS) return 1;
   return Math.max(1, Math.ceil((duration - VIDEO_QUOTA_TOLERANCE_SECONDS) / VIDEO_QUOTA_UNIT_SECONDS));
 }
@@ -74,7 +75,7 @@ export function createMuseQuota(storageRoot, { isActiveUser, now = Date.now }) {
     const temp = `${filePath}.${randomUUID()}.tmp`;
     try {
       await writeFile(temp, JSON.stringify(next, null, 2), { flag: 'wx', mode: 0o600, flush: true });
-      await rename(temp, filePath);
+      await renameWithRetry(temp, filePath);
     } catch (error) {
       await unlink(temp).catch(cleanupError => {
         if (cleanupError.code !== 'ENOENT') throw cleanupError;

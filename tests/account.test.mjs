@@ -506,3 +506,74 @@ test('注册、重置和改密按服务器时钟判定过期，不接受客户�
   assert.equal((await send('/api/user/password',{code:env.codes.get('password:'+email),challengeId:change.challengeId})).status,401);
   assert.equal((await authenticate(env,email)).status,200);
 });
+
+test('重置密码使所有旧会话失效；修改密码保留当前会话并使其他旧会话失效',async t=>{
+  const now=Date.now();
+  let time=now;
+  const env=await setup(t,null,{authClock:()=>time});
+  const email='session-revoke@test.dev';
+  const s1=await login(env,email,PASSWORD);
+  const s2=await authenticate(env,email,PASSWORD);
+  const cookie2=s2.headers.get('set-cookie').split(';')[0];
+  assert.equal((await json(env,'/api/auth/me',{headers:{cookie:s1.cookie}})).body.user.id,s1.user.id);
+  assert.equal((await json(env,'/api/auth/me',{headers:{cookie:cookie2}})).body.user.id,s1.user.id);
+
+  // 修改密码保留当前会话 cookie2，淘汰另一设备的旧会话 s1.cookie。
+  time+=1000;
+  const pwCode=await json(env,'/api/auth/password/code',{method:'POST',body:{},headers:{cookie:cookie2}});
+  assert.equal(pwCode.status,200);
+  const changed=await json(env,'/api/user/password',{method:'POST',body:{code:env.codes.get(`password:${email}`),challengeId:pwCode.body.challengeId,password:'NewPass123'},headers:{cookie:cookie2}});
+  assert.equal(changed.status,200);
+  assert.equal((await json(env,'/api/auth/me',{headers:{cookie:cookie2}})).body.user.id,s1.user.id);
+  assert.equal((await json(env,'/api/auth/me',{headers:{cookie:s1.cookie}})).body.user,null);
+
+  // 重置密码使全部旧会话（含 cookie2）失效。
+  time+=1000;
+  const resetCode=await json(env,'/api/auth/password/reset/code',{method:'POST',body:{email}});
+  assert.equal(resetCode.status,200);
+  const reset=await json(env,'/api/auth/password/reset',{method:'POST',body:{email,code:env.codes.get(`reset:${email}`),challengeId:resetCode.body.challengeId,password:'ResetPass123'}});
+  assert.equal(reset.status,200);
+  assert.equal((await json(env,'/api/auth/me',{headers:{cookie:cookie2}})).body.user,null);
+});
+
+test('图形验证码消费后释放容量；登录失败满 2000 条保护活跃锁定账号且同邮箱并发不绕过锁定',async t=>{
+  const now=Date.now();
+  const env=await setup(t,null,{authClock:()=>now});
+
+  // 图形验证码写满 300 条并消费 1 条后，容量立即恢复，不再占用到过期。
+  const list=[];
+  for(let i=0;i<300;i++)list.push(await env.auth.createCaptcha(now));
+  await assert.rejects(env.auth.createCaptcha(now),{status:429});
+  const targetEmail='cap-free@test.dev';
+  const regCode=await env.auth.requestCode(targetEmail,{purpose:'register',requireNew:true},now);
+  await env.auth.register({
+    email:targetEmail,
+    code:env.codes.get(`register:${targetEmail}`),
+    challengeId:regCode.challengeId,
+    password:PASSWORD,
+    captchaId:list[0].challengeId,
+    captcha:CAPTCHA
+  });
+  const freed=await env.auth.createCaptcha(now);
+  assert.ok(freed.challengeId);
+
+  // 先锁定一个目标账号，再制造 2005 个未锁定的单次失败记录，目标账号仍保持锁定。
+  const victim='victim-lock@test.dev';
+  for(let i=0;i<5;i++){
+    await assert.rejects(env.auth.loginWithPassword(victim,'Wrong123',now),{status:401});
+  }
+  await assert.rejects(env.auth.loginWithPassword(victim,'Wrong123',now),{status:429});
+  for(let i=0;i<2005;i+=16){
+    const batch=Array.from({length:Math.min(16,2005-i)},(_,k)=>env.auth.loginWithPassword(`noise-${i+k}@test.dev`,'Wrong123',now));
+    await Promise.all(batch.map(p=>assert.rejects(p,{status:401})));
+  }
+  await assert.rejects(env.auth.loginWithPassword(victim,'Wrong123',now),{status:429});
+
+  // 同邮箱并发 6 次错误密码：第 6 次必须触发 429 锁定，不能全部 401 绕过。
+  const concurrentUser='concurrent-lock@test.dev';
+  const attempts=await Promise.allSettled(
+    Array.from({length:6},()=>env.auth.loginWithPassword(concurrentUser,'Wrong123',now))
+  );
+  assert.equal(attempts.filter(r=>r.reason?.status===401).length,5);
+  assert.equal(attempts.filter(r=>r.reason?.status===429).length,1);
+});

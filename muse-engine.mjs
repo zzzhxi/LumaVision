@@ -228,7 +228,7 @@ export function filterNewAttachments(atts, baselineSrcs = new Set()) {
   });
 }
 
-const MIME_TO_EXT = {
+export const MIME_TO_EXT = {
   'image/jpeg': '.jpg',
   'image/png': '.png',
   'image/gif': '.gif',
@@ -371,15 +371,21 @@ export async function parseMp4Duration(fh, totalSize) {
   const mvhd = await findBox(moov.body, moov.end, 'mvhd');
   if (!mvhd || mvhd.end - mvhd.body < 20) return null;
   const data = await readRange(fh, mvhd.body, Math.min(40, mvhd.end - mvhd.body));
-  if (data[0] === 1) {
+  const version = data[0];
+  if (version === 1) {
     if (data.length < 32) return null;
     const scale = data.readUInt32BE(20);
-    const duration = Number(data.readBigUInt64BE(24));
-    return scale ? duration / scale : null;
+    const rawDuration = data.readBigUInt64BE(24);
+    if (!scale || rawDuration === 0n || rawDuration === 0xffffffffffffffffn) return null;
+    const seconds = Number(rawDuration) / scale;
+    return Number.isFinite(seconds) && seconds > 0 && seconds <= 86400 ? seconds : null;
   }
+  if (version !== 0) return null;
   const scale = data.readUInt32BE(12);
-  const duration = data.readUInt32BE(16);
-  return scale ? duration / scale : null;
+  const rawDuration = data.readUInt32BE(16);
+  if (!scale || rawDuration === 0 || rawDuration === 0xffffffff) return null;
+  const seconds = rawDuration / scale;
+  return Number.isFinite(seconds) && seconds > 0 && seconds <= 86400 ? seconds : null;
 }
 
 /**
@@ -1009,7 +1015,7 @@ export function createMuseEngine(storageRoot) {
 
   async function ensureBrowser() {
     if (closing) throw new MuseGenerationError('服务正在关闭，无法启动浏览器。');
-    if (spawnedProc && spawnedProc.exitCode === null && browserCdp) return browserCdp;
+    if (spawnedProc && spawnedProc.exitCode === null && browserCdp && !browserCdp.closed) return browserCdp;
     if (startPromise) return startPromise;
 
     startPromise = (async () => {
@@ -1045,7 +1051,7 @@ export function createMuseEngine(storageRoot) {
         '--autoplay-policy=no-user-gesture-required',
         '--window-size=1440,2400',
         `--remote-debugging-port=${Number.isInteger(debugPort) ? debugPort : 0}`,
-        '--remote-allow-origins=*',
+        '--remote-debugging-address=127.0.0.1',
         `--user-data-dir=${profileDir}`,
         'about:blank'
       ];
@@ -1097,7 +1103,17 @@ export function createMuseEngine(storageRoot) {
         await delay(200);
       }
       if (!wsUrl) throw new MuseGenerationError('等待 Chromium CDP 端口就绪超时。');
-      browserCdp = await connectCdp(wsUrl, { timeoutMs: 120_000 });
+      if (closing) throw new MuseGenerationError('服务正在关闭，无法启动浏览器。');
+      const client = await connectCdp(wsUrl, { timeoutMs: 120_000 });
+      if (closing) {
+        client.close();
+        throw new MuseGenerationError('服务正在关闭，无法启动浏览器。');
+      }
+      client.onClose(() => {
+        if (browserCdp === client) browserCdp = null;
+        if (!closing && spawnedProc === proc && proc.exitCode === null) proc.kill();
+      });
+      browserCdp = client;
       return browserCdp;
     })();
 
@@ -1807,11 +1823,13 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
         const info = probeRaw ? JSON.parse(probeRaw) : null;
         if (info?.ok && info.b64) {
           const buf = Buffer.from(info.b64, 'base64');
+          const sniffed = sniffAttachmentMime(buf.subarray(0, 512), selectedSrc, info.mime);
+          if (!sniffed?.startsWith('image/')) return null;
           const sha256 = createHash('sha256').update(buf).digest('hex');
-          const ext = pickExt(info.mime, selectedSrc, false);
+          const ext = MIME_TO_EXT[sniffed] || '.png';
           const tempPath = join(turnDownloadDir, `${randomUUID()}${ext}`);
           await writeFile(tempPath, buf, { mode: 0o600 });
-          return { tempPath, mime: info.mime || EXT_TO_MIME[ext] || 'image/png', name: `muse-image${ext}`, width: outW, height: outH, sha256 };
+          return { tempPath, mime: sniffed, name: `muse-image${ext}`, width: outW, height: outH, sha256 };
         }
       }
 
@@ -1892,7 +1910,13 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
         continue;
       }
     } else {
-      extracted = await extractSingleMedia(att, isVideo);
+      try {
+        extracted = await extractSingleMedia(att, isVideo);
+      } catch (error) {
+        if (signal?.aborted || error instanceof MuseCancelledError) throw new MuseCancelledError();
+        missing++;
+        continue;
+      }
     }
     if (!extracted) {
       missing++;

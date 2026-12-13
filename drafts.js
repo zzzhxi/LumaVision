@@ -1,5 +1,13 @@
 // Draft previews stay separate from generation references and publishing attachments.
-const imagePath = value => typeof value === 'string' && /^\/(?:assets\/[\w-]+\.(?:jpg|png|webp|svg)|media\/[\w.-]+\.(?:jpg|jpeg|png|webp|gif))$/i.test(value) ? value : null;
+const appPath = typeof location !== 'undefined' && /^https?:$/.test(location.protocol)
+  ? new URL('./', import.meta.url).pathname
+  : '/';
+const imagePath = value => {
+  if (typeof value !== 'string') return null;
+  const normalized = appPath !== '/' && value.startsWith(appPath) ? '/' + value.slice(appPath.length) : value;
+  if (!/^\/(?:assets\/[\w-]+\.(?:jpg|png|webp|svg)|media\/[\w.-]+\.(?:jpg|jpeg|png|webp|gif))$/i.test(normalized)) return null;
+  return appPath !== '/' ? `${appPath}${normalized.slice(1)}` : normalized;
+};
 const sourceImage = source => imagePath(source?.media?.find(media => media.type === 'image')?.url) || imagePath(source?.image);
 
 export function draftPreview(draft, sources = []) {

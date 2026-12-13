@@ -3,6 +3,7 @@ import { mkdir, stat, rename, unlink, access } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { HttpError } from './storage.mjs';
+import { renameWithRetry } from './write-lock.mjs';
 
 export function createDerivatives(root,{ffmpeg=process.env.LUMA_FFMPEG||resolve(import.meta.dirname,'tools/media/ffmpeg.exe')}={}) {
   const directory=join(root,'derived-media'),jobs=new Map(),waiting=[];
@@ -32,7 +33,7 @@ export function createDerivatives(root,{ffmpeg=process.env.LUMA_FFMPEG||resolve(
       if(waiting.length>=100)throw new HttpError(503,'封面处理繁忙，请稍后重试。');
       const promise=new Promise((resolveJob,reject)=>waiting.push({key,resolve:resolveJob,reject,async run(){
         const temp=join(directory,key+'.'+randomUUID()+'.tmp');
-        try{await run(media.path,temp,width);const info=await stat(temp);if(!info.size||info.size>2*1024**2)throw new HttpError(503,'封面输出过大。');await rename(temp,path);}
+        try{await run(media.path,temp,width);const info=await stat(temp);if(!info.size||info.size>2*1024**2)throw new HttpError(503,'封面输出过大。');await renameWithRetry(temp,path);}
         finally{await unlink(temp).catch(error=>{if(error.code!=='ENOENT')throw error;});}
       }}));
       jobs.set(key,promise);pump();

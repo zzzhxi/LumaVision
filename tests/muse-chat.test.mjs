@@ -1716,3 +1716,166 @@ test('Muse video quota bills stitched videos per 10s, allows in-flight overage, 
   assert.equal(msg3.usage.hiddenVideos, 1);
   assert.deepEqual(done3.quota.video, { limit: 5, used: 7, remaining: 0 });
 });
+
+test('parseMp4Duration filters unknown duration sentinels and malformed pendingQuotaDate does not block Muse startup', async t => {
+  const root = await mkdtemp(join(parent, 'muse-mp4-sentinel-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const ftyp = Buffer.from('000000146674797069736f6d0000020069736f6d', 'hex');
+  // v0 unknown duration sentinel (0xFFFFFFFF)
+  const mvhdV0 = Buffer.alloc(108);
+  mvhdV0.writeUInt32BE(108, 0);
+  mvhdV0.write('mvhd', 4, 'ascii');
+  mvhdV0.writeUInt32BE(1000, 20);
+  mvhdV0.writeUInt32BE(0xffffffff, 24);
+  const moovV0 = Buffer.alloc(8 + mvhdV0.length);
+  moovV0.writeUInt32BE(moovV0.length, 0);
+  moovV0.write('moov', 4, 'ascii');
+  mvhdV0.copy(moovV0, 8);
+  const v0File = join(root, 'sentinel-v0.mp4');
+  await writeFile(v0File, Buffer.concat([ftyp, moovV0]));
+  const fh0 = await open(v0File, 'r');
+  try {
+    assert.equal(await parseMp4Duration(fh0, (await fh0.stat()).size), null);
+  } finally {
+    await fh0.close();
+  }
+
+  // v1 unknown duration sentinel (0xFFFFFFFFFFFFFFFF) with scale=1
+  const mvhdV1 = Buffer.alloc(120);
+  mvhdV1.writeUInt32BE(120, 0);
+  mvhdV1.write('mvhd', 4, 'ascii');
+  mvhdV1[8] = 1; // version 1
+  mvhdV1.writeUInt32BE(1, 28); // timescale=1
+  mvhdV1.writeBigUInt64BE(0xffffffffffffffffn, 32); // 64-bit unknown duration
+  const moovV1 = Buffer.alloc(8 + mvhdV1.length);
+  moovV1.writeUInt32BE(moovV1.length, 0);
+  moovV1.write('moov', 4, 'ascii');
+  mvhdV1.copy(moovV1, 8);
+  const v1File = join(root, 'sentinel-v1.mp4');
+  await writeFile(v1File, Buffer.concat([ftyp, moovV1]));
+  const fh1 = await open(v1File, 'r');
+  try {
+    assert.equal(await parseMp4Duration(fh1, (await fh1.stat()).size), null);
+  } finally {
+    await fh1.close();
+  }
+
+  // Existing thread with corrupt pendingQuotaDate must not reject createMuseChat().ready
+  const userId = `user-${randomUUID()}`;
+  const threadId = `mchat-${randomUUID()}`;
+  const threadDir = join(root, 'muse-chat', 'threads', userId);
+  await mkdir(threadDir, { recursive: true });
+  await writeFile(join(threadDir, `${threadId}.json`), JSON.stringify({
+    id: threadId,
+    authorId: userId,
+    title: '异常待结算',
+    status: 'idle',
+    version: 1,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    messages: [{
+      id: `msg-${randomUUID()}`,
+      turnId: `mturn-${randomUUID()}`,
+      role: 'assistant',
+      stage: 'completed',
+      text: '',
+      attachments: [],
+      usage: { images: 0, videos: 1e30, hiddenImages: 0, hiddenVideos: 0 },
+      pendingQuotaDate: '2026-12-12',
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    }]
+  }));
+  const chat = createMuseChat(root, {
+    isActiveUser: async id => (id === userId ? { id: userId, role: 'user', nickname: 'U' } : null)
+  });
+  await chat.ready;
+  await chat.close();
+});
+
+test('Muse 校验伪造图片、支持大写后缀下载、删除对话清理非归档附件并允许首轮认证失败后换号重试', async t => {
+  const jpgBytes = await readFile(new URL('../assets/aurora.jpg', import.meta.url));
+  let phase = 1;
+  const driver = {
+    async runTurn({ account }) {
+      const downloadDir = await mkdtemp(join(parent, 'muse-b2-'));
+      if (phase === 1) {
+        await rm(downloadDir, { recursive: true, force: true });
+        throw new MuseAuthError('token expired');
+      }
+      if (phase === 2) {
+        const fakeImg = join(downloadDir, 'fake.png');
+        const upperJpg = join(downloadDir, 'PHOTO.JPG');
+        const docFile = join(downloadDir, 'notes.bin');
+        await writeFile(fakeImg, 'plain text pretending to be png');
+        await writeFile(upperJpg, jpgBytes);
+        await writeFile(docFile, 'assistant doc bytes');
+        return {
+          threadUrl: `https://muse.ai/thread/${randomUUID()}`,
+          text: 'mixed media',
+          museBubbleCount: 1,
+          media: [
+            { tempPath: fakeImg, mime: 'image/png', name: 'fake.png' },
+            { tempPath: upperJpg, mime: 'image/jpeg', name: 'PHOTO.JPG' },
+            { type: 'document', tempPath: docFile, name: 'notes.txt', mime: 'text/plain' }
+          ],
+          downloadDir
+        };
+      }
+      await rm(downloadDir, { recursive: true, force: true });
+      return { text: 'ok' };
+    },
+    async testAccount() { return { ok: true }; },
+    async close() {}
+  };
+
+  const env = await setup(t, driver);
+  await env.http('/api/admin/muse-chat/config', { method: 'PUT', body: { enabled: true } });
+  await env.http('/api/admin/muse-chat/accounts', {
+    method: 'POST',
+    body: { mode: 'single', label: 'A1', cookieText: 'hatch_sess=s1' }
+  });
+
+  // 首轮认证失败（无其他健康号），新对话尚未建立官网链接，后续导入新号应可重试。
+  const thread = (await env.http('/api/muse-chat/threads', { actor: 'member', method: 'POST', body: {} })).body.thread;
+  const formRef = new FormData();
+  formRef.set('metadata', JSON.stringify({ text: 'first' }));
+  formRef.append('files', new File([Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj')], 'ref.pdf', { type: 'application/pdf' }));
+  assert.equal((await env.http(`/api/muse-chat/threads/${thread.id}/messages`, {
+    actor: 'member', method: 'POST', body: formRef
+  })).status, 202);
+  const failedTurn = await waitTurnIdle(env, thread.id, 'member');
+  assert.equal(failedTurn.thread.messages.at(-1).stage, 'failed');
+
+  await env.http('/api/admin/muse-chat/accounts', {
+    method: 'POST',
+    body: { mode: 'single', label: 'A2', cookieText: 'hatch_sess=s2' }
+  });
+  phase = 2;
+  assert.equal((await env.http(`/api/muse-chat/threads/${thread.id}/messages`, {
+    actor: 'member', method: 'POST', body: { text: 'retry after auth fail' }
+  })).status, 202);
+  const okTurn = await waitTurnIdle(env, thread.id, 'member');
+  const reply = okTurn.thread.messages.at(-1);
+  assert.equal(reply.stage, 'completed');
+  // 伪造文本被拒绝且计入缺失；有效大写 .JPG 归一化为小写并入库；文档保留。
+  assert.match(reply.error, /1 个 Muse 附件未能读取/);
+  assert.equal(reply.usage.images, 1);
+  assert.equal(okTurn.quota.image.used, 1);
+
+  const imgAtt = reply.attachments.find(a => a.type === 'image');
+  const docAtt = reply.attachments.find(a => a.type === 'document');
+  const refAtt = okTurn.thread.messages[0].attachments[0];
+  assert.ok(imgAtt.id.endsWith('.jpg'));
+  assert.equal((await env.http(imgAtt.url, { actor: 'member' })).status, 200);
+  const adminMedia = (await env.http('/api/admin/muse-chat/media')).body;
+  assert.ok(adminMedia.items.some(item => item.id === imgAtt.id));
+
+  // 删除对话后：吊销参考文件与助手文档的站内访问链接，运营归档图片仍在后台可查。
+  assert.equal((await env.http(`/api/muse-chat/threads/${thread.id}`, { actor: 'member', method: 'DELETE' })).status, 200);
+  assert.equal((await env.http(refAtt.url, { actor: 'member' })).status, 404);
+  assert.equal((await env.http(docAtt.url, { actor: 'member' })).status, 404);
+  assert.equal((await env.http(imgAtt.url, { actor: 'member' })).status, 404);
+  assert.equal((await env.http(`/api/admin/muse-chat/media/${imgAtt.id}`, { method: 'HEAD' })).status, 200);
+});

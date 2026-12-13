@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { identify, limits, HttpError } from './storage.mjs';
 import { createRecordIndex, limitedRead } from './record-index.mjs';
-import { withWriteLock } from './write-lock.mjs';
+import { withWriteLock, renameWithRetry } from './write-lock.mjs';
 
 const idRule=/^generation-[0-9a-f-]{36}$/;
 export const generatedMediaExtension='jpg|png|webp|gif|mp4|webm';
@@ -57,9 +57,9 @@ export function createGenerationStore(root){
         try{
           for(const item of pending){await writeFile(join(mediaDir,item.media.id),item.bytes,{flag:'wx'});written.push(item.media.id);}
           const created=Date.now(),record={...metadata,generated:true,type:'image',status:'succeeded',authorId:author.id,author:author.nickname,media:pending.map(item=>item.media),tags:[metadata.category],likes:0,subtitle:'创作台生成图片',created,updated:created,color:'#a6b3c5'};
-          await writeFile(temp,JSON.stringify(record,null,2),{flag:'wx'});await rename(temp,join(recordsDir,id+'.json'));index.upsert(record);
+          await writeFile(temp,JSON.stringify(record,null,2),{flag:'wx'});await renameWithRetry(temp,join(recordsDir,id+'.json'));index.upsert(record);
           return record;
-        }catch(error){await Promise.all(written.map(name=>unlink(join(mediaDir,name))));throw error;}
+        }catch(error){await Promise.all(written.map(name=>unlink(join(mediaDir,name)).catch(()=>{})));throw error;}
         finally{await unlink(temp).catch(error=>{if(error.code!=='ENOENT')throw error;});}
       };
       const next=queue.then(()=>withWriteLock(root,id,save));queue=next.catch(()=>{});return next;
@@ -67,32 +67,36 @@ export function createGenerationStore(root){
     async recordVideo(job,file){
       await ready;
       assert(idRule.test(job.generationId),'生成记录编号不正确。');
-      const existing=await get(job.generationId);
-      if(existing)return existing;
+      const id=job.generationId;
       assert(file.size>0&&file.size<=limits.video,'生成视频为空或超过 100 MiB。',413);
       const handle=await open(file.path,'r'),bytes=Buffer.alloc(Math.min(file.size,256));
       try{await handle.read(bytes);}finally{await handle.close();}
       const format=identify(bytes);
       assert(format?.type==='video','生成结果必须是有效的 MP4 或 WebM。',415);
-      const id=job.generationId,name=id.slice('generation-'.length)+'.'+format.ext;
-      const target=join(mediaDir,name),temp=join(recordsDir,id+'.video.tmp');
-      const media={id:name,url:'/generation-media/'+name,type:'video',mime:format.mime,name:'生成视频.'+format.ext,size:file.size,hash:file.hash};
-      const created=Date.now(),record={id,title:job.title,prompt:job.prompt,model:job.model,modelId:job.modelId,modelName:job.modelAlias,category:job.category,
-        sourceId:job.sourceId,sourceName:job.sourceName,ratio:job.ratio,requestedDuration:job.duration,
-        provider:job.sourceType==='muse'?'Muse':'OpenAI-compatible',providerResultId:job.upstreamId,generated:true,type:'video',
-        status:'succeeded',authorId:job.authorId,author:job.author,media:[media],tags:[job.category],likes:0,
-        subtitle:'创作台生成视频',created,updated:created,color:'#a6b3c5'};
-      try{
-        // The one video worker uses a stable file name and can recover before the record commit.
-        await copyFile(file.path,target);
-        await writeFile(temp,JSON.stringify(record,null,2));
-        await rename(temp,join(recordsDir,id+'.json'));
-      }catch(error){
-        await Promise.all([target,temp].map(path=>unlink(path).catch(failure=>{if(failure.code!=='ENOENT')throw failure;})));
-        throw error;
-      }
-      index.upsert(record);
-      return record;
+      const save=async()=>{
+        const existing=await get(id);
+        if(existing)return existing;
+        const name=id.slice('generation-'.length)+'.'+format.ext;
+        const target=join(mediaDir,name),temp=join(recordsDir,id+'.video.tmp');
+        const media={id:name,url:'/generation-media/'+name,type:'video',mime:format.mime,name:'生成视频.'+format.ext,size:file.size,hash:file.hash};
+        const created=Date.now(),record={id,title:job.title,prompt:job.prompt,model:job.model,modelId:job.modelId,modelName:job.modelAlias,category:job.category,
+          sourceId:job.sourceId,sourceName:job.sourceName,ratio:job.ratio,requestedDuration:job.duration,
+          provider:job.sourceType==='muse'?'Muse':'OpenAI-compatible',providerResultId:job.upstreamId,generated:true,type:'video',
+          status:'succeeded',authorId:job.authorId,author:job.author,media:[media],tags:[job.category],likes:0,
+          subtitle:'创作台生成视频',created,updated:created,color:'#a6b3c5'};
+        try{
+          // The one video worker uses a stable file name and can recover before the record commit.
+          await copyFile(file.path,target);
+          await writeFile(temp,JSON.stringify(record,null,2));
+          await renameWithRetry(temp,join(recordsDir,id+'.json'));
+        }catch(error){
+          await Promise.all([target,temp].map(path=>unlink(path).catch(()=>{})));
+          throw error;
+        }
+        index.upsert(record);
+        return record;
+      };
+      const next=queue.then(()=>withWriteLock(root,id,save));queue=next.catch(()=>{});return next;
     },
     async outputFile(media){
       assert(fileRule.test(media.id),'生成媒体不存在。',404);

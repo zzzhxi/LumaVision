@@ -7,7 +7,7 @@ import { renderCaptcha, CAPTCHA_ALPHABET } from './captcha.mjs';
 import { REGISTRATION_EMAIL_DOMAIN_VALUES, emailDomain } from './email-domains.js';
 import { SOCIAL_PLATFORMS } from './social-platforms.js';
 import { HttpError } from './storage.mjs';
-import { withWriteLock } from './write-lock.mjs';
+import { withWriteLock, renameWithRetry } from './write-lock.mjs';
 
 const assert=(condition,message,status=400)=>{if(!condition)throw new HttpError(status,message);};
 const emailRule=/^[^\s@]{1,64}@[^\s@]{1,255}\.[^\s@]{2,}$/;
@@ -77,6 +77,7 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
   const authDir=join(directory,'auth');
   let queue=Promise.resolve();
   const loginFailures=new Map();
+  const loginQueues=new Map();
   const allowedRegistrationDomains=registrationEmailDomains===null?null:new Set(registrationEmailDomains.map(domain=>String(domain).toLowerCase()));
   const ready=mkdir(authDir,{recursive:true});
   const serial=fn=>{const next=queue.then(()=>withWriteLock(directory,'auth',fn));queue=next.catch(()=>{});return next;};
@@ -96,7 +97,7 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
   }
   async function writeJson(name,value){
     const temp=fileName(`${name}.${randomUUID()}.tmp`);
-    try{await writeFile(temp,JSON.stringify(value),'utf8');await rename(temp,fileName(name));}
+    try{await writeFile(temp,JSON.stringify(value),'utf8');await renameWithRetry(temp,fileName(name));}
     finally{await unlink(temp).catch(error=>{if(error.code!=='ENOENT')throw error;});}
   }
   const loadUsers=()=>readJson('users.json',{users:{}});
@@ -189,6 +190,16 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
     for(const key of Object.keys(codes.reservations||{}))if(matches(key)){delete codes.reservations[key];codesChanged=true;}
     if(codesChanged)await writeJson('codes.json',codes);
   }
+  async function revokeUserSessions(userId,keepToken=null,now=clock()){
+    const sessions=await loadSessions();
+    let changed=false;
+    for(const [token,session] of Object.entries(sessions.sessions||{})){
+      if(session.userId!==userId)continue;
+      if(keepToken&&token===keepToken){session.createdAt=now;changed=true;}
+      else{delete sessions.sessions[token];changed=true;}
+    }
+    if(changed)await writeJson('sessions.json',sessions);
+  }
   return {
     ready,
     normalizeEmail,
@@ -242,18 +253,18 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
     },
     async createCaptcha(now=clock()){
       await ready;
-      const generated=captchaFactory();
-      const text=String(generated.text).toUpperCase();
-      const challengeId=randomUUID();
-      await serial(async()=>{
+      return serial(async()=>{
         const data=await loadCaptchas();
         data.captchas||={};
-        for(const [key,entry] of Object.entries(data.captchas))if(entry.expiresAt<=now)delete data.captchas[key];
+        for(const [key,entry] of Object.entries(data.captchas))if(entry.expiresAt<=now||entry.consumed)delete data.captchas[key];
         assert(Object.keys(data.captchas).length<CAPTCHA_MAX_ENTRIES,'图形验证码请求过于频繁，请稍后再试。',429);
+        const generated=await captchaFactory();
+        const text=String(generated.text).toUpperCase();
+        const challengeId=randomUUID();
         data.captchas[challengeId]={hash:secretHash(challengeId,text),expiresAt:now+CAPTCHA_TTL,consumed:false};
         await writeJson('captchas.json',data);
+        return {challengeId,image:`data:image/png;base64,${Buffer.from(generated.image).toString('base64')}`,expiresAt:now+CAPTCHA_TTL};
       });
-      return {challengeId,image:`data:image/png;base64,${Buffer.from(generated.image).toString('base64')}`,expiresAt:now+CAPTCHA_TTL};
     },
     async register({email:rawEmail,code,challengeId,password,captchaId,captcha}={}){
       await ready;
@@ -284,23 +295,40 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
     async loginWithPassword(rawEmail,password,now=Date.now()){
       await ready;
       const email=normalizeEmail(rawEmail);
-      const failure=loginFailures.get(email);
-      if(failure&&failure.lockedUntil<=now&&now-(failure.updatedAt||0)>10*60*1000)loginFailures.delete(email);
-      else if(failure?.lockedUntil>now)throw new HttpError(429,'登录尝试次数过多，请 10 分钟后再试。');
-      const candidate=typeof password==='string'?password:'';
-      const data=await loadUsers(),user=Object.values(data.users).find(item=>item.email===email);
-      let valid=false;
-      if(user&&typeof user.passwordHash==='string')valid=await passwordMatches(candidate,user.passwordHash);
-      else await scryptAsync(candidate,Buffer.from('lumavision-login-placeholder'),64);
-      if(!valid){
-        const count=(loginFailures.get(email)?.count||0)+1;
-        if(loginFailures.size>=2000)loginFailures.delete(loginFailures.keys().next().value);
-        loginFailures.set(email,{count,updatedAt:now,lockedUntil:count>=5?now+10*60*1000:0});
-        throw new HttpError(401,'邮箱或密码不正确。');
-      }
-      assert(activeUser(user),'该账号已停用，请联系管理员。',403);
-      loginFailures.delete(email);
-      return user;
+      const prev=loginQueues.get(email)||Promise.resolve();
+      const attempt=prev.catch(()=>{}).then(async()=>{
+        const failure=loginFailures.get(email);
+        if(failure&&failure.lockedUntil<=now&&now-(failure.updatedAt||0)>10*60*1000)loginFailures.delete(email);
+        else if(failure?.lockedUntil>now)throw new HttpError(429,'登录尝试次数过多，请 10 分钟后再试。');
+        const candidate=typeof password==='string'?password:'';
+        const data=await loadUsers(),user=Object.values(data.users).find(item=>item.email===email);
+        let valid=false;
+        if(user&&typeof user.passwordHash==='string')valid=await passwordMatches(candidate,user.passwordHash);
+        else await scryptAsync(candidate,Buffer.from('lumavision-login-placeholder'),64);
+        if(!valid){
+          const count=(loginFailures.get(email)?.count||0)+1;
+          if(loginFailures.size>=2000){
+            for(const [k,v] of loginFailures){
+              if(v.lockedUntil<=now&&now-(v.updatedAt||0)>10*60*1000)loginFailures.delete(k);
+            }
+          }
+          if(loginFailures.size>=2000){
+            for(const [k,v] of loginFailures){
+              if(v.lockedUntil<=now){loginFailures.delete(k);break;}
+            }
+          }
+          if(loginFailures.size>=2000)loginFailures.delete(loginFailures.keys().next().value);
+          loginFailures.set(email,{count,updatedAt:now,lockedUntil:count>=5?now+10*60*1000:0});
+          throw new HttpError(401,'邮箱或密码不正确。');
+        }
+        assert(activeUser(user),'该账号已停用，请联系管理员。',403);
+        loginFailures.delete(email);
+        return user;
+      });
+      const settled=attempt.catch(()=>{});
+      loginQueues.set(email,settled);
+      try{return await attempt;}
+      finally{if(loginQueues.get(email)===settled)loginQueues.delete(email);}
     },
     async resetPassword({email:rawEmail,code,challengeId,password}={}){
       await ready;
@@ -320,11 +348,12 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
         user.passwordChangedAt=now;
         await writeJson('codes.json',codes);
         await writeJson('users.json',data);
+        await revokeUserSessions(user.id,null,now);
         loginFailures.delete(email);
         return user;
       });
     },
-    async changePassword(userId,{code,challengeId,password}={}){
+    async changePassword(userId,{code,challengeId,password,keepToken}={}){
       await ready;
       assert(typeof code==='string'&&/^\d{6}$/.test(code),'请输入 6 位数字验证码。');
       assert(typeof challengeId==='string'&&challengeId.length<=80,'请先获取验证码。');
@@ -342,6 +371,7 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
         user.passwordChangedAt=now;
         await writeJson('codes.json',codes);
         await writeJson('users.json',data);
+        await revokeUserSessions(user.id,keepToken??null,now);
         loginFailures.delete(user.email);
         return user;
       });
@@ -387,7 +417,7 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
       });
     },
     async profilesByIds(ids){const data=await loadUsers();return new Map(ids.map(id=>[id,data.users[id]?profileUser(data.users[id]):null]));},
-    async createSession(userId,now=Date.now()){
+    async createSession(userId,now=clock()){
       return serial(async()=>{
         const users=await loadUsers(),user=users.users[userId];
         assert(user&&activeUser(user),'该账号已停用，请联系管理员。',403);
@@ -396,17 +426,19 @@ export function createAuthStore(directory,{sendCode=sendAuthCode,captchaFactory=
         const data=await loadSessions();
         for(const [key,session] of Object.entries(data.sessions))if(session.expiresAt<now)delete data.sessions[key];
         const token=randomBytes(32).toString('hex');
-        data.sessions[token]={userId,expiresAt:now+SESSION_TTL};
+        data.sessions[token]={userId,createdAt:now,expiresAt:now+SESSION_TTL};
         await writeJson('sessions.json',data);
         return {token,expiresAt:now+SESSION_TTL};
       });
     },
-    async sessionUser(token,now=Date.now()){
+    async sessionUser(token,now=clock()){
       if(!token||typeof token!=='string'||token.length>128)return null;
       const data=await loadSessions();const session=data.sessions[token];
       if(!session||session.expiresAt<now)return null;
       const user=await this.userById(session.userId);
-      return activeUser(user)?user:null;
+      if(!activeUser(user))return null;
+      if(user.passwordChangedAt&&(!session.createdAt||session.createdAt<user.passwordChangedAt))return null;
+      return user;
     },
     async destroySession(token){
       if(!token)return;

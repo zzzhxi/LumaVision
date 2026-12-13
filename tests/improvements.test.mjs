@@ -339,3 +339,33 @@ test('桌面与窄屏下的大收藏、最近更新和管理员生图对账', { 
     }
   });
 });
+
+test('缺失静态图片返回的 404 不泄露服务器绝对路径',async t=>{
+  const env=await setup(t);
+  const res=await fetch(env.url+'/assets/missing-check.png');
+  assert.equal(res.status,404);
+  const body=await res.json();
+  assert.equal(body.error,'资源不存在。');
+  assert.ok(!JSON.stringify(body).includes(process.cwd())&&!/[A-Za-z]:\\|\/(?:opt|var|home|Users)\//.test(body.error));
+});
+
+test('静态资源按编码变体区分强 ETag 且支持各自 304；null 游标返回 400',async t=>{
+  const env=await setup(t);
+  const identityRes=await fetch(env.url+'/app.js',{headers:{'Accept-Encoding':'identity'}});
+  const gzipRes=await fetch(env.url+'/app.js',{headers:{'Accept-Encoding':'gzip'}});
+  const brRes=await fetch(env.url+'/app.js',{headers:{'Accept-Encoding':'br'}});
+  const etagId=identityRes.headers.get('etag');
+  const etagGz=gzipRes.headers.get('etag');
+  const etagBr=brRes.headers.get('etag');
+  assert.ok(etagId&&etagGz&&etagBr);
+  assert.notEqual(etagId,etagGz);
+  assert.notEqual(etagGz,etagBr);
+  assert.notEqual(etagId,etagBr);
+  assert.equal((await fetch(env.url+'/app.js',{headers:{'Accept-Encoding':'gzip','If-None-Match':etagGz}})).status,304);
+  assert.equal((await fetch(env.url+'/app.js',{headers:{'Accept-Encoding':'br','If-None-Match':etagBr}})).status,304);
+  assert.equal((await fetch(env.url+'/app.js',{headers:{'Accept-Encoding':'br','If-None-Match':etagGz}})).status,200);
+
+  // cursor=bnVsbA (JSON null) 应返回 400 而非 500 TypeError
+  const nullCursorRes=await fetch(env.url+'/api/works?limit=10&cursor=bnVsbA');
+  assert.equal(nullCursorRes.status,400);
+});

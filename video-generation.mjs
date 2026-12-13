@@ -109,6 +109,7 @@ export function createVideoGeneration(storageRoot, generations, { fetchImpl = fe
   async function finish(job, status, error = '') {
     const terminal = {
       ...job, status, error, progress: status === 'succeeded' ? 100 : job.progress,
+      sourceSnapshot: job.sourceSnapshot ? { baseUrl: job.sourceSnapshot.baseUrl, type: job.sourceSnapshot.type } : undefined,
       cleanupPending: true,
       ...(access && job.quotaJobId && status !== 'submission_unknown' ? { quotaSettled: false } : {})
     };

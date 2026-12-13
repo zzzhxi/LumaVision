@@ -16,6 +16,7 @@ export function queryWorks(works, params, collectionIds) {
   let offset=0;
   if(params.has('cursor')){
     let cursor;try{cursor=JSON.parse(Buffer.from(params.get('cursor'),'base64url').toString());}catch{throw new HttpError(400,'翻页游标不正确。');}
+    if(!cursor||typeof cursor!=='object'||Array.isArray(cursor))throw new HttpError(400,'翻页游标不正确。');
     if(cursor.signature!==signature||cursor.version!==version)throw new HttpError(409,'列表已更新，请重新加载。');
     const index=filtered.findIndex(work=>work.id===cursor.id);
     if(index<0)throw new HttpError(400,'翻页游标不正确。');

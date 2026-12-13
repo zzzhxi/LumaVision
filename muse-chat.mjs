@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import {
   MuseAccountUnavailableError,
@@ -10,17 +10,20 @@ import {
   EXT_TO_MIME,
   MAX_ATTACHMENTS,
   MAX_ATTACHMENTS_TOTAL_BYTES,
+  MIME_TO_EXT,
   MuseCancelledError,
   MuseGatewayError,
   MuseQuotaExhaustedError,
   createMuseEngine,
   readVideoDuration,
   referenceFileName,
+  sniffAttachmentMime,
   validateAttachment
 } from './muse-engine.mjs';
 import { createMuseQuota, videoQuotaUnits } from './muse-quota.mjs';
 import { createMuseOperations, MUSE_MEDIA_NAME_RE } from './muse-operations.mjs';
 import { HttpError, identify, limits } from './storage.mjs';
+import { renameWithRetry } from './write-lock.mjs';
 
 const THREAD_ID_RE = /^mchat-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const USER_ID_RE = /^user-[0-9a-f-]{36}$/;
@@ -77,7 +80,7 @@ function deriveTitle(text, files) {
 
 function canRetryUnstartedConversation(thread) {
   const replies = (thread.messages || []).filter(message => message.role === 'assistant');
-  return replies.some(message => message.failureKind === 'quota') &&
+  return replies.some(message => ['quota', 'auth', 'gateway', 'generation'].includes(message.failureKind)) &&
     !replies.some(message => message.stage === 'completed');
 }
 
@@ -143,7 +146,7 @@ export function createMuseChat(storageRoot, {
     const temp = `${filePath}.${randomUUID()}.tmp`;
     try {
       await writeFile(temp, JSON.stringify(value, null, 2), { flag: 'wx', mode: 0o600, flush: true });
-      await rename(temp, filePath);
+      await renameWithRetry(temp, filePath);
     } catch (err) {
       await unlink(temp).catch(() => {});
       throw err;
@@ -310,7 +313,12 @@ export function createMuseChat(storageRoot, {
           continue;
         }
         if (!thread || !THREAD_ID_RE.test(thread.id || '') || thread.authorId !== dirEntry.name) continue;
-        await settleThreadQuota(thread);
+        try {
+          await settleThreadQuota(thread);
+        } catch (err) {
+          console.error('Muse 历史对话额度补结失败', thread.id, err.code || err.name, err.message);
+          if (thread.messages?.at(-1)?.pendingQuotaDate) pendingQuotaThreads.set(thread.authorId, thread.id);
+        }
         if (thread.status === 'running') {
           thread.status = 'idle';
           thread.activeTurnId = null;
@@ -934,6 +942,7 @@ export function createMuseChat(storageRoot, {
         let deliveredVideos = 0;
         let hiddenImages = 0;
         let hiddenVideos = 0;
+        let extraMissing = 0;
         let deliveryCommitted = false;
 
         try {
@@ -941,8 +950,29 @@ export function createMuseChat(storageRoot, {
             const info = await stat(item.tempPath).catch(() => null);
             if (!info || !info.size) continue;
             const isFile = item.type === 'document';
-            const mime = isFile ? 'application/octet-stream' : String(item.mime || '').toLowerCase();
-            const isVideo = mime.startsWith('video/');
+            let mime = isFile ? 'application/octet-stream' : String(item.mime || '').toLowerCase();
+            let isVideo = mime.startsWith('video/');
+            if (!isFile) {
+              const fh = await open(item.tempPath, 'r').catch(() => null);
+              let head = Buffer.alloc(0);
+              if (fh) {
+                try {
+                  const buf = Buffer.allocUnsafe(Math.min(512, info.size));
+                  const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+                  head = buf.subarray(0, bytesRead);
+                } finally {
+                  await fh.close();
+                }
+              }
+              const sniffed = sniffAttachmentMime(head, item.name || item.tempPath, mime);
+              if (!sniffed || (isVideo ? !sniffed.startsWith('video/') : !sniffed.startsWith('image/'))) {
+                extraMissing++;
+                await unlink(item.tempPath).catch(() => {});
+                continue;
+              }
+              mime = sniffed;
+              isVideo = mime.startsWith('video/');
+            }
             const allowed = isFile || (isVideo ? quotaSnap.allowVideoDelivery : quotaSnap.allowImageDelivery);
             if (!allowed) {
               if (isVideo) hiddenVideos++;
@@ -950,7 +980,10 @@ export function createMuseChat(storageRoot, {
               await unlink(item.tempPath).catch(() => {});
               continue;
             }
-            const ext = isFile ? '.bin' : extname(item.tempPath) || (isVideo ? '.mp4' : '.png');
+            const rawExt = extname(item.tempPath).toLowerCase();
+            const ext = isFile
+              ? '.bin'
+              : MIME_TO_EXT[mime] || (/^\.[a-z0-9]{2,5}$/.test(rawExt) ? rawExt : (isVideo ? '.mp4' : '.png'));
             const mediaName = `${randomUUID()}${ext}`;
             const dstPath = join(mediaDir, mediaName);
             await copyFile(item.tempPath, dstPath);
@@ -1007,7 +1040,8 @@ export function createMuseChat(storageRoot, {
               if (deliveredImages || deliveredVideos || hiddenImages || hiddenVideos) {
                 msg.pendingQuotaDate = quotaSnap.acceptedDate;
               }
-              msg.error = result.missing ? `有 ${result.missing} 个 Muse 附件未能读取，已保留其余回复。` : null;
+              const totalMissing = (result.missing || 0) + extraMissing;
+              msg.error = totalMissing ? `有 ${totalMissing} 个 Muse 附件未能读取，已保留其余回复。` : null;
               msg.updatedAt = now();
             }
             t.version = (t.version || 1) + 1;
@@ -1090,6 +1124,16 @@ export function createMuseChat(storageRoot, {
         }
 
         const filePath = join(mediaDir, att.id);
+        const fileStat = await stat(filePath).catch(err => {
+          if (err.code === 'ENOENT') throw httpError(404, '对话媒体文件已不存在。');
+          throw err;
+        });
+        const maxSize = att.type === 'image' ? limits.image : limits.video;
+        if (fileStat.size > maxSize) {
+          throw httpError(413, att.type === 'image'
+            ? '图片超过创作台 20 MiB 上限，无法存入生成记录。'
+            : '视频超过创作台 100 MiB 上限，无法存入生成记录。');
+        }
         const bytes = await readFile(filePath).catch(err => {
           if (err.code === 'ENOENT') throw httpError(404, '对话媒体文件已不存在。');
           throw err;

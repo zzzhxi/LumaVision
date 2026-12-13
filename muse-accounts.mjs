@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { HttpError } from './storage.mjs';
+import { renameWithRetry } from './write-lock.mjs';
 
 const ESSENTIAL_COOKIES = ['hatch_sess'];
 const VML_TTL = 2 * 86400;
@@ -244,7 +245,7 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
     const temp = `${filePath}.${randomUUID()}.tmp`;
     try {
       await writeFile(temp, JSON.stringify(next, null, 2), { flag: 'wx', mode: 0o600, flush: true });
-      await rename(temp, filePath);
+      await renameWithRetry(temp, filePath);
     } catch (error) {
       await unlink(temp).catch(cleanupError => {
         if (cleanupError.code !== 'ENOENT') throw cleanupError;
@@ -763,6 +764,7 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
       if (!free.length) {
         throw httpError(503, '当前所有 Muse 账号均处于繁忙或已尝试状态，请稍后重试。', 'no_available_account');
       }
+      const allHealthy = live.filter(acc => acc.ok !== false);
       const healthy = free.filter(acc => acc.ok !== false);
       const withQuota = healthy.filter(acc => !isAccountQuotaExhausted(acc, nowSec));
       let candidates;
@@ -773,6 +775,12 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
           503,
           '当前所有可用 Muse 账号的官网额度均已耗尽，请补充账号、等待重置或在账号池重新检测额度。',
           'muse_quota_exhausted'
+        );
+      } else if (allHealthy.length) {
+        throw httpError(
+          503,
+          '当前健康 Muse 账号均处于忙碌或已尝试状态，请稍后重试。',
+          'no_available_account'
         );
       } else {
         const freeWithQuota = free.filter(acc => !isAccountQuotaExhausted(acc, nowSec));

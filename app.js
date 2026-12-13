@@ -27,6 +27,13 @@ const icons = {
 const icon = (name) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${icons[name] || icons.sparkles}"/></svg>`;
 const $ = (selector) => document.querySelector(selector);
 const escape = (text = '') => String(text).replace(/[&<>"']/g, s => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
+const appPath = new URL('./', import.meta.url).pathname;
+function normalizeSiteMediaUrl(url){
+  if(typeof url!=='string')return null;
+  const normalized=appPath!=='/'&&url.startsWith(appPath)?'/'+url.slice(appPath.length):url;
+  if(!/^\/(assets|media|generation-media)\//.test(normalized))return null;
+  return appPath!=='/'?`${appPath}${normalized.slice(1)}`:normalized;
+}
 let storageIssue = false;
 function read(key, fallback) { try { return JSON.parse(localStorage.getItem(`luma-${key}`)) ?? fallback; } catch { storageIssue = true; return fallback; } }
 function write(key, value) { try { localStorage.setItem(`luma-${key}`, JSON.stringify(value)); return true; } catch { toast('浏览器无法保存数据，请导出提示词留存。'); return false; } }
@@ -576,7 +583,7 @@ function clearPrivateSession(){
   state.museChatThreadId=null;state.museChatEnabled=false;
   if(typeof museChatUI!=='undefined')museChatUI?.dispose();
   if(typeof document!=='undefined')renderMuseChatAvailability(false,{refresh:false});
-  for(const id of ['detail','editor','creator','reject','confirm','profile','password','generation-settings','admin-user']){const dialog=$('#'+id);if(dialog?.open)dialog.close();}
+  for(const id of ['detail','editor','creator','reject','confirm','profile','nickname','social','password','generation-settings','admin-user']){const dialog=$('#'+id);if(dialog?.open)dialog.close();}
   $('#detail').replaceChildren();$('#page-view').replaceChildren();$('#studio-status').hidden=true;
   workMap.clear();workMapSources=[];
 }
@@ -941,6 +948,7 @@ function openPassword(){
       showError(err.message);
     }
   });
+  dialog.oncancel=event=>{if(busy)event.preventDefault();};
   dialog.onclose=()=>{clearInterval(timer);dialog.replaceChildren();challenge=null;busy=false;};
   dialog.showModal();
   $('#password-code').focus();
@@ -1015,7 +1023,6 @@ async function openUserPage(id,cursor=null){
   pendingAuthorOrigin=null;
   const preview=origin?.user||knownAuthorPreview(id);
   const enteringFromGallery=state.view!=='user'&&!cursor;
-  if(enteringFromGallery)lastAuthorOrigin={id};
   const applyShell=()=>{
     state.view='user';state.userViewId=id;
     renderViewActions();
@@ -2304,7 +2311,9 @@ async function openCreator(p=null,reference=null,handoffRect=null){
   {
     // 使用 Prompt/使用创意只带入文字：不继承上一次会话遗留的参考图，草稿自身保存的参考图除外。
     creativeRefs.forEach(ref=>{if(ref.file)URL.revokeObjectURL(ref.url);});
-    creativeRefs=(p?.custom&&!p.uploaded&&Array.isArray(p.references)?p.references:[]).filter(ref=>typeof ref?.url==='string'&&/^\/(assets|media)\//.test(ref.url));
+    creativeRefs=(p?.custom&&!p.uploaded&&Array.isArray(p.references)?p.references:[])
+      .map(ref=>{const url=normalizeSiteMediaUrl(ref?.url);return url&&/^\/(?:assets|media)\//.test(appPath!=='/'&&url.startsWith(appPath)?'/'+url.slice(appPath.length):url)?{...ref,url}:null;})
+      .filter(Boolean);
   }
   if(reference&&!creativeRefs.some(ref=>ref.url===reference.url)){const limit=referenceLimit();if(limit!==null&&creativeRefs.length>=limit)toast(limit>0?`最多保留 ${limit} 张参考图，请先移除一张。`:'当前模型不支持参考图。');else creativeRefs.push(reference);}
   const type=draft.type==='video'?'video':'image';
@@ -2408,7 +2417,7 @@ async function savePrompt(event,intent='submit'){
   if(lastSubmission?.fingerprint!==fingerprint)lastSubmission={fingerprint,requestId:crypto.randomUUID()};
   payload.requestId=lastSubmission.requestId;
   $('#publish-error').hidden=true;$('.upload-progress').hidden=false;lockComposer(true);
-  const update=percent=>{$('progress').value=percent;$('#upload-percent').textContent=`${percent}%`;$('#upload-status').textContent=percent===100?'上传完成，正在保存作品…':'正在上传作品，请保持页面打开…';};update(0);
+  const update=percent=>{const progressBar=$('#editor .upload-progress progress');if(progressBar)progressBar.value=percent;$('#upload-percent').textContent=`${percent}%`;$('#upload-status').textContent=percent===100?'上传完成，正在保存作品…':'正在上传作品，请保持页面打开…';};update(0);
   try{
     const work=await publishWork(payload,files,update);
     invalidateWorkReads();
@@ -2772,8 +2781,7 @@ async function removeWorkById(work){
   try{
     invalidateWorkReads();
     toast('正在删除作品…');
-    const response=await fetch('/api/works/'+work.id,{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:work.revision})});
-    const result=await response.json();if(!response.ok)throw new Error(result.error);
+    const result=await requestJson('/api/works/'+work.id,{method:'DELETE',body:{revision:work.revision}});
     invalidateWorkReads();
     removedDraft=result.work;state.works=state.works.filter(item=>item.id!==work.id);state.myWorks=state.myWorks.filter(item=>item.id!==work.id);render();
     toast('已删除作品，可撤销',15000,' <button class="undo-button" data-action="undo-remove">撤销</button>');
@@ -2861,7 +2869,7 @@ async function removeCreation(){
   invalidateWorkReads();
   try{
     if(item.uploaded){
-      lockComposer(true);const response=await fetch('/api/works/'+item.id,{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:item.revision})});const result=await response.json();if(!response.ok)throw new Error(result.error);removedDraft=result.work;state.works=state.works.filter(p=>p.id!==item.id);state.myWorks=state.myWorks.filter(p=>p.id!==item.id);lockComposer(false);
+      lockComposer(true);const result=await requestJson('/api/works/'+item.id,{method:'DELETE',body:{revision:item.revision}});removedDraft=result.work;state.works=state.works.filter(p=>p.id!==item.id);state.myWorks=state.myWorks.filter(p=>p.id!==item.id);lockComposer(false);
     }else{const next=state.drafts.filter(p=>p.id!==item.id);if(!write('drafts',next))return;removedDraft=item;state.drafts=next;}
     $('#editor').close();render();toast('已移除这份创作',15000,' <button class="undo-button" data-action="undo-remove">撤销</button>');
   }catch(error){lockComposer(false);publishError(error.message||'移除失败，请重试。');}
@@ -2870,7 +2878,7 @@ async function restoreCreation(){
   const item=removedDraft;if(!item)return;
   invalidateWorkReads();
   try{
-    if(item.uploaded){const response=await fetch('/api/works/'+item.id+'/restore',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:item.revision})});const result=await response.json();if(!response.ok)throw new Error(result.error);if((result.work.status||'published')==='published')state.works=[result.work,...state.works.filter(p=>p.id!==item.id)];if(result.work.authorId===state.user?.id||(!result.work.authorId&&state.user)||(state.user?.role==='admin'&&result.work.status==='withdrawn'))state.myWorks=[result.work,...state.myWorks.filter(p=>p.id!==item.id)];}
+    if(item.uploaded){const result=await requestJson('/api/works/'+item.id+'/restore',{method:'POST',body:{revision:item.revision}});if((result.work.status||'published')==='published')state.works=[result.work,...state.works.filter(p=>p.id!==item.id)];if(result.work.authorId===state.user?.id||(!result.work.authorId&&state.user)||(state.user?.role==='admin'&&result.work.status==='withdrawn'))state.myWorks=[result.work,...state.myWorks.filter(p=>p.id!==item.id)];}
     else{const next=[item,...state.drafts];if(!write('drafts',next))return;state.drafts=next;}
     removedDraft=null;render();toast('已恢复这份创作');
   }catch(error){toast(error.message||'恢复失败，请重试。');}

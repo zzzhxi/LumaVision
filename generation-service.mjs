@@ -12,6 +12,7 @@ const jobNameRule = /^generation-[0-9a-f-]{36}\.json$/;
 const assert = (ok, message, status = 400) => { if (!ok) throw new HttpError(status, message); };
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const jsonError = error => ({ message: error.message, status: error.status });
+const stripSnapshotKey = snapshot => snapshot ? { baseUrl: snapshot.baseUrl, type: snapshot.type } : undefined;
 
 function generationId(authorId, requestId) {
   assert(typeof requestId === 'string' && requestIdRule.test(requestId), '请求编号不正确。');
@@ -202,7 +203,7 @@ export function createGenerationService(storageRoot, generations, {
         : '生图服务拒绝请求（HTTP ' + response.status + '）' + (detail ? '：' + detail : '。');
       const failure = new HttpError(response.status === 401 || response.status === 403 || response.status >= 500 ? 502 : response.status, message);
       failure.retryable = response.status === 429 || response.status >= 500;
-      failure.definitive = true;
+      failure.definitive = response.status < 500;
       throw failure;
     }
     return { response, bytes };
@@ -248,7 +249,7 @@ export function createGenerationService(storageRoot, generations, {
     job.references = [];
     await persist(job);
     if (access && outcome.actual !== null) await settleOnce(job, outcome.actual);
-    const terminal = { ...job, status: outcome.status, error: outcome.error, outcome: undefined };
+    const terminal = { ...job, status: outcome.status, error: outcome.error, sourceSnapshot: stripSnapshotKey(job.sourceSnapshot), outcome: undefined };
     await persist(terminal);
     Object.assign(job, terminal);
     if (job.status === 'completed') jobs.delete(job.id);
@@ -419,13 +420,14 @@ export function createGenerationService(storageRoot, generations, {
         job.status = 'failed';
         job.error = { message: 'Muse 独立引擎已移除，请改用「Muse 对话」。', status: 410 };
         job.references = [];
+        job.sourceSnapshot = stripSnapshotKey(job.sourceSnapshot);
         await persist(job);
         jobs.set(job.id, job);
         continue;
       }
       if (access && !(await access.lookupJob(job.author.id, job.id))) {
         try { await access.reserve(job.author.id, 'image', job.record.count || 1, job.id); }
-        catch (error) { job.error = jsonError(error); job.status = 'failed'; await persist(job); continue; }
+        catch (error) { job.error = jsonError(error); job.status = 'failed'; job.sourceSnapshot = stripSnapshotKey(job.sourceSnapshot); await persist(job); continue; }
       }
       jobs.set(job.id, job);
     }
@@ -446,7 +448,7 @@ export function createGenerationService(storageRoot, generations, {
       });
       if (previous?.reconciliation || previous?.status === 'completed') continue;
       const job = { id: saved.id, status: 'submission_unknown', adapter: 'openai', modelId: saved.modelId || '',
-        sourceId: legacySources.image, sourceName: '通用生图', sourceSnapshot: { baseUrl: config.baseUrl, apiKey: config.apiKey, type: 'openai' },
+        sourceId: legacySources.image, sourceName: '通用生图', sourceSnapshot: stripSnapshotKey({ baseUrl: config.baseUrl, type: 'openai' }),
         author: { id: saved.authorId, nickname: saved.author || '' }, record: { id: saved.id, requestId: saved.requestId || '', requestHash: saved.requestHash,
           count: saved.count || 1, width: saved.width || 1, height: saved.height || 1, prompt: saved.prompt || '', negative: '', title: '未命名创作',
           category: saved.category || defaultModelCategory, model: saved.model || defaultModelCategory, modelName: saved.modelName || '', ratio: '1:1',

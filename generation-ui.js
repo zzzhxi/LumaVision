@@ -1074,7 +1074,10 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
       try {
         const files = await Promise.all(referenceSnapshot.map(async ref => {
           if (ref.file) return ref.file;
-          const url = new URL(ref.url, location.origin);
+          const raw = String(ref.url || '');
+          const url = raw.startsWith('/') && appPath !== '/' && !raw.startsWith(appPath)
+            ? new URL(appPath + raw.slice(1), location.origin)
+            : new URL(raw, location.origin + appPath);
           if (url.origin !== location.origin || !url.pathname.startsWith(appPath) ||
             !/^(assets|media|generation-media)\//.test(url.pathname.slice(appPath.length))) throw new Error('参考图地址不受支持。');
           const response = await fetch(url, { cache: 'no-store' });

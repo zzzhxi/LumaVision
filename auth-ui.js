@@ -49,6 +49,7 @@ export function createAuthDialog({ dialog, request, emailMode, onVerified, onAut
   }
   function showError(message, field) {
     const error = find('#auth-error');
+    if (!error) return;
     error.textContent = message;
     error.hidden = false;
     if (field) { field.setAttribute('aria-invalid', 'true'); field.focus(); }
@@ -67,7 +68,10 @@ export function createAuthDialog({ dialog, request, emailMode, onVerified, onAut
     busy = value;
     dialog.setAttribute('aria-busy', String(value));
     dialog.querySelectorAll('button,input,select').forEach(control => { control.disabled = value; });
-    if (label) find('.auth-submit').textContent = label;
+    if (label) {
+      const submitBtn = find('.auth-submit');
+      if (submitBtn) submitBtn.textContent = label;
+    }
     updateCountdown();
   }
   function creatorFields() {
@@ -188,14 +192,14 @@ export function createAuthDialog({ dialog, request, emailMode, onVerified, onAut
     updateCountdown();
     try {
       const data = await request('/api/auth/captcha');
-      if (step !== 'register-verify') return;
+      if (!dialog.open || step !== 'register-verify') return;
       captcha = data;
       const nextImage = find('#auth-captcha-image'), nextLoading = find('#auth-captcha-loading');
       if (nextImage) { nextImage.src = data.image; nextImage.hidden = false; }
       if (nextLoading) nextLoading.hidden = true;
       updateCountdown();
     } catch (error) {
-      if (step !== 'register-verify') return;
+      if (!dialog.open || step !== 'register-verify') return;
       if (loading) { loading.textContent = '加载失败，请换一张'; loading.hidden = false; }
       const refresh = find('#auth-captcha-refresh');
       if (refresh) refresh.disabled = busy;
@@ -212,7 +216,8 @@ export function createAuthDialog({ dialog, request, emailMode, onVerified, onAut
     } catch (error) {
       showError(error.message, find('#auth-email-prefix') || find('#auth-email'));
     }
-    setBusy(false, '获取验证码');
+    const submitLabel = step === 'register-verify' ? '注册' : step === 'reset-verify' ? '重置密码' : '获取验证码';
+    setBusy(false, submitLabel);
     if (!data) return;
     challenge = { ...data, email };
     draft.code = '';

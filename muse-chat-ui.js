@@ -1,6 +1,14 @@
 const appPath = new URL('./', import.meta.url).pathname;
-const apiUrl = path => `${appPath}${String(path || '').replace(/^\//, '')}`;
-const mediaUrl = url => (String(url || '').startsWith('/') ? `${appPath}${String(url).slice(1)}` : String(url || ''));
+const apiUrl = path => {
+  const value = String(path || '');
+  if (appPath !== '/' && value.startsWith(appPath)) return value;
+  return `${appPath}${value.replace(/^\//, '')}`;
+};
+const mediaUrl = url => {
+  const value = String(url || '');
+  if (appPath !== '/' && value.startsWith(appPath)) return value;
+  return value.startsWith('/') ? `${appPath}${value.slice(1)}` : value;
+};
 
 const MAX_FILES = 10;
 const MAX_FILE_BYTES = 40 * 1024 * 1024;

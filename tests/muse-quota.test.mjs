@@ -147,4 +147,7 @@ test('videoQuotaUnits bills 1 unit per 10 seconds with 0.5s tolerance', () => {
   assert.equal(videoQuotaUnits(60), 6);
   assert.equal(videoQuotaUnits(60.5), 6);
   assert.equal(videoQuotaUnits(60.6), 7);
+  assert.equal(videoQuotaUnits(Infinity), 1);
+  assert.equal(videoQuotaUnits(Number.MAX_SAFE_INTEGER), 1);
+  assert.equal(videoQuotaUnits(86401), 1);
 });

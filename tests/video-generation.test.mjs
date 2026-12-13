@@ -511,3 +511,16 @@ test('视频参考图无法清理时照常结算，恢复后自动完成清理�
   assert.equal((await env.app.access.status(userId)).video.used, 1);
   assert.equal(env.calls.filter(url => url.endsWith('/videos')).length, 1);
 });
+
+test('视频终态任务快照不保留明文密钥', async t => {
+  const env = await setup(t, async url => {
+    if (url.endsWith('/videos')) return Response.json({ id: 'task_redact' });
+    if (url.endsWith('/task_redact')) return Response.json({ status: 'completed', url: '/v1/media/out.webm' });
+    return new Response(video);
+  });
+  const source = await env.addSource();
+  const { job } = await env.submit(metadata({ modelId: env.modelId(source) }), false, 'member');
+  await env.until(job.id, 'succeeded', 'member');
+  const saved = await readFile(join(env.storageRoot, 'video-jobs', job.id + '.json'), 'utf8');
+  assert.equal(saved.includes(key), false);
+});

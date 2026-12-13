@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { HttpError } from './storage.mjs';
+import { renameWithRetry } from './write-lock.mjs';
 
 export const legacySources = {
   image: '00000000-0000-4000-8000-000000000001'
@@ -208,7 +209,7 @@ export function createGenerationSources(storageRoot) {
     const temp = path + '.' + randomUUID() + '.tmp';
     try {
       await writeFile(temp, JSON.stringify(state, null, 2), { flag: 'wx', mode: 0o600 });
-      await rename(temp, path);
+      await renameWithRetry(temp, path);
     } finally {
       await unlink(temp).catch(error => { if (error.code !== 'ENOENT') throw error; });
     }

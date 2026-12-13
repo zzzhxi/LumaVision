@@ -69,6 +69,7 @@ export function connectCdp(wsUrl, { timeoutMs = 90_000 } = {}) {
 
     const pending = new Map();
     const eventListeners = new Set();
+    const closeListeners = new Set();
 
     const failAll = err => {
       if (closed) return;
@@ -79,6 +80,14 @@ export function connectCdp(wsUrl, { timeoutMs = 90_000 } = {}) {
       }
       pending.clear();
       socket.destroy();
+      for (const listener of closeListeners) {
+        try {
+          listener(err);
+        } catch {
+          // Ignore close listener errors.
+        }
+      }
+      closeListeners.clear();
     };
 
     const connectTimer = setTimeout(() => {
@@ -263,6 +272,17 @@ export function connectCdp(wsUrl, { timeoutMs = 90_000 } = {}) {
         if (!settled) {
           settled = true;
           const client = {
+            get closed() {
+              return closed;
+            },
+            onClose(listener) {
+              if (closed) {
+                listener();
+                return () => {};
+              }
+              closeListeners.add(listener);
+              return () => closeListeners.delete(listener);
+            },
             send(method, params = {}, callTimeout = timeoutMs) {
               if (closed) return Promise.reject(new Error('CDP 连接已关闭。'));
               const id = ++nextId;

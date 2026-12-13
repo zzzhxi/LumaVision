@@ -114,24 +114,25 @@ async function serveFile(req,res,file,size,mtimeMs,{cacheInMemory=false,mime:exp
   const headers={'Content-Type':mime,'Accept-Ranges':'bytes','Cache-Control':res.getHeader('Cache-Control')||'no-cache','X-Content-Type-Options':'nosniff'};
   const compressible=compressibleType.test(mime);
   if(compressible)headers['Vary']='Accept-Encoding';
+  let rangeHeader=req.headers.range;
+  const encoding=!rangeHeader&&compressible&&size>=1024?acceptedEncoding(req):null;
   if(mtimeMs!==undefined&&!String(headers['Cache-Control']).includes('no-store')){
-    headers.ETag=`"${size.toString(16)}-${mtimeMs.toString(16)}"`;
+    headers.ETag=encoding?`"${size.toString(16)}-${mtimeMs.toString(16)}-${encoding}"`:`"${size.toString(16)}-${mtimeMs.toString(16)}"`;
     headers['Last-Modified']=new Date(mtimeMs).toUTCString();
     const matches=req.headers['if-none-match']?.split(',').map(value=>value.trim()).some(value=>value==='*'||value.replace(/^W\//,'')===headers.ETag);
     const since=!req.headers['if-none-match']&&req.headers['if-modified-since']&&Date.parse(req.headers['if-modified-since'])>=Math.floor(mtimeMs/1000)*1000;
     if(matches||since){res.writeHead(304,headers);res.end();return;}
-    if(req.headers['if-range']&&req.headers['if-range']!==headers.ETag&&!(Date.parse(req.headers['if-range'])>=Math.floor(mtimeMs/1000)*1000))req.headers.range=undefined;
+    if(req.headers['if-range']&&req.headers['if-range']!==headers.ETag&&!(Date.parse(req.headers['if-range'])>=Math.floor(mtimeMs/1000)*1000))rangeHeader=undefined;
   }
   let start=0,end=size-1,status=200;
-  if(req.headers.range){
-    const match=/^bytes=(\d*)-(\d*)$/.exec(req.headers.range);
+  if(rangeHeader){
+    const match=/^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
     if(!match||(!match[1]&&!match[2])){res.writeHead(416,{'Content-Range':`bytes */${size}`});res.end();return;}
     if(!match[1])start=Math.max(0,size-Number(match[2]));
     else{start=Number(match[1]);if(match[2])end=Math.min(end,Number(match[2]));}
     if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||start>=size||end<start){res.writeHead(416,{'Content-Range':`bytes */${size}`});res.end();return;}
     status=206;headers['Content-Range']=`bytes ${start}-${end}/${size}`;
   }
-  const encoding=status===200&&compressible&&size>=1024?acceptedEncoding(req):null;
   if(cacheInMemory&&status===200&&mtimeMs!==undefined){
     const payload=await cachedPublicPayload(file,size,mtimeMs,encoding);
     if(encoding)headers['Content-Encoding']=encoding;
@@ -490,7 +491,7 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
       if(path==='/api/user/password'&&req.method==='POST'){
         sameOrigin(req);const user=await requireUser(req);
         const {code,challengeId,password}=await readJson(req);
-        const updated=await auth.changePassword(user.id,{code,challengeId,password});
+        const updated=await auth.changePassword(user.id,{code,challengeId,password,keepToken:cookieValue(req,SESSION_COOKIE)});
         json(res,200,{ok:true,user:auth.publicUser(updated)});return;
       }
       if(path==='/api/user/onboarding'&&req.method==='PATCH'){
@@ -697,13 +698,23 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
       const status=error.status||(error.code==='ENOENT'?404:['EMFILE','ENFILE','EIO','EBUSY'].includes(error.code)?503:500);
       if(status===503)res.setHeader('Retry-After','2');
       if(status===500)console.error('Request failed:',req.method,req.url,error.stack||error.message);
-      json(res,status,{error:status===500?'保存失败，请检查磁盘空间后重试。':status===503&&!error.status?'存储暂时不可用，请稍后重试。':error.message,...(error instanceof HttpError&&typeof error.code==='string'?{code:error.code}:{})});
+      const clientMessage=error instanceof HttpError
+        ? error.message
+        : status===500
+          ? '保存失败，请检查磁盘空间后重试。'
+          : status===503
+            ? '存储暂时不可用，请稍后重试。'
+            : status===404
+              ? '资源不存在。'
+              : '请求处理失败，请稍后重试。';
+      json(res,status,{error:clientMessage,...(error instanceof HttpError&&typeof error.code==='string'?{code:error.code}:{})});
     }
   });
   server.requestTimeout=300000;
+  let museClosePromise=null;
   server.on('listening',()=>{videos.start();void generationService.start();museChat.start();});
-  server.on('close',()=>{void museChat.close();generationService.close();videos.close();store.close();generations.close();derivatives.close();});
-  return {server,store,auth,generations,metrics,museChat,access,scheduler};
+  server.on('close',()=>{museClosePromise=museChat.close();generationService.close();videos.close();store.close();generations.close();derivatives.close();});
+  return {server,store,auth,generations,metrics,museChat,access,scheduler,closeMuse:()=>museClosePromise||museChat.close()};
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
   const publicOrigin=process.env.LUMA_PUBLIC_ORIGIN,storageRoot=process.env.LUMA_STORAGE_ROOT;
@@ -711,9 +722,19 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).hr
     throw new Error('LUMA_STORAGE_ROOT 必须是绝对路径；启用公网模式时必须单独配置。');
   }
   if(publicOrigin===undefined)await loadMailConfig(resolve(root,'mail.local.json'));
-  const {server}=await createApp({publicOrigin,storageRoot});
+  const {server,closeMuse}=await createApp({publicOrigin,storageRoot});
+  let exiting=false;
   for(const sig of ['SIGTERM','SIGINT']){
-    process.on(sig,()=>server.close(()=>process.exit(0)));
+    process.on(sig,()=>{
+      if(exiting)return;
+      exiting=true;
+      server.close(()=>{
+        void Promise.race([
+          closeMuse().catch(()=>{}),
+          new Promise(done=>setTimeout(done,5000).unref())
+        ]).finally(()=>process.exit(0));
+      });
+    });
   }
   server.listen(5173,'127.0.0.1',()=>console.log('LumaVision: '+(publicOrigin??'http://localhost:5173')));
 }

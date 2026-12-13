@@ -1,7 +1,8 @@
-import { readFile, writeFile, rename, unlink } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { HttpError } from './storage.mjs';
+import { renameWithRetry } from './write-lock.mjs';
 
 const assert = (valid, message, status = 400) => { if (!valid) throw new HttpError(status, message); };
 const integer = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
@@ -58,9 +59,10 @@ export function createGenerationScheduler(storageRoot) {
       await verifyAdmin(actorId);
       assert(input && integer(input.total, 1, 2) && integer(input.perUser, 1, 4), '并发配置不正确。');
       const save = async () => {
+        await mkdir(storageRoot, { recursive: true });
         const next = { total: input.total, perUser: input.perUser };
         const temp = path + '.' + randomUUID() + '.tmp';
-        try { await writeFile(temp, JSON.stringify(next), { flag: 'wx', mode: 0o600 }); await rename(temp, path); }
+        try { await writeFile(temp, JSON.stringify(next), { flag: 'wx', mode: 0o600 }); await renameWithRetry(temp, path); }
         finally { await unlink(temp).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
         config = next;
         return { ...config };

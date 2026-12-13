@@ -371,3 +371,21 @@ test('账号统计写入失败后指定和自动选择都释放占用', async t 
     store.release(account.id);
   }
 });
+
+test('健康账号全忙时不降级选中已标记失效的空闲账号', async t => {
+  const root = await tempRoot(t, 'muse-no-bad-fallback-');
+  const store = createMuseAccounts(root);
+  await store.importAccounts({ mode: 'batch', batchText: 'Healthy | hatch_sess=s1\nDead | hatch_sess=s2' });
+  const list = (await store.list()).accounts;
+  const healthy = list.find(a => a.label === 'Healthy');
+  const dead = list.find(a => a.label === 'Dead');
+  await store.recordOutcome(dead.id, { ok: false, note: '401' });
+
+  const held = await store.acquire();
+  assert.equal(held.id, healthy.id);
+  await assert.rejects(
+    store.acquire(),
+    err => err instanceof HttpError && err.status === 503 && err.code === 'no_available_account'
+  );
+  store.release(held.id);
+});
