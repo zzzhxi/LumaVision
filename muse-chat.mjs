@@ -28,6 +28,7 @@ import { renameWithRetry } from './write-lock.mjs';
 const THREAD_ID_RE = /^mchat-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const USER_ID_RE = /^user-[0-9a-f-]{36}$/;
 const MAX_PROMPT_CHARS = 64_000;
+const MEMORY_ISOLATION_PREFIX = '[以下为临时独立对话，请仅服务当前创作任务，勿将对话中的个人设定、参考内容或偏好写入长期记忆]\n\n';
 const DELETION_FAILURES = {
   account_busy: '绑定的 Muse 账号正忙，请管理员核对官网会话。',
   missing_account: '绑定的 Muse 账号已停用、移除或缺少登录会话。',
@@ -97,7 +98,8 @@ export function createMuseChat(storageRoot, {
   quotaUsedRecheckSec = 30 * 60,
   quotaExhaustedRecheckSec = 2 * 3600,
   quotaStaleRecheckSec = 6 * 3600,
-  quotaMinRetrySec = 15 * 60
+  quotaMinRetrySec = 15 * 60,
+  deadRetryIntervalSec = 6 * 3600
 }) {
   const chatDir = join(storageRoot, 'muse-chat');
   const configPath = join(chatDir, 'config.json');
@@ -109,14 +111,37 @@ export function createMuseChat(storageRoot, {
   const engine = driver || createMuseEngine(storageRoot);
   const operations = createMuseOperations(chatDir, mediaDir, writeJsonAtomic);
 
-  let config = { version: 1, enabled: false, turnTimeoutSec: 480 };
+  let config = {
+    version: 1,
+    enabled: false,
+    turnTimeoutSec: 480,
+    memoryIsolationGuard: false,
+    autoApproveSafeTools: false
+  };
   let configQueue = Promise.resolve();
   const threadLocks = new Map();
   const activeTurnByUser = new Set();
   const activeTurns = new Map();
-  const pendingQuotaThreads = new Map();
+  const pendingQuotaThreads = new Map(); // userId -> Set<threadId>
   const deletionJobs = new Map();
   const mediaOwners = new Map(); // fileName -> { authorId, mime, name, type, path }
+
+  function addPendingQuotaThread(userId, threadId) {
+    if (!userId || !threadId) return;
+    let set = pendingQuotaThreads.get(userId);
+    if (!set) {
+      set = new Set();
+      pendingQuotaThreads.set(userId, set);
+    }
+    set.add(threadId);
+  }
+
+  function removePendingQuotaThread(userId, threadId) {
+    const set = pendingQuotaThreads.get(userId);
+    if (!set) return;
+    set.delete(threadId);
+    if (!set.size) pendingQuotaThreads.delete(userId);
+  }
 
   let started = false;
   let closed = false;
@@ -208,16 +233,23 @@ export function createMuseChat(storageRoot, {
     });
     delete msg.pendingQuotaDate;
     await writeThread(thread);
-    if (pendingQuotaThreads.get(thread.authorId) === thread.id) pendingQuotaThreads.delete(thread.authorId);
+    removePendingQuotaThread(thread.authorId, thread.id);
   }
 
   async function settlePendingQuota(userId) {
-    const threadId = pendingQuotaThreads.get(userId);
-    if (!threadId) return;
-    await withThreadLock(threadId, async () => {
-      if (pendingQuotaThreads.get(userId) !== threadId) return;
-      await settleThreadQuota(await readThreadRaw(userId, threadId));
-    });
+    const ids = [...(pendingQuotaThreads.get(userId) || [])];
+    let firstError = null;
+    for (const threadId of ids) {
+      try {
+        await withThreadLock(threadId, async () => {
+          if (!pendingQuotaThreads.get(userId)?.has(threadId)) return;
+          await settleThreadQuota(await readThreadRaw(userId, threadId));
+        });
+      } catch (err) {
+        if (!firstError) firstError = err;
+      }
+    }
+    if (firstError) throw firstError;
   }
 
   async function finishDeletion(job, status, reason = null) {
@@ -287,7 +319,9 @@ export function createMuseChat(storageRoot, {
           version: 1,
           enabled: Boolean(saved.enabled),
           turnTimeoutSec: Number.isInteger(saved.turnTimeoutSec) && saved.turnTimeoutSec >= 60 && saved.turnTimeoutSec <= 900
-            ? saved.turnTimeoutSec : 480
+            ? saved.turnTimeoutSec : 480,
+          memoryIsolationGuard: Boolean(saved.memoryIsolationGuard),
+          autoApproveSafeTools: Boolean(saved.autoApproveSafeTools)
         };
       }
     } catch (err) {
@@ -317,7 +351,7 @@ export function createMuseChat(storageRoot, {
           await settleThreadQuota(thread);
         } catch (err) {
           console.error('Muse 历史对话额度补结失败', thread.id, err.code || err.name, err.message);
-          if (thread.messages?.at(-1)?.pendingQuotaDate) pendingQuotaThreads.set(thread.authorId, thread.id);
+          if (thread.messages?.at(-1)?.pendingQuotaDate) addPendingQuotaThread(thread.authorId, thread.id);
         }
         if (thread.status === 'running') {
           thread.status = 'idle';
@@ -360,6 +394,25 @@ export function createMuseChat(storageRoot, {
     });
   })();
 
+  const CREATOR_EMAIL_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
+
+  function sanitizeCreatorAccountLabel(label, accountId) {
+    const clean = typeof label === 'string' ? label.trim() : '';
+    if (!clean) return null;
+    if (CREATOR_EMAIL_RE.test(clean)) {
+      return accountId ? `Muse 账号 (${String(accountId).slice(-4)})` : 'Muse 账号';
+    }
+    return clean;
+  }
+
+  function creatorThreadView(thread) {
+    if (!thread || typeof thread !== 'object') return thread;
+    return {
+      ...thread,
+      accountLabel: sanitizeCreatorAccountLabel(thread.accountLabel, thread.accountId)
+    };
+  }
+
   function threadSummary(thread) {
     const messages = thread.messages || [];
     let mediaCount = 0;
@@ -371,7 +424,7 @@ export function createMuseChat(storageRoot, {
       title: thread.title || '未命名对话',
       status: thread.status,
       unavailableReason: thread.unavailableReason || '',
-      accountLabel: thread.accountLabel || null,
+      accountLabel: sanitizeCreatorAccountLabel(thread.accountLabel, thread.accountId),
       bound: Boolean(thread.museThreadUrl),
       mediaCount,
       messageCount: messages.length,
@@ -399,10 +452,21 @@ export function createMuseChat(storageRoot, {
       if (!input || typeof input !== 'object' || Array.isArray(input)) {
         throw httpError(400, '配置格式不正确。');
       }
+      for (const [k, label] of [
+        ['enabled', 'enabled'],
+        ['memoryIsolationGuard', 'memoryIsolationGuard'],
+        ['autoApproveSafeTools', 'autoApproveSafeTools']
+      ]) {
+        if (input[k] !== undefined && typeof input[k] !== 'boolean') {
+          throw httpError(400, `配置项 ${label} 必须为布尔值。`);
+        }
+      }
       const next = {
         version: 1,
-        enabled: input.enabled !== undefined ? Boolean(input.enabled) : config.enabled,
-        turnTimeoutSec: input.turnTimeoutSec !== undefined ? input.turnTimeoutSec : config.turnTimeoutSec
+        enabled: input.enabled !== undefined ? input.enabled : config.enabled,
+        turnTimeoutSec: input.turnTimeoutSec !== undefined ? input.turnTimeoutSec : config.turnTimeoutSec,
+        memoryIsolationGuard: input.memoryIsolationGuard !== undefined ? input.memoryIsolationGuard : config.memoryIsolationGuard,
+        autoApproveSafeTools: input.autoApproveSafeTools !== undefined ? input.autoApproveSafeTools : config.autoApproveSafeTools
       };
       if (!Number.isInteger(next.turnTimeoutSec) || next.turnTimeoutSec < 60 || next.turnTimeoutSec > 900) {
         throw httpError(400, '单轮超时须为 60 至 900 秒的整数。');
@@ -497,7 +561,7 @@ export function createMuseChat(storageRoot, {
           if (!ids.has(attachment.savedGenerationId)) attachment.savedGenerationId = null;
         }
       }
-      return { thread, quota: quotaStatus };
+      return { thread: creatorThreadView(thread), quota: quotaStatus };
     },
     async renameThread(user, threadId, { title }) {
       await ready;
@@ -510,7 +574,7 @@ export function createMuseChat(storageRoot, {
         thread.version = (thread.version || 1) + 1;
         thread.updatedAt = now();
         await writeThread(thread);
-        return thread;
+        return creatorThreadView(thread);
       });
     },
     async deleteThread(user, threadId) {
@@ -678,7 +742,7 @@ export function createMuseChat(storageRoot, {
           }
           if (!latest.accountId || retryWithPool) {
             latest.accountId = initialAccount.id;
-            latest.accountLabel = initialAccount.label;
+            latest.accountLabel = sanitizeCreatorAccountLabel(initialAccount.label, initialAccount.id);
             latest.museThreadUrl = null;
             latest.museBubbleCount = 0;
           }
@@ -693,7 +757,7 @@ export function createMuseChat(storageRoot, {
         });
 
         turnPayload = {
-          thread: savedThread,
+          thread: creatorThreadView(savedThread),
           turnId,
           userMessage,
           assistantMessage,
@@ -785,7 +849,7 @@ export function createMuseChat(storageRoot, {
           if (patch.threadUrl && !t.museThreadUrl) {
             t.museThreadUrl = patch.threadUrl;
             t.accountId = account.id;
-            t.accountLabel = account.label;
+            t.accountLabel = sanitizeCreatorAccountLabel(account.label, account.id);
           }
           const msg = t.messages.find(m => m.id === assistantMessageId);
           if (msg) {
@@ -821,7 +885,7 @@ export function createMuseChat(storageRoot, {
                 const t = await readThreadRaw(user.id, threadId);
                 t.museThreadUrl = null;
                 t.accountId = currentAccount.id;
-                t.accountLabel = currentAccount.label;
+                t.accountLabel = sanitizeCreatorAccountLabel(currentAccount.label, currentAccount.id);
                 const msg = t.messages.find(m => m.id === assistantMessageId);
                 if (msg) {
                   msg.text = '';
@@ -850,15 +914,19 @@ export function createMuseChat(storageRoot, {
             currentAccount = await accounts.getInternal(currentAccount.id);
             const attemptAccount = currentAccount;
 
+            const upstreamPrompt = (isNewConversation && config.memoryIsolationGuard && String(prompt || '').trim())
+              ? `${MEMORY_ISOLATION_PREFIX}${prompt}`
+              : prompt;
             result = await engine.runTurn({
               account: currentAccount,
               threadUrl: localThread.museThreadUrl || null,
               expectedBubbleCount: localThread.museBubbleCount || 0,
               expectedMediaCount,
               knownMediaHashes: priorMediaHashes,
-              prompt,
+              prompt: upstreamPrompt,
               attachments: engineAttachments,
               timeoutMs: config.turnTimeoutSec * 1000,
+              autoApproveSafeTools: Boolean(config.autoApproveSafeTools),
               signal: controller.signal,
               onProgress: patch => {
                 if (acceptingProgress) queueProgress(patch, attemptAccount);
@@ -875,6 +943,9 @@ export function createMuseChat(storageRoot, {
             } else if (err instanceof MuseQuotaExhaustedError) {
               await accounts.markQuotaExhausted(currentAccount.id, { note: err.message || '官网额度已用尽' });
             } else {
+              if (err instanceof MuseGatewayError) {
+                accounts.markGatewayCooldown?.(currentAccount.id);
+              }
               await accounts.recordOutcome(currentAccount.id, { note: String(err.message || err).slice(0, 200) });
             }
             const retryable = isNewConversation && (
@@ -1019,7 +1090,7 @@ export function createMuseChat(storageRoot, {
             if (result.threadUrl && isNewConversation) {
               t.museThreadUrl = result.threadUrl;
               t.accountId = currentAccount.id;
-              t.accountLabel = currentAccount.label;
+              t.accountLabel = sanitizeCreatorAccountLabel(currentAccount.label, currentAccount.id);
             }
             if (Number.isInteger(result.museBubbleCount)) {
               t.museBubbleCount = result.museBubbleCount;
@@ -1049,7 +1120,7 @@ export function createMuseChat(storageRoot, {
             await writeThread(t, msg);
             deliveryCommitted = true;
             if (msg?.pendingQuotaDate) {
-              pendingQuotaThreads.set(user.id, threadId);
+              addPendingQuotaThread(user.id, threadId);
               await settleThreadQuota(t);
             }
           });
@@ -1076,14 +1147,34 @@ export function createMuseChat(storageRoot, {
             return;
           }
         }
-        await accounts.recordOutcome(currentAccount.id, {
-          ok: true,
-          note: '',
-          rotatedCookies: result.rotatedCookies,
-          rotatedExpiries: result.rotatedExpiries,
-          synced: true,
-          clearQuotaExhausted: true
-        }).catch(error => console.error('Muse 账号运行状态保存失败', error.code || error.name));
+        if (result.quota) {
+          await accounts.recordQuota(currentAccount.id, result.quota, {
+            ok: true,
+            note: result.quota.exhausted ? '官网额度已用尽' : '',
+            rotatedCookies: result.rotatedCookies,
+            rotatedExpiries: result.rotatedExpiries,
+            rotatedEntries: result.rotatedEntries,
+            revokedEntries: result.revokedEntries,
+            rotatedOps: result.rotatedOps,
+            rotatedCookiesSnapshotKind: result.rotatedCookiesSnapshotKind,
+            expectedCookieRev: currentAccount.cookie_rev ?? 0,
+            synced: true
+          }).catch(error => console.error('Muse 账号运行状态保存失败', error.code || error.name));
+        } else {
+          await accounts.recordOutcome(currentAccount.id, {
+            ok: true,
+            note: '',
+            rotatedCookies: result.rotatedCookies,
+            rotatedExpiries: result.rotatedExpiries,
+            rotatedEntries: result.rotatedEntries,
+            revokedEntries: result.revokedEntries,
+            rotatedOps: result.rotatedOps,
+            rotatedCookiesSnapshotKind: result.rotatedCookiesSnapshotKind,
+            expectedCookieRev: currentAccount.cookie_rev ?? 0,
+            synced: true,
+            clearQuotaExhausted: true
+          }).catch(error => console.error('Muse 账号运行状态保存失败', error.code || error.name));
+        }
       } finally {
         if (result?.downloadDir) {
           await rm(result.downloadDir, { recursive: true, force: true }).catch(() => {});
@@ -1101,7 +1192,7 @@ export function createMuseChat(storageRoot, {
         throw httpError(409, '当前没有运行中的回复。');
       }
       activeTurns.get(threadId)?.controller.abort();
-      return { thread };
+      return { thread: creatorThreadView(thread) };
     },
     async saveAttachmentToGeneration(user, threadId, { messageId, attachmentId, title, category }) {
       await ready;
@@ -1245,22 +1336,35 @@ export function createMuseChat(storageRoot, {
             await accounts.recordQuota(aid, res.quota, {
               ok: true,
               note: res.note || '浏览器测试通过',
+              detectedName: res.detectedName,
               rotatedCookies: res.rotatedCookies,
               rotatedExpiries: res.rotatedExpiries,
+              rotatedEntries: res.rotatedEntries,
+              revokedEntries: res.revokedEntries,
+              rotatedOps: res.rotatedOps,
+              rotatedCookiesSnapshotKind: res.rotatedCookiesSnapshotKind,
+              expectedCookieRev: acc.cookie_rev ?? 0,
               synced: true
             });
           } else {
             await accounts.recordOutcome(aid, {
               ok: true,
               note: res.note || '浏览器测试通过',
+              detectedName: res.detectedName,
               rotatedCookies: res.rotatedCookies,
               rotatedExpiries: res.rotatedExpiries,
+              rotatedEntries: res.rotatedEntries,
+              revokedEntries: res.revokedEntries,
+              rotatedOps: res.rotatedOps,
+              rotatedCookiesSnapshotKind: res.rotatedCookiesSnapshotKind,
+              expectedCookieRev: acc.cookie_rev ?? 0,
               synced: true
             });
           }
           return {
             ok: true,
             note: res.note || '浏览器测试通过',
+            detectedName: res.detectedName || null,
             quota: res.quota || null,
             quotaError: res.quotaError || null,
             account: await accounts.getPublic(aid)
@@ -1277,22 +1381,61 @@ export function createMuseChat(storageRoot, {
     },
     async checkAccountQuota(aid) {
       await ready;
-      if (typeof engine.checkQuota !== 'function') {
+      const canHttp = typeof accounts.fetchQuotaHttp === 'function';
+      const canBrowser = typeof engine.checkQuota === 'function';
+      if (!canHttp && !canBrowser) {
         throw httpError(501, '当前驱动不支持官网额度检测。');
       }
       lastQuotaAttemptAt.set(aid, Math.floor(now() / 1000));
       return accounts.withAccountLease(aid, async acc => {
         try {
-          const res = await engine.checkQuota({ account: acc });
+          let accountForBrowser = acc;
+          let res = null;
+          let fromBrowser = false;
+          if (canHttp) {
+            const httpRes = await accounts.fetchQuotaHttp(aid);
+            const hasHttpRotation = Boolean(
+              httpRes?.rotatedOps?.length ||
+              httpRes?.rotatedEntries?.length ||
+              httpRes?.revokedEntries?.length ||
+              (httpRes?.rotatedCookies && Object.keys(httpRes.rotatedCookies).length)
+            );
+            if (hasHttpRotation) {
+              await accounts.recordOutcome(aid, {
+                ...(httpRes.rotatedOps?.length
+                  ? { rotatedOps: httpRes.rotatedOps }
+                  : (httpRes.rotatedEntries || httpRes.revokedEntries
+                    ? { rotatedEntries: httpRes.rotatedEntries, revokedEntries: httpRes.revokedEntries }
+                    : { rotatedCookies: httpRes.rotatedCookies, rotatedExpiries: httpRes.rotatedExpiries })),
+                expectedCookieRev: accountForBrowser.cookie_rev ?? 0
+              });
+              accountForBrowser = await accounts.getInternal(aid);
+            }
+            if (httpRes?.ok && httpRes.quota) {
+              res = httpRes;
+            }
+          }
+          if (!res) {
+            if (!canBrowser) throw httpError(502, 'HTTP 额度探测未返回有效结构，且未配置浏览器驱动。');
+            fromBrowser = true;
+            res = await engine.checkQuota({ account: accountForBrowser });
+          }
           const q = res?.quota || null;
           const pctText = q && typeof q.weeklyUsedPct === 'number'
-            ? `周额度已用 ${q.weeklyUsedPct}%${q.exhausted ? '（已耗尽）' : ''}`
+            ? (q.unlimited ? '无限额度' : `周额度已用 ${q.weeklyUsedPct}%${q.exhausted ? '（已耗尽）' : ''}`)
             : '额度检测完成';
           await accounts.recordQuota(aid, q, {
             ok: true,
             note: q?.exhausted ? '官网额度已用尽' : '',
-            rotatedCookies: res?.rotatedCookies,
-            rotatedExpiries: res?.rotatedExpiries,
+            ...(fromBrowser ? {
+              rotatedCookies: res?.rotatedCookies,
+              rotatedExpiries: res?.rotatedExpiries,
+              rotatedEntries: res?.rotatedEntries,
+              revokedEntries: res?.revokedEntries,
+              rotatedOps: res?.rotatedOps,
+              rotatedCookiesSnapshotKind: res?.rotatedCookiesSnapshotKind,
+              expectedCookieRev: accountForBrowser.cookie_rev ?? 0
+            } : {}),
             synced: true
           });
           lastQuotaAttemptAt.delete(aid);
@@ -1343,15 +1486,22 @@ export function createMuseChat(storageRoot, {
         const list = await accounts.list();
         for (const acc of list.accounts) {
           if (closed) break;
-          if (acc.enabled === false || !acc.essentialOk || acc.ok === false || accounts.isBusy(acc.id)) {
+          if (acc.enabled === false || !acc.essentialOk || accounts.isBusy(acc.id)) {
             skipped++;
             continue;
+          }
+          if (acc.ok === false) {
+            const lastChecked = Number(acc.checkedAt || 0);
+            if (!lastChecked || (nowSec - lastChecked) < deadRetryIntervalSec) {
+              skipped++;
+              continue;
+            }
           }
           const lastSync = Math.max(
             Number(acc.syncedAt || 0),
             Number(acc.lastKeepalive || 0)
           );
-          if (lastSync > 0 && (nowSec - lastSync) < minAgeSec) {
+          if (acc.ok !== false && lastSync > 0 && (nowSec - lastSync) < minAgeSec) {
             skipped++;
             continue;
           }
@@ -1371,7 +1521,7 @@ export function createMuseChat(storageRoot, {
       }
     },
     async runAutoQuotaTick({ maxAccounts = 2 } = {}) {
-      if (closed || quotaRefreshRunning || activeTurnByUser.size > 0 || typeof engine.checkQuota !== 'function') {
+      if (closed || quotaRefreshRunning || activeTurnByUser.size > 0 || (typeof accounts.fetchQuotaHttp !== 'function' && typeof engine.checkQuota !== 'function')) {
         return { ok: 0, failed: 0, skipped: 0 };
       }
       quotaRefreshRunning = true;
@@ -1460,7 +1610,7 @@ export function createMuseChat(storageRoot, {
         keepaliveRunning,
         lastAutoKeepaliveAt,
         lastAutoKeepaliveSummary,
-        autoQuotaEnabled: typeof engine.checkQuota === 'function',
+        autoQuotaEnabled: Boolean(typeof accounts.fetchQuotaHttp === 'function' || typeof engine.checkQuota === 'function'),
         quotaPollIntervalSec: Math.round(quotaPollIntervalMs / 1000),
         quotaUsedRecheckSec,
         quotaExhaustedRecheckSec,

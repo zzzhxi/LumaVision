@@ -1879,3 +1879,1449 @@ test('Muse 校验伪造图片、支持大写后缀下载、删除对话清理非
   assert.equal((await env.http(imgAtt.url, { actor: 'member' })).status, 404);
   assert.equal((await env.http(`/api/admin/muse-chat/media/${imgAtt.id}`, { method: 'HEAD' })).status, 200);
 });
+
+
+test('pendingQuotaThreads settles all multiple pending threads for the same user on startup', async t => {
+  const env = await setup(t);
+  const userId = env.users.member.id;
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date());
+  const dir = join(env.root, 'muse-chat', 'threads', userId);
+  await mkdir(dir, { recursive: true });
+  const tids = [`mchat-${randomUUID()}`, `mchat-${randomUUID()}`];
+  for (const [idx, tid] of tids.entries()) {
+    await writeFile(join(dir, `${tid}.json`), JSON.stringify({
+      id: tid,
+      authorId: userId,
+      title: `待结算-${idx + 1}`,
+      status: 'idle',
+      version: 1,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      messages: [{
+        id: `msg-${randomUUID()}`,
+        turnId: `mturn-${randomUUID()}`,
+        role: 'assistant',
+        stage: 'completed',
+        text: 'ok',
+        attachments: [],
+        usage: { images: 1, videos: 0, hiddenImages: 0, hiddenVideos: 0 },
+        pendingQuotaDate: today,
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      }]
+    }));
+  }
+
+  await env.restart();
+  const qRes = await env.http(`/api/admin/muse-chat/quota/${userId}`);
+  assert.equal(qRes.status, 200);
+  assert.equal(qRes.body.image.used, 2);
+  for (const tid of tids) {
+    const saved = JSON.parse(await readFile(join(dir, `${tid}.json`), 'utf8'));
+    assert.equal(saved.messages[0].pendingQuotaDate, undefined);
+  }
+});
+
+test('memoryIsolationGuard prepends directive on first upstream turn only and checkAccountQuota prefers HTTP before driver fallback', async t => {
+  const capturedPrompts = [];
+  let firstThreadUrl = null;
+  const driver = {
+    async runTurn({ prompt }) {
+      capturedPrompts.push(prompt);
+      if (!firstThreadUrl) firstThreadUrl = 'https://muse.ai/thread/' + randomUUID();
+      return { text: 'ok', media: [], threadUrl: firstThreadUrl };
+    },
+    async close() {}
+  };
+  const env = await setup(t, driver);
+  const putCfg = await env.http('/api/admin/muse-chat/config', {
+    method: 'PUT',
+    body: { enabled: true, memoryIsolationGuard: true, autoApproveSafeTools: true }
+  });
+  assert.equal(putCfg.status, 200);
+  assert.equal(putCfg.body.config.memoryIsolationGuard, true);
+  assert.equal(putCfg.body.config.autoApproveSafeTools, true);
+  await env.restart(driver);
+  const afterRestart = await env.http('/api/admin/muse-chat/config');
+  assert.equal(afterRestart.body.config.memoryIsolationGuard, true);
+  assert.equal(afterRestart.body.config.autoApproveSafeTools, true);
+
+  await env.http('/api/admin/muse-chat/accounts', {
+    method: 'POST',
+    body: { mode: 'batch', batchText: 'ISO | hatch_sess=iso-sess' }
+  });
+  const thread = await env.app.museChat.createThread(env.users.member, { title: '隔离测试' });
+
+  await env.http(`/api/muse-chat/threads/${thread.id}/messages`, {
+    actor: 'member', method: 'POST', body: { text: 'first prompt' }
+  });
+  const done1 = await waitTurnIdle(env, thread.id, 'member');
+  assert.equal(done1.thread.messages[0].text, 'first prompt');
+  assert.match(capturedPrompts[0], /^\[以下为临时独立对话/);
+  assert.ok(capturedPrompts[0].endsWith('first prompt'));
+
+  await env.http(`/api/muse-chat/threads/${thread.id}/messages`, {
+    actor: 'member', method: 'POST', body: { text: 'second prompt' }
+  });
+  await waitTurnIdle(env, thread.id, 'member');
+  assert.equal(capturedPrompts[1], 'second prompt');
+
+  // Direct checkAccountQuota test: HTTP RSC success skips browser driver; HTML fallback invokes driver.checkQuota
+  const { createMuseChat } = await import('../muse-chat.mjs');
+  const qRoot = await mkdtemp(join(parent, 'muse-checkquota-'));
+  t.after(() => rm(qRoot, { recursive: true, force: true }));
+  let httpMode = 'rsc';
+  let driverCalls = 0;
+  const chat = createMuseChat(qRoot, {
+    isActiveUser: async () => null,
+    driver: {
+      async checkQuota() {
+        driverCalls++;
+        return { quota: { plan: 'Pro', weeklyUsedPct: 77 } };
+      },
+      async close() {}
+    },
+    sessionFetch: async (url, init = {}) => {
+      if (String(url) === 'https://muse.ai/' && init.method === 'POST') {
+        if (httpMode === 'rsc') {
+          const payload = JSON.stringify({
+            subscription: { tier: { name: 'Pro' }, usage: { state: 'ACTIVE', percentUsed: 33 } }
+          });
+          return new Response(`1:${payload}\n`, { status: 200, headers: { 'content-type': 'text/x-component' } });
+        }
+        return new Response('<html>login</html>', { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    }
+  });
+  t.after(() => chat.close());
+  await chat.ready;
+  const imp = await chat.accounts.importAccounts({ mode: 'single', label: 'QAcc', cookieText: 'hatch_sess=q-sess' });
+  const aid = imp.accounts[0].id;
+
+  const rHttp = await chat.checkAccountQuota(aid);
+  assert.equal(rHttp.ok, true);
+  assert.equal(rHttp.quota.weeklyUsedPct, 33);
+  assert.equal(driverCalls, 0);
+
+  httpMode = 'html';
+  const rDriver = await chat.checkAccountQuota(aid);
+  assert.equal(rDriver.ok, true);
+  assert.equal(rDriver.quota.weeklyUsedPct, 77);
+  assert.equal(driverCalls, 1);
+});
+
+test('waitForMuseReply enforces auth invalidation, tool approval safety, incomplete stability and abort signal', { timeout: 25_000 }, async () => {
+  const { waitForMuseReply, MuseAuthError, MuseGenerationError, MuseCancelledError } = await import('../muse-engine.mjs');
+
+  const makePage = stateGetter => {
+    const calls = { approved: 0, stopped: false };
+    return {
+      calls,
+      async js(expr) {
+        const s = String(expr);
+        if (s.includes('function(baseAgentCount,')) {
+          return JSON.stringify(stateGetter(calls));
+        }
+        if (s.includes('function(baseUserCount)')) {
+          return '[]';
+        }
+        if (s.includes('__findStopButton')) {
+          calls.stopped = true;
+          return null;
+        }
+        if (s.includes('extraDangerKeywords')) {
+          calls.approved++;
+          return 'approved';
+        }
+        return null;
+      }
+    };
+  };
+
+  // 1. authInvalid -> MuseAuthError
+  await assert.rejects(() => waitForMuseReply(
+    makePage(() => ({ path: '/thread/x', href: 'https://muse.ai/thread/x', totalBubbles: 0, text: '', tail: '', hasStop: false, authInvalid: true })),
+    { threadUrl: 'https://muse.ai/thread/x', baselineSrcs: new Set(), baseUserCount: 0, baseAgentCount: 0, timeoutMs: 5000 }
+  ), MuseAuthError);
+
+  // 2. Dangerous tool approval blocked even when autoApproveSafeTools=true
+  await assert.rejects(() => waitForMuseReply(
+    makePage(() => ({
+      path: '/thread/x', href: 'https://muse.ai/thread/x', totalBubbles: 1, text: 'Wait', tail: 'Wait', hasStop: true,
+      pendingApproval: { detected: true, dangerous: true, label: 'Delete workspace' }
+    })),
+    { threadUrl: 'https://muse.ai/thread/x', baselineSrcs: new Set(), baseUserCount: 0, baseAgentCount: 0, timeoutMs: 5000, autoApproveSafeTools: true }
+  ), MuseGenerationError);
+
+  // 3. Safe tool auto-approved -> settles with final text
+  let ticksSafe = 0;
+  const safePage = makePage(c => {
+    ticksSafe++;
+    const needApproval = c.approved === 0;
+    return {
+      path: '/thread/x', href: 'https://muse.ai/thread/x', totalBubbles: 1,
+      text: needApproval ? '' : 'Clean answer.', tail: 'Clean answer.',
+      hasStop: needApproval, lastDomMutAgeMs: 5000,
+      pendingApproval: needApproval ? { detected: true, dangerous: false, label: 'Run search' } : { detected: false }
+    };
+  });
+  const safeRes = await waitForMuseReply(safePage, {
+    threadUrl: 'https://muse.ai/thread/x', baselineSrcs: new Set(), baseUserCount: 0, baseAgentCount: 0,
+    timeoutMs: 8000, autoApproveSafeTools: true
+  });
+  assert.equal(safePage.calls.approved, 1);
+  assert.equal(safeRes.lastText, 'Clean answer.');
+
+  // 4. Incomplete transient phrase ('Searching') waits beyond 10 ticks before settling at 18 ticks
+  let ticksTransient = 0;
+  const transRes = await waitForMuseReply(
+    makePage(() => {
+      ticksTransient++;
+      return {
+        path: '/thread/x', href: 'https://muse.ai/thread/x', totalBubbles: 1,
+        text: 'Searching', tail: 'Searching', hasStop: false, lastDomMutAgeMs: 5000
+      };
+    }),
+    { threadUrl: 'https://muse.ai/thread/x', baselineSrcs: new Set(), baseUserCount: 0, baseAgentCount: 0, timeoutMs: 12_000 }
+  );
+  assert.ok(ticksTransient >= 18, `expected >= 18 ticks, got ${ticksTransient}`);
+  assert.equal(transRes.lastText, 'Searching');
+
+  // 5. AbortSignal stops and throws MuseCancelledError
+  const ctrl = new AbortController();
+  ctrl.abort();
+  const abortPage = makePage(() => ({ path: '/thread/x', href: 'https://muse.ai/thread/x', totalBubbles: 0, text: '', tail: '', hasStop: false }));
+  await assert.rejects(() => waitForMuseReply(abortPage, {
+    threadUrl: 'https://muse.ai/thread/x', baselineSrcs: new Set(), baseUserCount: 0, baseAgentCount: 0,
+    timeoutMs: 5000, signal: ctrl.signal
+  }), MuseCancelledError);
+  assert.equal(abortPage.calls.stopped, true);
+});
+
+test('P0-01 CDP cookies preserve <1h expiry & session semantics, P0-02 masks email labels, and P0-04 rejects non-boolean config', async t => {
+  const { buildCdpCookiesForAccount } = await import('../muse-engine.mjs');
+  const nowSec = 1_800_000_000;
+  const cdpParams = buildCdpCookiesForAccount({
+    cookie_entries: [
+      { name: 'short_tok', value: 's1', domain: '.muse.ai', path: '/', secure: true, httpOnly: true, expires: nowSec + 1800 },
+      { name: 'sess_tok', value: 's2', domain: 'muse.ai', path: '/', hostOnly: true, secure: true },
+      { name: 'expired_tok', value: 'dead', domain: '.muse.ai', path: '/', expires: nowSec - 10 }
+    ]
+  }, nowSec);
+  assert.equal(cdpParams.length, 2);
+  const shortCookie = cdpParams.find(c => c.name === 'short_tok');
+  assert.equal(shortCookie.expires, nowSec + 1800);
+  const sessCookie = cdpParams.find(c => c.name === 'sess_tok');
+  assert.equal(Object.hasOwn(sessCookie, 'expires'), false);
+  assert.equal(Object.hasOwn(sessCookie, 'domain'), false);
+  assert.equal(sessCookie.url, 'https://muse.ai/');
+
+  const env = await setup(t, { async runTurn() { return { text: 'ok', media: [] }; } });
+  const bad1 = await env.http('/api/admin/muse-chat/config', { method: 'PUT', body: { autoApproveSafeTools: 'false' } });
+  assert.equal(bad1.status, 400);
+  const bad2 = await env.http('/api/admin/muse-chat/config', { method: 'PUT', body: { memoryIsolationGuard: 'false' } });
+  assert.equal(bad2.status, 400);
+  const bad3 = await env.http('/api/admin/muse-chat/config', { method: 'PUT', body: { enabled: 'false' } });
+  assert.equal(bad3.status, 400);
+  await env.http('/api/admin/muse-chat/config', { method: 'PUT', body: { enabled: true } });
+
+  const jwtPayload = Buffer.from(JSON.stringify({ email: 'owner_secret@gmail.com' })).toString('base64url');
+  const impRes = await env.http('/api/admin/muse-chat/accounts', {
+    method: 'POST',
+    body: {
+      mode: 'single',
+      label: '',
+      cookieText: `hatch_sess=sess-p02; id_token=eyJhbGciOiJub25lIn0.${jwtPayload}.sig`
+    }
+  });
+  assert.equal(impRes.status, 201);
+  assert.equal(impRes.body.accounts[0].detectedName, 'owner_secret@gmail.com');
+  assert.doesNotMatch(impRes.body.accounts[0].label, /owner_secret@gmail\.com/);
+
+  // Legacy thread saved on disk with email inside accountLabel must be masked for ordinary creators
+  const dir = join(env.root, 'muse-chat', 'threads', env.users.member.id);
+  await mkdir(dir, { recursive: true });
+  const legacyTid = `mchat-${randomUUID()}`;
+  await writeFile(join(dir, `${legacyTid}.json`), JSON.stringify({
+    id: legacyTid,
+    authorId: env.users.member.id,
+    title: '历史邮箱标签对话',
+    accountId: 'macc_12345678abcd',
+    accountLabel: 'legacy_leak@gmail.com',
+    museThreadUrl: 'https://muse.ai/thread/' + randomUUID(),
+    status: 'idle',
+    version: 1,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    messages: []
+  }));
+
+  const listRes = await env.http('/api/muse-chat/threads', { actor: 'member' });
+  assert.equal(listRes.status, 200);
+  assert.doesNotMatch(JSON.stringify(listRes.body), /owner_secret@gmail\.com|legacy_leak@gmail\.com/);
+  const detailRes = await env.http(`/api/muse-chat/threads/${legacyTid}`, { actor: 'member' });
+  assert.equal(detailRes.status, 200);
+  assert.doesNotMatch(detailRes.body.thread.accountLabel || '', /legacy_leak@gmail\.com/);
+
+  const newThread = (await env.http('/api/muse-chat/threads', { actor: 'member', method: 'POST', body: { title: '匿名测试' } })).body.thread;
+  await env.http(`/api/muse-chat/threads/${newThread.id}/messages`, { actor: 'member', method: 'POST', body: { text: 'hi' } });
+  const done = await waitTurnIdle(env, newThread.id, 'member');
+  assert.doesNotMatch(JSON.stringify(done.thread), /owner_secret@gmail\.com/);
+});
+
+test('P1-03 rotated cookies survive HTTP->browser fallback, P1-05 waits on pending approval, and P2-03 isolates pending settlement errors', { timeout: 20_000 }, async t => {
+  // 1. P1-03: HTTP returns rotated Set-Cookie + HTML fallback -> browser receives rotated cookie even if fallback fails
+  const { createMuseChat } = await import('../muse-chat.mjs');
+  const { waitForMuseReply, MuseGenerationError } = await import('../muse-engine.mjs');
+  const qRoot = await mkdtemp(join(parent, 'muse-rot-fallback-'));
+  t.after(() => rm(qRoot, { recursive: true, force: true }));
+  let seenBrowserCookie = null;
+  let driverShouldFail = true;
+  const chat = createMuseChat(qRoot, {
+    isActiveUser: async () => null,
+    driver: {
+      async checkQuota({ account }) {
+        seenBrowserCookie = account.cookies.hatch_sess;
+        if (driverShouldFail) throw new Error('driver unreachable');
+        return { quota: { plan: 'Pro', weeklyUsedPct: 12 }, rotatedCookies: { hatch_sess: 'rotated-from-browser' } };
+      },
+      async close() {}
+    },
+    sessionFetch: async () => new Response('<html>not-rsc</html>', {
+      status: 200,
+      headers: { 'set-cookie': 'hatch_sess=rotated-from-http; Path=/; HttpOnly' }
+    })
+  });
+  t.after(() => chat.close());
+  await chat.ready;
+  const aid = (await chat.accounts.importAccounts({ mode: 'single', label: 'RotAcc', cookieText: 'hatch_sess=old-http' })).accounts[0].id;
+
+  const failRes = await chat.checkAccountQuota(aid);
+  assert.equal(failRes.ok, false);
+  assert.equal(seenBrowserCookie, 'rotated-from-http');
+  assert.equal((await chat.accounts.getInternal(aid)).cookies.hatch_sess, 'rotated-from-http');
+
+  driverShouldFail = false;
+  const okRes = await chat.checkAccountQuota(aid);
+  assert.equal(okRes.ok, true);
+  assert.equal((await chat.accounts.getInternal(aid)).cookies.hatch_sess, 'rotated-from-browser');
+
+  // 2. P1-05: pendingApproval stops early completion even with stable text and no stop button
+  let approvalTicks = 0;
+  await assert.rejects(() => waitForMuseReply(
+    {
+      async js(expr) {
+        const s = String(expr);
+        if (s.includes('function(baseAgentCount,')) {
+          approvalTicks++;
+          return JSON.stringify({
+            path: '/thread/x', href: 'https://muse.ai/thread/x', totalBubbles: 1,
+            text: 'Partial text.', tail: 'Partial text.', hasStop: false, lastDomMutAgeMs: 5000,
+            pendingApproval: { detected: true, dangerous: false, safeLowRisk: false, label: 'Confirm' }
+          });
+        }
+        if (s.includes('function(baseUserCount)')) return '[]';
+        return null;
+      }
+    },
+    { threadUrl: 'https://muse.ai/thread/x', baselineSrcs: new Set(), baseUserCount: 0, baseAgentCount: 0, timeoutMs: 11_000, autoApproveSafeTools: false }
+  ), err => err instanceof MuseGenerationError && /等待工具权限确认/.test(err.message));
+  assert.ok(approvalTicks > 20, `expected > 20 ticks over 8s approval wait, got ${approvalTicks}`);
+
+  // 3. P2-03: Thread A settlement failure does not block Thread B settlement
+  const env = await setup(t);
+  const uid = env.users.member.id;
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date());
+  const tDir = join(env.root, 'muse-chat', 'threads', uid);
+  await mkdir(tDir, { recursive: true });
+  const tidA = `mchat-00000000-0000-4000-8000-000000000001`;
+  const tidB = `mchat-00000000-0000-4000-8000-000000000002`;
+  const mkPending = (tid, images) => JSON.stringify({
+    id: tid, authorId: uid, title: tid, status: 'idle', version: 1, createdAt: Date.now(), updatedAt: Date.now(),
+    messages: [{ id: `msg-${randomUUID()}`, turnId: `mturn-${randomUUID()}`, role: 'assistant', stage: 'completed', text: 'ok', attachments: [], usage: { images, videos: 0, hiddenImages: 0, hiddenVideos: 0 }, pendingQuotaDate: today, createdAt: Date.now(), updatedAt: Date.now() }]
+  });
+  await writeFile(join(tDir, `${tidA}.json`), mkPending(tidA, 1e30));
+  await writeFile(join(tDir, `${tidB}.json`), mkPending(tidB, 1));
+  await env.restart();
+  // Both initially failed or deferred during restart? Actually tidB has valid usage=1 so tidB settles on startup, tidA fails and stays pending; force-test status retry isolation when BOTH start failed on disk after restart:
+  await writeFile(join(tDir, `${tidB}.json`), mkPending(tidB, 1e30));
+  await env.restart();
+  // Now both A & B are in pendingQuotaThreads; fix B on disk while leaving A broken!
+  await writeFile(join(tDir, `${tidB}.json`), mkPending(tidB, 1));
+  const s1 = await env.http('/api/muse-chat/status', { actor: 'member' });
+  assert.equal(s1.status, 400);
+  const qMid = await env.http(`/api/admin/muse-chat/quota/${uid}`);
+  assert.equal(qMid.body.image.used, 2); // 1 from pre-restart B + 1 from fixed B
+  await writeFile(join(tDir, `${tidA}.json`), mkPending(tidA, 1));
+  const s2 = await env.http('/api/muse-chat/status', { actor: 'member' });
+  assert.equal(s2.status, 200);
+  assert.equal(s2.body.quota.image.used, 3);
+});
+
+test('P0-04, P1-04, P1-06: real Chromium DOM checks for approval safety, fetch auth scoping and MutationObserver scope', {
+  timeout: 20_000,
+  skip: skipBrowser
+}, async t => {
+  const { MUSE_PAGE_INIT_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('../muse-engine.mjs');
+  const env = await setup(t);
+  await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
+    await page.send('Page.enable');
+    await page.send('Fetch.enable', {
+      patterns: [{ urlPattern: '*muse.ai*' }, { urlPattern: '*cdn.other.test*' }]
+    });
+    page.onEvent(({ method, params }) => {
+      if (method !== 'Fetch.requestPaused') return;
+      const ev = params;
+      const url = ev.request?.url || '';
+      let status = 200;
+      let body = '';
+      let headers = [{ name: 'Access-Control-Allow-Origin', value: '*' }];
+      if (url === 'https://muse.ai/thread/new') {
+        headers = [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }];
+        body = '<!doctype html><html><body><aside id="side">S</aside><main id="main"><div class="hatch-agent-bubble-bg hatch-chat-groupable-bubble">Ready</div></main></body></html>';
+      } else if (url.includes('cdn.other.test') || url.includes('/media/') || url.includes('/api/session')) {
+        status = 401;
+        body = '{"error":"Unauthorized"}';
+      }
+      void page.send('Fetch.fulfillRequest', {
+        requestId: ev.requestId,
+        responseCode: status,
+        responseHeaders: headers,
+        body: Buffer.from(body, 'utf8').toString('base64')
+      }).catch(() => {});
+    });
+
+    await page.send('Page.addScriptToEvaluateOnNewDocument', { source: MUSE_PAGE_INIT_JS });
+    await page.send('Page.navigate', { url: 'https://muse.ai/thread/new' });
+    await until(() => page.js('Boolean(window.__lumaMutObserver && document.querySelector("#main"))').catch(() => false),
+      'muse.ai harness page did not initialize');
+
+    // P1-06: sidebar and non-reply main sibling mutations must NOT advance __lumaLastDomMutAt; reply bubble mutation MUST
+    const tBase = await page.js('window.__lumaLastDomMutAt = 1000; document.querySelector("#side").textContent = "tick"; document.querySelector("#main").insertAdjacentText("beforeend", "!"); new Promise(r => setTimeout(() => r(window.__lumaLastDomMutAt), 60))', { awaitPromise: true });
+    assert.equal(tBase, 1000);
+    const tMain = await page.js('document.querySelector(".hatch-agent-bubble-bg").insertAdjacentText("beforeend", "!"); new Promise(r => setTimeout(() => r(window.__lumaLastDomMutAt), 60))', { awaitPromise: true });
+    assert.ok(tMain > 1000);
+
+    // P1-04: cross-origin & /media/ 401 do NOT invalidate auth; /api/session 401 DOES
+    await page.js('fetch("https://cdn.other.test/a.png").catch(()=>{}); fetch("/media/thumb.png").catch(()=>{}); new Promise(r => setTimeout(r, 80))', { awaitPromise: true });
+    assert.equal(await page.js('window.__lumaAuthInvalid || null'), null);
+    await page.js('fetch("/api/session").catch(()=>{}); new Promise(r => setTimeout(r, 80))', { awaitPromise: true });
+    assert.equal(await page.js('window.__lumaAuthInvalid || null'), 'http_401');
+
+    // P0-04: Settings dialog ignored, unknown tool stopped, low-risk web_search single-allow clicked
+    await page.js(`(() => {
+      document.body.innerHTML = '';
+      const d1 = document.createElement('div');
+      d1.setAttribute('role', 'dialog');
+      d1.innerHTML = '<p>系统设置 · 主题与语言</p><button id="s-ok">确认</button><button id="s-no">取消</button>';
+      d1.onclick = e => { if (e.target.id === 's-ok') window.__clickedSettings = true; };
+      document.body.append(d1);
+    })()`);
+    const st1 = JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`));
+    assert.equal(st1.pendingApproval, null);
+    assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'none');
+    assert.equal(await page.js('Boolean(window.__clickedSettings)'), false);
+
+    await page.js(`(() => {
+      document.body.innerHTML = '';
+      const d2 = document.createElement('div');
+      d2.setAttribute('role', 'dialog');
+      d2.innerHTML = '<p>Plugin wants to run unknown_custom_tool</p><button>Allow</button><button>Reject</button>';
+      document.body.append(d2);
+    })()`);
+    const st2 = JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`));
+    assert.equal(st2.pendingApproval.detected, true);
+    assert.equal(st2.pendingApproval.safeLowRisk, false);
+    assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'unknown');
+
+    await page.js(`(() => {
+      document.body.innerHTML = '';
+      const d3 = document.createElement('div');
+      d3.setAttribute('role', 'dialog');
+      d3.setAttribute('data-tool-name', 'web_search');
+      d3.innerHTML = '<p>Assistant wants to run web_search</p><button id="allow1">Allow once</button><button>Deny</button>';
+      document.getElementById = document.getElementById;
+      d3.querySelector('#allow1').addEventListener('click', () => { window.__approvedSafe = true; });
+      document.body.append(d3);
+    })()`);
+    const st3 = JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`));
+    assert.equal(st3.pendingApproval.safeLowRisk, true);
+    assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'approved');
+    assert.equal(await page.js('Boolean(window.__approvedSafe)'), true);
+  });
+});
+
+test('recheck P0-02 cancelTurn masks historical email labels & P1-03 retains full cookie attributes across HTTP->browser fallback and restart', async t => {
+  // 1. P0-02: cancelTurn must mask email in historical thread
+  let releaseTurn;
+  const turnGate = new Promise(r => { releaseTurn = r; });
+  t.after(() => releaseTurn?.());
+  const env = await setup(t, { async runTurn() { await turnGate; return { text: 'done', media: [] }; } });
+  await env.http('/api/admin/muse-chat/config', { method: 'PUT', body: { enabled: true } });
+  const accImp = await env.http('/api/admin/muse-chat/accounts', { method: 'POST', body: { mode: 'batch', batchText: 'Anon | hatch_sess=s-cancel' } });
+  const liveAccId = accImp.body.accounts[0].id;
+
+  const tid = `mchat-${randomUUID()}`;
+  const dir = join(env.root, 'muse-chat', 'threads', env.users.member.id);
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, `${tid}.json`), JSON.stringify({
+    id: tid, authorId: env.users.member.id, title: '邮箱脱敏测试',
+    accountId: liveAccId, accountLabel: 'legacy_owner@gmail.com',
+    museThreadUrl: null, status: 'idle', version: 1, createdAt: Date.now(), updatedAt: Date.now(), messages: []
+  }));
+  const rList = await env.http('/api/muse-chat/threads', { actor: 'member' });
+  const rGet = await env.http(`/api/muse-chat/threads/${tid}`, { actor: 'member' });
+  const rRen = await env.http(`/api/muse-chat/threads/${tid}`, { actor: 'member', method: 'PATCH', body: { title: '重命名后' } });
+  const rSend = await env.http(`/api/muse-chat/threads/${tid}/messages`, { actor: 'member', method: 'POST', body: { text: 'go' } });
+  assert.equal(rSend.status, 202);
+  const rCancel = await env.http(`/api/muse-chat/threads/${tid}/cancel`, { actor: 'member', method: 'POST' });
+  assert.equal(rCancel.status, 200);
+  for (const res of [rList, rGet, rRen, rSend, rCancel]) {
+    assert.doesNotMatch(JSON.stringify(res.body), /legacy_owner@gmail\.com/);
+  }
+  releaseTurn();
+  await waitTurnIdle(env, tid, 'member');
+
+  // 2. P1-03: /api + HttpOnly attributes survive HTTP rotation -> browser fallback (fail & success) -> restart
+  const { createMuseChat } = await import('../muse-chat.mjs');
+  const { selectCookiesForUrl } = await import('../muse-accounts.mjs');
+  const { buildCdpCookiesForAccount } = await import('../muse-engine.mjs');
+  const root = await mkdtemp(join(parent, 'muse-p103-attrs-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  let cdpSeen = [];
+  let driverMode = 'fail';
+  const makeChat = () => createMuseChat(root, {
+    isActiveUser: async () => null,
+    driver: {
+      async checkQuota({ account }) {
+        cdpSeen = buildCdpCookiesForAccount(account);
+        if (driverMode === 'fail') throw new Error('driver down');
+        return {
+          quota: { plan: 'Pro', weeklyUsedPct: 25 },
+          rotatedCookies: { hatch_sess: 'sess-b2', api_only: 'api-v2' },
+          rotatedEntries: [
+            { name: 'hatch_sess', value: 'sess-b2', domain: '.muse.ai', path: '/', httpOnly: true, secure: true },
+            { name: 'api_only', value: 'api-v2', domain: 'muse.ai', path: '/api', httpOnly: true, hostOnly: true, secure: true }
+          ]
+        };
+      },
+      async close() {}
+    },
+    sessionFetch: async () => new Response('<html>fallback</html>', {
+      status: 200,
+      headers: { 'set-cookie': 'api_only=api-v1; Domain=muse.ai; Path=/api; HttpOnly; Secure' }
+    })
+  });
+
+  let chat = makeChat();
+  await chat.ready;
+  const aid = (await chat.accounts.importAccounts({ mode: 'single', label: 'AttrAcc', cookieText: 'hatch_sess=sess-init' })).accounts[0].id;
+
+  // Fail path: HTTP /api+HttpOnly entry forwarded into browser and retained on disk
+  await chat.checkAccountQuota(aid);
+  const cdpApi = cdpSeen.find(c => c.name === 'api_only');
+  assert.equal(cdpApi?.path, '/api');
+  assert.equal(cdpApi?.httpOnly, true);
+
+  let accSnap = await chat.accounts.getInternal(aid);
+  assert.equal(selectCookiesForUrl(accSnap, 'https://muse.ai/').some(c => c.name === 'api_only'), false);
+  assert.equal(selectCookiesForUrl(accSnap, 'https://muse.ai/api/session').find(c => c.name === 'api_only')?.value, 'api-v1');
+
+  // Success path + restart: root excludes api_only, /api includes api-v2 with httpOnly
+  driverMode = 'ok';
+  await chat.checkAccountQuota(aid);
+  await chat.close();
+  chat = makeChat();
+  await chat.ready;
+  t.after(() => chat.close());
+  accSnap = await chat.accounts.getInternal(aid);
+  const rootAfter = selectCookiesForUrl(accSnap, 'https://muse.ai/');
+  const apiAfter = selectCookiesForUrl(accSnap, 'https://muse.ai/api/session');
+  assert.equal(rootAfter.some(c => c.name === 'api_only'), false);
+  assert.equal(apiAfter.find(c => c.name === 'api_only')?.value, 'api-v2');
+  assert.equal(apiAfter.find(c => c.name === 'api_only')?.httpOnly, true);
+});
+
+test('recheck P0-04, P1-05, P1-06: Chromium DOM prose vs tool identity, bare Allow, Allow once+Cancel & main-timer scope', {
+  timeout: 20_000,
+  skip: skipBrowser
+}, async t => {
+  const { MUSE_PAGE_INIT_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('../muse-engine.mjs');
+  const env = await setup(t);
+  await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
+    await page.send('Page.enable');
+    await page.send('Fetch.enable', { patterns: [{ urlPattern: '*muse.ai*' }] });
+    page.onEvent(({ method, params }) => {
+      if (method !== 'Fetch.requestPaused') return;
+      void page.send('Fetch.fulfillRequest', {
+        requestId: params.requestId,
+        responseCode: 200,
+        responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
+        body: Buffer.from('<!doctype html><html><body><aside id="side"></aside><main id="main"><div id="main-timer">0</div><div class="hatch-agent-bubble-bg hatch-chat-groupable-bubble">Ready</div></main></body></html>', 'utf8').toString('base64')
+      }).catch(() => {});
+    });
+
+    await page.send('Page.addScriptToEvaluateOnNewDocument', { source: MUSE_PAGE_INIT_JS });
+    await page.send('Page.navigate', { url: 'https://muse.ai/thread/new' });
+    await until(() => page.js('Boolean(window.__lumaMutObserver && document.querySelector("#main-timer"))').catch(() => false), 'harness page did not mount');
+
+    // P1-06: Unrelated timer inside <main> MUST NOT advance __lumaLastDomMutAt; reply bubble mutation MUST
+    const tTimer = await page.js('window.__lumaLastDomMutAt = 1000; document.querySelector("#main-timer").textContent = "99"; new Promise(r => setTimeout(() => r(window.__lumaLastDomMutAt), 60))', { awaitPromise: true });
+    assert.equal(tTimer, 1000);
+    const tBubble = await page.js('document.querySelector(".hatch-agent-bubble-bg").textContent = "Ready..."; new Promise(r => setTimeout(() => r(window.__lumaLastDomMutAt), 60))', { awaitPromise: true });
+    assert.ok(tBubble > 1000);
+
+    // P0-04: Unknown tool mentioning "preview" or "web_search" in prose must still be rejected as unknown
+    await page.js(`(() => {
+      document.body.innerHTML = '';
+      const d = document.createElement('div');
+      d.setAttribute('role', 'dialog');
+      d.innerHTML = '<p>Plugin wants to run <code>custom_script</code>. Description: preview search results safely like web_search.</p><button>Allow once</button><button>Cancel</button>';
+      document.body.append(d);
+    })()`);
+    const stProse = JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`));
+    assert.equal(stProse.pendingApproval?.detected, true);
+    assert.equal(stProse.pendingApproval?.safeLowRisk, false);
+    assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'unknown');
+
+    // P0-04: Explicit web_search with bare "Allow" (not "Allow once") -> detected but NOT auto-approved
+    await page.js(`(() => {
+      document.body.innerHTML = '';
+      const d = document.createElement('div');
+      d.setAttribute('role', 'dialog');
+      d.innerHTML = '<p>Tool: web_search</p><button>Allow</button><button>Cancel</button>';
+      document.body.append(d);
+    })()`);
+    const stBare = JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`));
+    assert.equal(stBare.pendingApproval?.detected, true);
+    assert.equal(stBare.pendingApproval?.safeLowRisk, false);
+    assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'unknown');
+
+    // P1-05 & P0-04: Plain [role="dialog"] with explicit tool identity + "Allow once" + "Cancel" -> detected:true & approved ONLY for web_search
+    await page.js(`(() => {
+      document.body.innerHTML = '';
+      const d = document.createElement('div');
+      d.setAttribute('role', 'dialog');
+      d.setAttribute('data-tool-name', 'web_search');
+      d.innerHTML = '<p>Assistant wants to run web_search</p><button id="a1">Allow once</button><button>Cancel</button>';
+      d.querySelector('#a1').addEventListener('click', () => { window.__okOnce = true; });
+      document.body.append(d);
+    })()`);
+    const stOnce = JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`));
+    assert.equal(stOnce.pendingApproval?.detected, true);
+    assert.equal(stOnce.pendingApproval?.safeLowRisk, true);
+    assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'approved');
+    assert.equal(await page.js('Boolean(window.__okOnce)'), true);
+  });
+});
+
+test('review-3 P0-04, P1-05, P1-06: inline code tag in prose, non-standard reject label & sibling replacement inside main', {
+  timeout: 20_000,
+  skip: skipBrowser
+}, async t => {
+  const { MUSE_PAGE_INIT_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('../muse-engine.mjs');
+  const env = await setup(t);
+  await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
+    await page.send('Page.enable');
+    await page.send('Fetch.enable', { patterns: [{ urlPattern: '*muse.ai*' }] });
+    page.onEvent(({ method, params }) => {
+      if (method !== 'Fetch.requestPaused') return;
+      void page.send('Fetch.fulfillRequest', {
+        requestId: params.requestId,
+        responseCode: 200,
+        responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
+        body: Buffer.from('<!doctype html><html><body><main id="main"><div id="main-clock">12:00</div><div class="hatch-agent-bubble-bg hatch-chat-groupable-bubble">Done</div></main></body></html>', 'utf8').toString('base64')
+      }).catch(() => {});
+    });
+    await page.send('Page.addScriptToEvaluateOnNewDocument', { source: MUSE_PAGE_INIT_JS });
+    await page.send('Page.navigate', { url: 'https://muse.ai/thread/new' });
+    await until(() => page.js('Boolean(window.__lumaMutObserver && document.querySelector("#main-clock"))').catch(() => false), 'harness page did not mount');
+
+    // P1-06: Replacing a sibling node inside <main> must NOT update __lumaLastDomMutAt
+    const mutRes = await page.js(`(() => {
+      window.__lumaLastDomMutAt = 1000;
+      const rep = document.createElement('div');
+      rep.id = 'main-clock-2';
+      rep.textContent = '12:01';
+      document.querySelector('#main-clock').replaceWith(rep);
+      return new Promise(r => setTimeout(() => r(window.__lumaLastDomMutAt), 60));
+    })()`, { awaitPromise: true });
+    assert.equal(mutRes, 1000);
+
+    // P0-04: Calendar dialog containing inline <code>web_search</code> in prose must NOT auto-approve
+    await page.js(`(() => {
+      document.body.innerHTML = '';
+      const d = document.createElement('div');
+      d.setAttribute('role', 'dialog');
+      d.innerHTML = '<p>Calendar prompt: run <code>web_search</code> fallback check before modifying event?</p><button id="a1">Allow once</button><button>Deny</button>';
+      d.querySelector('#a1').addEventListener('click', () => { window.__badClick = true; });
+      document.body.append(d);
+    })()`);
+    const stInline = JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`));
+    assert.equal(stInline.pendingApproval?.detected, true);
+    assert.equal(stInline.pendingApproval?.safeLowRisk, false);
+    assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'unknown');
+    assert.equal(await page.js('Boolean(window.__badClick)'), false);
+
+    // P1-05: Approval dialog with non-standard reject label "Not now" must still be detected!
+    await page.js(`(() => {
+      document.body.innerHTML = '';
+      const d = document.createElement('div');
+      d.setAttribute('role', 'dialog');
+      d.innerHTML = '<p>Assistant wants to run calendar_lookup</p><button>Allow once</button><button>Not now</button>';
+      document.body.append(d);
+    })()`);
+    const stNotNow = JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`));
+    assert.equal(stNotNow.pendingApproval?.detected, true);
+    assert.equal(stNotNow.pendingApproval?.safeLowRisk, false);
+    assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'unknown');
+  });
+});
+
+test('review-4 P0-04, P1-05 & P1-06: root tool attrs vs prose examples, approve-only buttons blocking completion & baseline bubble updates', {
+  timeout: 30_000,
+  skip: skipBrowser
+}, async t => {
+  const { MUSE_PAGE_INIT_JS, MARK_BASELINE_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS, waitForMuseReply } = await import('../muse-engine.mjs');
+  const env = await setup(t);
+  await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
+    await page.send('Page.enable');
+    await page.send('Fetch.enable', { patterns: [{ urlPattern: '*muse.ai*' }] });
+    page.onEvent(({ method, params }) => {
+      if (method !== 'Fetch.requestPaused') return;
+      void page.send('Fetch.fulfillRequest', {
+        requestId: params.requestId,
+        responseCode: 200,
+        responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
+        body: Buffer.from(
+          '<!doctype html><html><body><main id="main"><div class="hatch-chat-groupable-bubble chat-user-bubble">Hi</div><div id="hist-bubble" class="hatch-agent-bubble-bg hatch-chat-groupable-bubble">Old answer</div></main></body></html>',
+          'utf8'
+        ).toString('base64')
+      }).catch(() => {});
+    });
+    await page.send('Page.addScriptToEvaluateOnNewDocument', { source: MUSE_PAGE_INIT_JS });
+    await page.send('Page.navigate', { url: 'https://muse.ai/thread/new' });
+    await until(() => page.js('Boolean(window.__lumaMutObserver && document.querySelector("#hist-bubble"))').catch(() => false), 'harness page did not mount');
+
+    // P0-04: Root data-tool-name="calendar_lookup" + prose example "Assistant wants to run web_search" -> zero clicks!
+    await page.js(`(() => {
+      window.__clicks = 0;
+      document.body.innerHTML = '';
+      const d = document.createElement('div');
+      d.setAttribute('role', 'dialog');
+      d.setAttribute('data-tool-name', 'calendar_lookup');
+      d.innerHTML = '<p>Description: for example, Assistant wants to run web_search.</p><button id="a1">Allow once</button><button>Deny</button>';
+      d.querySelector('#a1').addEventListener('click', () => { window.__clicks++; });
+      document.body.append(d);
+    })()`);
+    const stRootAttr = JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`));
+    assert.equal(stRootAttr.pendingApproval?.detected, true);
+    assert.equal(stRootAttr.pendingApproval?.safeLowRisk, false);
+    assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'unknown');
+    assert.equal(await page.js('window.__clicks'), 0);
+
+    // P0-04: Conflicting root attr + standalone headline line -> zero clicks!
+    await page.js(`(() => {
+      const d = document.querySelector('[role="dialog"]');
+      d.innerHTML = '<p>Assistant wants to run web_search</p><button id="a2">Allow once</button><button>Deny</button>';
+      d.querySelector('#a2').addEventListener('click', () => { window.__clicks++; });
+    })()`);
+    assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'unknown');
+    assert.equal(await page.js('window.__clicks'), 0);
+
+    // P0-04: Pure prose example without structured slot -> zero clicks!
+    await page.js(`(() => {
+      document.body.innerHTML = '';
+      const d = document.createElement('div');
+      d.setAttribute('role', 'dialog');
+      d.innerHTML = '<p>Description: Assistant wants to run web_search before proceeding.</p><button id="a3">Allow once</button><button>Deny</button>';
+      d.querySelector('#a3').addEventListener('click', () => { window.__clicks++; });
+      document.body.append(d);
+    })()`);
+    assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'unknown');
+    assert.equal(await page.js('window.__clicks'), 0);
+
+    // P1-05: Approve-only buttons ([Allow once] + [Allow always], no reject btn) still detected and blocks completion!
+    await page.js(`(() => {
+      document.body.innerHTML = '';
+      const d = document.createElement('div');
+      d.setAttribute('role', 'dialog');
+      d.setAttribute('data-tool-name', 'web_search');
+      d.innerHTML = '<p>Choose permission for this tool</p><button id="ao">Allow once</button><button>Allow always</button>';
+      d.querySelector('#ao').addEventListener('click', () => { window.__clicks++; window.__approvedOnlyPair = true; d.remove(); });
+      document.body.append(d);
+    })()`);
+    const stApproveOnly = JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`));
+    assert.equal(stApproveOnly.pendingApproval?.detected, true);
+    assert.equal(stApproveOnly.pendingApproval?.safeLowRisk, true);
+
+    // Build DOM state with historical baseline bubble + new reply bubble for waitForMuseReply + P1-05 + P1-06 checks
+    await page.js(`(() => {
+      document.body.innerHTML = '<main id="main"><div class="hatch-chat-groupable-bubble chat-user-bubble">Hi</div><div id="hist-bubble" class="hatch-agent-bubble-bg hatch-chat-groupable-bubble">Old</div></main>';
+    })()`);
+    const baseline = JSON.parse(await page.js(MARK_BASELINE_JS));
+    await page.js(`(() => {
+      const m = document.querySelector('#main');
+      const u = document.createElement('div');
+      u.className = 'hatch-chat-groupable-bubble chat-user-bubble';
+      u.textContent = 'Next';
+      const cur = document.createElement('div');
+      cur.id = 'cur-bubble';
+      cur.className = 'hatch-chat-groupable-bubble hatch-agent-bubble-bg';
+      cur.textContent = 'Stable reply';
+      m.append(u, cur);
+    })()`);
+
+    // P1-06: Baseline historical bubble mutations MUST NOT touch __lumaLastDomMutAt; current bubble MUST
+    const tHist = await page.js('window.__lumaLastDomMutAt = 1000; document.querySelector("#hist-bubble").textContent = "Old ticked"; new Promise(r => setTimeout(() => r(window.__lumaLastDomMutAt), 60))', { awaitPromise: true });
+    assert.equal(tHist, 1000);
+    const tCur = await page.js('document.querySelector("#cur-bubble").textContent = "Stable reply."; new Promise(r => setTimeout(() => r(window.__lumaLastDomMutAt), 60))', { awaitPromise: true });
+    assert.ok(tCur > 1000);
+
+    // Run waitForMuseReply with historical bubble mutating every 250ms AND an approve-only dialog that manually closes at 700ms!
+    await page.js(`(() => {
+      const d = document.createElement('div');
+      d.id = 'perm-dlg';
+      d.setAttribute('role', 'dialog');
+      d.setAttribute('data-tool-name', 'calendar_lookup');
+      d.innerHTML = '<p>Approve tool run</p><button>Allow once</button><button>Allow always</button>';
+      document.body.append(d);
+      window.__histTick = 0;
+      window.__histTimer = setInterval(() => {
+        const hb = document.querySelector('#hist-bubble');
+        if (hb) hb.textContent = 'Old tick ' + (++window.__histTick);
+      }, 250);
+      setTimeout(() => { document.querySelector('#perm-dlg')?.remove(); }, 700);
+    })()`);
+
+    const waitRes = await waitForMuseReply(page, {
+      threadUrl: 'https://muse.ai/thread/new',
+      baselineSrcs: new Set(baseline.baselineSrcs),
+      baseUserCount: baseline.baseUserCount,
+      baseAgentCount: baseline.baseAgentCount,
+      timeoutMs: 12_000,
+      autoApproveSafeTools: false
+    });
+    await page.js('clearInterval(window.__histTimer)');
+    assert.equal(waitRes.lastText, 'Stable reply.');
+
+    // Auto-approve path on approve-only web_search dialog clicks once & completes
+    await page.js(`(() => {
+      window.__clicks = 0;
+      const d = document.createElement('div');
+      d.setAttribute('role', 'dialog');
+      d.setAttribute('data-tool-name', 'web_search');
+      d.innerHTML = '<p>Approve tool run</p><button id="sao">Allow once</button><button>Allow always</button>';
+      d.querySelector('#sao').addEventListener('click', () => { window.__clicks++; d.remove(); });
+      document.body.append(d);
+    })()`);
+    const autoRes = await waitForMuseReply(page, {
+      threadUrl: 'https://muse.ai/thread/new',
+      baselineSrcs: new Set(baseline.baselineSrcs),
+      baseUserCount: baseline.baseUserCount,
+      baseAgentCount: baseline.baseAgentCount,
+      timeoutMs: 12_000,
+      autoApproveSafeTools: true
+    });
+    assert.equal(await page.js('window.__clicks'), 1);
+    assert.equal(autoRes.lastText, 'Stable reply.');
+  });
+});
+
+test('review-5 P0-04, P1-05 & P1-06: conflicting tool attrs, standalone prose example, single Allow blocking delivery & historical bubble mount/unmount', {
+  timeout: 45_000,
+  skip: skipBrowser
+}, async t => {
+  const { MUSE_PAGE_INIT_JS, MARK_BASELINE_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS, waitForMuseReply } = await import('../muse-engine.mjs');
+  const env = await setup(t);
+  await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
+    await page.send('Page.enable');
+    await page.send('Fetch.enable', { patterns: [{ urlPattern: '*muse.ai*' }] });
+    page.onEvent(({ method, params }) => {
+      if (method !== 'Fetch.requestPaused') return;
+      void page.send('Fetch.fulfillRequest', {
+        requestId: params.requestId,
+        responseCode: 200,
+        responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
+        body: Buffer.from('<!doctype html><html><body><main id="main"></main></body></html>', 'utf8').toString('base64')
+      }).catch(() => {});
+    });
+    await page.send('Page.addScriptToEvaluateOnNewDocument', { source: MUSE_PAGE_INIT_JS });
+    await page.send('Page.navigate', { url: 'https://muse.ai/thread/new' });
+    await until(() => page.js('Boolean(window.__lumaMutObserver)').catch(() => false), 'observer did not mount');
+
+    // P0-04 Case 1: data-tool-name="web_search" + data-tool-id="calendar_lookup" -> conflict, 0 clicks
+    await page.js(`(() => {
+      window.__clicks = 0;
+      document.body.innerHTML = '';
+      const d = document.createElement('div');
+      d.setAttribute('role', 'dialog');
+      d.setAttribute('data-tool-name', 'web_search');
+      d.setAttribute('data-tool-id', 'calendar_lookup');
+      d.innerHTML = '<p>Approve tool request</p><button id="b1">Allow once</button><button>Deny</button>';
+      d.querySelector('#b1').addEventListener('click', () => { window.__clicks++; });
+      document.body.append(d);
+    })()`);
+    let st = JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`));
+    assert.equal(st.pendingApproval?.detected, true);
+    assert.equal(st.pendingApproval?.safeLowRisk, false);
+    assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'unknown');
+    assert.equal(await page.js('window.__clicks'), 0);
+
+    // P0-04 Case 2: Swapped data-tool-name="calendar_lookup" + data-tool-id="web_search" -> conflict, 0 clicks
+    await page.js(`(() => {
+      const d = document.querySelector('[role="dialog"]');
+      d.setAttribute('data-tool-name', 'calendar_lookup');
+      d.setAttribute('data-tool-id', 'web_search');
+    })()`);
+    st = JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`));
+    assert.equal(st.pendingApproval?.detected, true);
+    assert.equal(st.pendingApproval?.safeLowRisk, false);
+    assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'unknown');
+    assert.equal(await page.js('window.__clicks'), 0);
+
+    // P0-04 Case 3: No structured identity, standalone example line in description (and prose-only headline) -> 0 clicks
+    await page.js(`(() => {
+      document.body.innerHTML = '';
+      const d = document.createElement('div');
+      d.setAttribute('role', 'dialog');
+      d.innerHTML = '<h3>Calendar integration</h3><p>Description: for example,</p><p>Assistant wants to run web_search</p><button id="b3">Allow once</button><button>Deny</button>';
+      d.querySelector('#b3').addEventListener('click', () => { window.__clicks++; });
+      document.body.append(d);
+    })()`);
+    st = JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`));
+    assert.equal(st.pendingApproval?.detected, true);
+    assert.equal(st.pendingApproval?.safeLowRisk, false);
+    assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'unknown');
+    assert.equal(await page.js('window.__clicks'), 0);
+
+    await page.js(`(() => {
+      const d = document.querySelector('[role="dialog"]');
+      d.innerHTML = '<p>Assistant wants to run web_search</p><button id="b3b">Allow once</button><button>Deny</button>';
+      d.querySelector('#b3b').addEventListener('click', () => { window.__clicks++; });
+    })()`);
+    st = JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`));
+    assert.equal(st.pendingApproval?.detected, true);
+    assert.equal(st.pendingApproval?.safeLowRisk, false);
+    assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'unknown');
+    assert.equal(await page.js('window.__clicks'), 0);
+
+    // P0-04 Positive control: explicit consistent structured identity + Allow once -> approved & 1 click
+    await page.js(`(() => {
+      document.body.innerHTML = '';
+      const d = document.createElement('div');
+      d.setAttribute('role', 'dialog');
+      d.setAttribute('data-tool-name', 'web_search');
+      d.setAttribute('data-tool-id', 'web_search');
+      d.innerHTML = '<p>Assistant wants to run web_search</p><button id="bpos">Allow once</button><button>Deny</button>';
+      d.querySelector('#bpos').addEventListener('click', () => { window.__clicks++; });
+      document.body.append(d);
+    })()`);
+    st = JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`));
+    assert.equal(st.pendingApproval?.detected, true);
+    assert.equal(st.pendingApproval?.safeLowRisk, true);
+    assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'approved');
+    assert.equal(await page.js('window.__clicks'), 1);
+
+    // P1-05: Explicit tool request with ONLY a single plain "Allow" button -> detected, never auto-clicked, blocks early delivery!
+    await page.js(`(() => {
+      window.__allowClicks = 0;
+      document.body.innerHTML = '<main id="main"><div class="hatch-chat-groupable-bubble chat-user-bubble">Query</div><div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">Partial reply text...</div></main>';
+      const d = document.createElement('div');
+      d.id = 'single-allow-dlg';
+      d.setAttribute('role', 'dialog');
+      d.setAttribute('data-tool-name', 'web_search');
+      d.innerHTML = '<p>Assistant wants to run web_search</p><button id="only-allow">Allow</button>';
+      d.querySelector('#only-allow').addEventListener('click', () => { window.__allowClicks++; });
+      document.body.append(d);
+    })()`);
+    const stSingleAllow = JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`));
+    assert.equal(stSingleAllow.pendingApproval?.detected, true);
+    assert.equal(stSingleAllow.pendingApproval?.safeLowRisk, false);
+    assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'unknown');
+    assert.equal(await page.js('window.__allowClicks'), 0);
+
+    const t0 = Date.now();
+    await assert.rejects(
+      () => waitForMuseReply(page, {
+        threadUrl: 'https://muse.ai/thread/new',
+        baselineSrcs: new Set(),
+        baseUserCount: 0,
+        baseAgentCount: 0,
+        timeoutMs: 12_000,
+        autoApproveSafeTools: false
+      }),
+      err => /等待工具权限确认/.test(err?.message || '')
+    );
+    assert.ok(Date.now() - t0 >= 7800, 'must wait ~8s rather than delivering partial reply early');
+    assert.equal(await page.js('Boolean(document.querySelector("#single-allow-dlg"))'), true);
+    assert.equal(await page.js('window.__allowClicks'), 0);
+
+    // P1-06: Historical bubbles repeatedly mounting & unmounting every 350ms must NOT delay completion; current bubble growth still resets timer
+    await page.js(`(() => {
+      document.body.innerHTML = '<main id="main"><div class="hatch-chat-groupable-bubble chat-user-bubble">Hi</div><div id="hist-bubble" class="hatch-agent-bubble-bg hatch-chat-groupable-bubble">Old answer</div></main>';
+    })()`);
+    const base = JSON.parse(await page.js(MARK_BASELINE_JS));
+    await page.js(`(() => {
+      const m = document.querySelector('#main');
+      const u = document.createElement('div');
+      u.id = 'turn-user';
+      u.className = 'hatch-chat-groupable-bubble chat-user-bubble';
+      u.textContent = 'Current question';
+      const cur = document.createElement('div');
+      cur.id = 'cur-bubble';
+      cur.className = 'hatch-chat-groupable-bubble hatch-agent-bubble-bg';
+      cur.textContent = 'Final answer';
+      m.append(u, cur);
+    })()`);
+    // Prime turnAnchor [data-luma-turn="1"] via one poll, then toggle both baseline & freshly re-rendered scrollback bubbles every 350ms
+    await page.js(`${POLL_STATE_JS}(${base.baseAgentCount}, ${base.baseUserCount}, [], [])`);
+    await page.js(`(() => {
+      const m = document.querySelector('#main');
+      const u = document.querySelector('#turn-user');
+      let savedHist = document.querySelector('#hist-bubble');
+      let mounted = true;
+      window.__mountTimer = setInterval(() => {
+        if (mounted) {
+          savedHist.remove();
+          document.querySelector('#scrollback-fresh')?.remove();
+          mounted = false;
+        } else {
+          const fresh = document.createElement('div');
+          fresh.id = 'scrollback-fresh';
+          fresh.className = 'hatch-chat-groupable-bubble hatch-agent-bubble-bg';
+          fresh.textContent = 'Scrollback remounted';
+          m.insertBefore(savedHist, u);
+          m.insertBefore(fresh, u);
+          mounted = true;
+        }
+      }, 350);
+      // Also append to current reply once at 600ms to confirm current-turn changes DO reset stability and are captured
+      setTimeout(() => {
+        const cur = document.querySelector('#cur-bubble');
+        if (cur) cur.textContent = 'Final answer complete.';
+      }, 600);
+    })()`);
+
+    const tReplyStart = Date.now();
+    const replyRes = await waitForMuseReply(page, {
+      threadUrl: 'https://muse.ai/thread/new',
+      baselineSrcs: new Set(base.baselineSrcs),
+      baseUserCount: base.baseUserCount,
+      baseAgentCount: base.baseAgentCount,
+      timeoutMs: 7500,
+      autoApproveSafeTools: false
+    });
+    await page.js('clearInterval(window.__mountTimer)');
+    const replyElapsed = Date.now() - tReplyStart;
+    assert.equal(replyRes.lastText, 'Final answer complete.');
+    assert.ok(replyElapsed >= 3000 && replyElapsed < 6800, `unexpected completion time ${replyElapsed}ms`);
+  });
+});
+
+test('review-6 authorization and adjacent history in an isolated document', { skip: skipBrowser, timeout: 35000 }, async t => {
+  const { MUSE_PAGE_INIT_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('../muse-engine.mjs');
+  const env = await setup(t);
+  await withBrowser(env.root, env.base(), env.cookies.member, async page => {
+    await page.js(MUSE_PAGE_INIT_JS);
+    const poll = async () => JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`));
+    const wait = () => waitForMuseReply(page, {
+      baseAgentCount: 0, baseUserCount: 0, baselineSrcs: new Set(), timeoutMs: 11000, autoApproveSafeTools: false
+    });
+    await page.js(`
+      document.body.innerHTML = '<main><div class="hatch-chat-groupable-bubble chat-user-bubble">Query</div><div id="reply" class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">Partial reply</div></main><div role="dialog"></div>';
+      window.box = document.querySelector('[role="dialog"]');
+      window.clicks = 0;
+      box.onclick = () => window.clicks++;
+    `);
+    await t.test('P0-04 only the current request may identify a single Allow once action', async () => {
+      const results = [];
+      for (const extra of [
+        '<div hidden data-tool-name="web_search"></div>',
+        '<aside>Related tools <span data-tool-id="web_search">Search</span></aside>',
+        '<div data-testid="tool-name">web_search</div>',
+        '<div data-tool="web_search"><button>Allow once</button></div>'
+      ]) {
+        await page.js(`box.innerHTML = '<p>Calendar access</p>${extra}<button>Allow once</button><button>Deny</button>'`);
+        results.push([(await poll()).pendingApproval?.safeLowRisk, await page.js(`${APPROVE_SAFE_TOOL_JS}([])`)]);
+      }
+      assert.equal(await page.js('window.clicks'), 0);
+      assert.deepEqual(results, Array(4).fill([false, 'unknown']));
+      await page.js(`box.dataset.toolName = 'web_search'; box.innerHTML = '<div data-testid="tool-permission"><button>Allow once</button></div>'`);
+      assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'unknown');
+      await page.js(`box.innerHTML = '<button>Allow once</button><button>Allow once</button>'`);
+      assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'unknown');
+      assert.equal(await page.js('window.clicks'), 0);
+      await page.js(`box.innerHTML = '<p>Assistant wants to run web_search</p><button>Allow once</button><button>Deny</button>'`);
+      assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'approved');
+      assert.equal(await page.js('window.clicks'), 1);
+    });
+    await t.test('P1-05 unknown permission buttons block partial delivery, ordinary settings do not', async () => {
+      await page.js(`delete box.dataset.toolName; box.innerHTML = '<p>Notification settings</p><button>Confirm</button><button>Cancel</button>'`);
+      assert.equal((await poll()).pendingApproval, null);
+      await page.js(`
+        window.clicks = 0;
+        box.dataset.testid = 'tool-permission';
+        box.dataset.toolName = 'calendar_lookup';
+        box.innerHTML = '<p>Assistant wants to run calendar_lookup</p><button>Confirm</button><button>Cancel</button>';
+      `);
+      await assert.rejects(wait, /等待工具权限确认/);
+      assert.equal((await poll()).pendingApproval?.safeLowRisk, false);
+      assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'unknown');
+      assert.equal(await page.js('window.clicks'), 0);
+    });
+    await t.test('P1-06 rebuilding adjacent history does not mask current reply growth or delay completion', async () => {
+      await page.js('box.remove()');
+      await poll();
+      await page.js(`(() => {
+        const user = document.querySelector('.chat-user-bubble');
+        const reply = document.querySelector('#reply');
+        for (let i = 0; i < 3; i++) {
+          const old = document.createElement('div');
+          old.className = reply.className + ' history';
+          old.textContent = 'Old';
+          user.before(old);
+        }
+        window.rebuild = () => document.querySelectorAll('.history').forEach(el => el.replaceWith(el.cloneNode(true)));
+      })()`);
+      await page.js('window.__lumaLastDomMutAt = 1; window.rebuild()');
+      assert.equal(await page.js('window.__lumaLastDomMutAt'), 1);
+      await page.js(`(() => {
+        const reply = document.querySelector('#reply');
+        window.rebuild();
+        reply.append(' growing');
+        window.historyTimer = setInterval(window.rebuild, 350);
+        setTimeout(() => reply.append(' complete.'), 800);
+      })()`);
+      try {
+        assert.ok(await page.js('window.__lumaLastDomMutAt > 1'));
+        const result = await wait();
+        assert.equal(result.lastText, 'Partial reply growing complete.');
+        assert.equal((await poll()).turnBubbles, 1);
+      } finally {
+        await page.js('clearInterval(window.historyTimer)');
+      }
+    });
+  });
+});
+
+test('review-7 tool prompts, receipts, action bars and detached history', { skip: skipBrowser, timeout: 55000 }, async t => {
+  const { MUSE_PAGE_INIT_JS, MARK_BASELINE_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('../muse-engine.mjs');
+  const env = await setup(t);
+  await withBrowser(env.root, env.base(), env.cookies.member, async page => {
+    await page.js(MUSE_PAGE_INIT_JS);
+    await page.js(`document.body.innerHTML = '<main><div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">Old answer</div></main>'`);
+    const { baseUserCount, baseAgentCount } = JSON.parse(await page.js(MARK_BASELINE_JS));
+    const wait = (autoApproveSafeTools = false) => waitForMuseReply(page, {
+      baseAgentCount, baseUserCount, baselineSrcs: new Set(), timeoutMs: 11000, autoApproveSafeTools
+    });
+    const pending = async () => JSON.parse(await page.js(`${POLL_STATE_JS}(${baseAgentCount}, ${baseUserCount}, [], [])`)).pendingApproval;
+    const approve = () => page.js(`${APPROVE_SAFE_TOOL_JS}([])`);
+    await page.js(`
+      document.querySelector('main').insertAdjacentHTML('beforeend', '<div id="query" class="hatch-chat-groupable-bubble chat-user-bubble">Query</div><div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" id="current">Reply.</div>');
+      window.box = document.createElement('section');
+      document.body.append(box);
+      window.clicks = 0;
+      box.onclick = () => window.clicks++;
+    `);
+
+    await t.test('P1-05 a visible tool in the heading and unknown confirmation block partial delivery', async () => {
+      await page.js(`
+        box.setAttribute('role', 'dialog');
+        box.innerHTML = '<h3>Assistant wants to run <span data-testid="tool-name">calendar_lookup</span></h3><button>Confirm</button><button>Cancel</button>';
+      `);
+      await assert.rejects(wait(), /等待工具权限确认/);
+      assert.equal((await pending())?.safeLowRisk, false);
+      assert.equal(await approve(), 'unknown');
+      assert.equal(await page.js('window.clicks'), 0);
+      await page.js(`box.innerHTML = '<h3>Assistant wants to run <span>calendar_lookup</span></h3><button>Confirm</button>'`);
+      assert.equal((await pending())?.safeLowRisk, false);
+      await page.js(`box.innerHTML = '<h3>Tool permission settings</h3><button>Confirm</button>'`);
+      assert.equal(await pending(), null);
+    });
+
+    await t.test('NEW-05 a durable read-only receipt allows delivery but delayed controls still block', async () => {
+      await page.js(`
+        box.removeAttribute('role');
+        box.className = 'tool-permission-status';
+        box.dataset.toolName = 'web_search';
+        box.textContent = 'Allowed once';
+      `);
+      assert.equal((await wait()).lastText, 'Reply.');
+      assert.equal(await pending(), null);
+      assert.equal(await approve(), 'none');
+      await page.js(`box.textContent = 'web_search Allowed once'`);
+      assert.equal(await pending(), null);
+      await page.js(`
+        box.className = 'tool-permission';
+        box.textContent = 'Assistant wants to run web_search';
+        setTimeout(() => box.insertAdjacentHTML('beforeend', '<button>Confirm</button><button>Cancel</button>'), 600);
+      `);
+      assert.equal((await pending())?.detected, true);
+      await assert.rejects(wait(), /等待工具权限确认/);
+      assert.equal(await page.js('window.clicks'), 0);
+    });
+
+    await t.test('NEW-06 action bar classes do not change permission ownership', async () => {
+      await page.js(`
+        box.setAttribute('role', 'dialog');
+        box.className = '';
+        box.dataset.toolName = 'web_search';
+        box.innerHTML = '<h3>Assistant wants to run web_search</h3><div><button>Allow once</button><button>Deny</button></div>';
+      `);
+      const decisions = [];
+      for (const cls of ['actions', 'permission-actions', 'approval-footer']) {
+        await page.js(`box.lastElementChild.className = '${cls}'; window.clicks = 0`);
+        decisions.push([await approve(), await page.js('window.clicks')]);
+      }
+      assert.deepEqual(decisions, Array(3).fill(['approved', 1]));
+      for (const nested of ['role="dialog"', 'data-testid="tool-permission"', 'class="permission-request"', 'class="approval-footer" data-tool-id="calendar_lookup"', 'class="permission-actions" aria-labelledby="other-title"']) {
+        await page.js(`box.innerHTML = '<div ${nested}><button>Allow once</button></div>'; window.clicks = 0`);
+        assert.equal(await approve(), 'unknown');
+        assert.equal(await page.js('window.clicks'), 0);
+      }
+      await page.js(`
+        box.innerHTML = '<div class="permission-actions"><button>Allow once</button></div>';
+        box.onclick = () => { window.clicks++; box.remove(); };
+      `);
+      assert.equal((await wait(true)).lastText, 'Reply.');
+      assert.equal(await page.js('window.clicks'), 1);
+    });
+
+    await t.test('P1-06 edits to replaced history inherit removal position while live edits reset stability', async () => {
+      await page.js(`
+        box.remove();
+        for (let i = 0; i < 2; i++) {
+          const el = document.createElement('div');
+          el.className = 'history hatch-chat-groupable-bubble hatch-agent-bubble-bg';
+          el.textContent = 'Past';
+          document.querySelector('#query').before(el);
+        }
+        window.tickHistory = mode => {
+          const old = document.querySelectorAll('.history');
+          if (mode !== 'replace') old[0].firstChild.data += '.';
+          if (mode === 'both') old[1].textContent += '.';
+          if (mode !== 'text') old.forEach(el => el.replaceWith(el.cloneNode(true)));
+        };
+      `);
+      await pending();
+      for (const mode of ['text', 'replace', 'both']) {
+        await page.js(`window.__lumaLastDomMutAt = 1; window.tickHistory('${mode}')`);
+        assert.equal(await page.js('window.__lumaLastDomMutAt'), 1, mode);
+      }
+      await page.js(`
+        window.tickHistory('both');
+        document.querySelector('#current').firstChild.data = 'Growing';
+        window.timer = setInterval(() => window.tickHistory('both'), 350);
+        setTimeout(() => document.querySelector('#current').append(' complete.'), 700);
+      `);
+      try {
+        assert.ok(await page.js('window.__lumaLastDomMutAt > 1'));
+        assert.equal((await wait()).lastText, 'Growing complete.');
+      } finally {
+        await page.js('clearInterval(window.timer)');
+      }
+    });
+  });
+});
+
+test('review-8 P1-05 NEW-05 NEW-08: distinguish active tool calls, receipts and settings', {
+  skip: skipBrowser, timeout: 75000
+}, async t => {
+  const { MUSE_PAGE_INIT_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('../muse-engine.mjs');
+  const env = await setup(t);
+  await withBrowser(env.root, env.base(), env.cookies.member, async page => {
+    await page.js(MUSE_PAGE_INIT_JS);
+    await page.js(`
+      document.body.innerHTML = '<main><div class="hatch-chat-groupable-bubble chat-user-bubble">Query</div><div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">Reply.</div></main><section></section>';
+      window.box = document.querySelector('section');
+      window.clicks = 0;
+      box.onclick = () => window.clicks++;
+    `);
+    const render = html => page.js(`box.innerHTML = ${JSON.stringify(html)}`);
+    const pending = async () => JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`)).pendingApproval;
+    const approve = () => page.js(`${APPROVE_SAFE_TOOL_JS}([])`);
+    const wait = () => waitForMuseReply(page, {
+      baseAgentCount: 0, baseUserCount: 0, baselineSrcs: new Set(), timeoutMs: 11500, autoApproveSafeTools: false
+    });
+    const controls = '<button>Confirm</button><button>Cancel</button>';
+    for (const heading of [
+      'Assistant wants to run <span>calendar_lookup</span> for this chat',
+      '助手请求调用 <span>calendar_lookup</span>'
+    ]) {
+      await t.test(`P1-05 ${heading}`, async () => {
+        await render(`<div role="dialog"><h3>${heading}</h3>${controls}</div>`);
+        await assert.rejects(wait(), /等待工具权限确认/);
+        assert.equal((await pending())?.safeLowRisk, false);
+        assert.equal(await approve(), 'unknown');
+        assert.equal(await page.js('window.clicks'), 0);
+      });
+    }
+
+    const receipt = extra => `<div class="tool-permission-status" data-tool-name="web_search"><span>Allowed once</span> ${extra}</div>`;
+    for (const extra of ['<time>14:32</time>', '<button>Details</button>']) {
+      await t.test(`NEW-05 durable receipt with ${extra}`, async () => {
+        await render(receipt(extra));
+        assert.equal((await wait()).lastText, 'Reply.');
+        assert.equal(await pending(), null);
+        assert.equal(await approve(), 'none');
+        assert.equal(await page.js('window.clicks'), 0);
+      });
+    }
+    await t.test('NEW-05 delayed confirmation takes precedence over earlier receipt text', async () => {
+      await render(receipt('<button>Details</button>'));
+      await page.js(`setTimeout(() => box.firstElementChild.insertAdjacentHTML('beforeend', '${controls}'), 500)`);
+      await assert.rejects(wait(), /等待工具权限确认/);
+      assert.equal(await approve(), 'unknown');
+      assert.equal(await page.js('window.clicks'), 0);
+    });
+
+    for (const tool of ['web_search', '<span data-testid="tool-name">web_search</span>']) {
+      await t.test(`NEW-08 permission settings listing ${tool}`, async () => {
+        await render(`<div role="dialog"><h3>Tool permission settings</h3><p>${tool}</p>${controls}</div>`);
+        assert.equal((await wait()).lastText, 'Reply.');
+        assert.equal(await pending(), null);
+        assert.equal(await approve(), 'none');
+        assert.equal(await page.js('window.clicks'), 0);
+      });
+    }
+    await render(`<div role="dialog"><h3>Tool permission settings</h3><p>Assistant wants to run <span data-tool-name="calendar_lookup">calendar_lookup</span></p>${controls}</div>`);
+    assert.equal((await pending())?.safeLowRisk, false);
+    assert.equal(await approve(), 'unknown');
+    for (const conflict of ['助手请求调用 calendar_lookup', 'Assistant wants to run calendar_lookup for this chat']) {
+      await render(`<div role="dialog" data-tool-name="web_search"><h3>${conflict}</h3><button>Allow once</button></div>`);
+      assert.equal((await pending())?.safeLowRisk, false);
+      assert.equal(await approve(), 'unknown');
+    }
+    assert.equal(await page.js('window.clicks'), 0);
+  });
+});
+
+test('review-9: pending calls, completed receipts and settings have separate delivery rules', {
+  skip: skipBrowser, timeout: 50000
+}, async t => {
+  const { MUSE_PAGE_INIT_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('../muse-engine.mjs');
+  const env = await setup(t);
+  await withBrowser(env.root, env.base(), env.cookies.member, async page => {
+    await page.js(MUSE_PAGE_INIT_JS);
+    await page.js(`
+      document.body.innerHTML = '<main><div class="hatch-chat-groupable-bubble chat-user-bubble">Query</div><div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">Reply.</div></main><section></section>';
+      window.box = document.querySelector('section');
+      window.clicks = 0;
+      box.onclick = () => window.clicks++;
+    `);
+    const controls = '<button>Confirm</button><button>Cancel</button>';
+    const settings = body => `<div role="dialog"><h3>Tool permission settings</h3>${body}${controls}</div>`;
+    const receipt = (heading, status) =>
+      `<div class="tool-permission-status" data-tool-name="web_search"><h3>${heading}</h3>${status}</div>`;
+    const check = async (html, pending) => {
+      await page.js(`box.innerHTML = ${JSON.stringify(html)}; window.clicks = 0`);
+      const state = JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`));
+      const action = await page.js(`${APPROVE_SAFE_TOOL_JS}([])`);
+      assert.equal(await page.js('window.clicks'), 0, html);
+      assert.equal(state.pendingApproval?.safeLowRisk ?? null, pending ? false : null, html);
+      assert.equal(action, pending ? 'unknown' : 'none', html);
+    };
+    const wait = () => waitForMuseReply(page, {
+      baseAgentCount: 0, baseUserCount: 0, baselineSrcs: new Set(), timeoutMs: 12000, autoApproveSafeTools: false
+    });
+    await t.test('P1-05 explicit questions and call headings hold delivery without a tool marker', async () => {
+      await check('<div role="dialog"><h3>Allow Muse to access notifications?</h3>' + controls + '</div>', false);
+      await check('<div role="dialog"><h3>Tool: calendar_lookup</h3>' + controls + '</div>', true);
+      await check('<div role="dialog" aria-label="助手请求使用 calendar_lookup">' + controls + '</div>', true);
+      for (const title of ['是否允许调用 calendar_lookup？', 'Tool call: calendar_lookup', 'Run calendar_lookup?', '允许使用 calendar_lookup 吗？', '是否允许使用 calendar_lookup？']) {
+        await check(`<div role="dialog"><h3>${title}</h3>${controls}</div>`, true);
+      }
+      await assert.rejects(wait(), /等待工具权限确认/);
+    });
+    await t.test('P0-04 conflicting call text must not authorize a single click', async () => {
+      await check('<div role="dialog" data-tool-name="web_search"><p>calendar_lookup</p><button>Allow once</button></div>', true);
+      await check('<div role="dialog" aria-label="Tool call: calendar_lookup" data-tool-name="web_search"><button>Allow once</button></div>', true);
+      for (const title of ['是否允许使用 calendar_lookup？', 'Tool call: calendar_lookup', 'Allow Muse to run calendar_lookup?', 'calendar_lookup', 'Tool permission: calendar_lookup']) {
+        await check(`<div role="dialog" data-tool-name="web_search"><h3>${title}</h3><button>Allow once</button></div>`, true);
+      }
+    });
+    await t.test('Tool execution labels retain checks on the actual action and configured keywords', async () => {
+      const dialog = name => `<div role="dialog"><h3>Tool execution request: ${name}</h3>${controls}</div>`;
+      await check(dialog('calendar_lookup'), true);
+      assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}(["execution"])`), 'dangerous');
+      for (const name of ['exec', 'delete_file', 'shell', 'web_search']) {
+        const body = name === 'web_search' ? '<p>password</p>' : '';
+        await page.js(`box.innerHTML = ${JSON.stringify(dialog(name).replace('</h3>', '</h3>' + body))}`);
+        assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'dangerous');
+        assert.equal(await page.js('window.clicks'), 0);
+      }
+    });
+    await t.test('NEW-05 receipts with historical titles stop blocking, current controls still win', async () => {
+      const title = 'Assistant wants to run web_search';
+      await check(receipt('助手请求调用 web_search', '<span>已允许</span>'), false);
+      await check(receipt(title, '<div class="permission-row" data-tool-name="web_search">web_search</div><span>Allowed once</span>'), false);
+      await check(receipt(title, '<span>Approved</span>') + '<div role="dialog"><h3>是否允许使用 calendar_lookup？</h3>' + controls + '</div>', true);
+      await check(receipt(title, '<span>Approved</span><button>Close</button><button disabled>Allow once</button>'), false);
+      await check(settings(receipt(title, '<span>Allowed once</span><button>Details</button>')), false);
+      await check(receipt(title, '<span>Allowed once</span>' + controls), true);
+      await check(receipt(title, '<span>Allowed once</span><time>14:32</time><button>Details</button>'), false);
+      assert.equal((await wait()).lastText, 'Reply.');
+    });
+    await t.test('NEW-08 nested setting rows and explanations do not represent requests', async () => {
+      await check(settings('<p>Tool permission: web_search</p>'), false);
+      await check(settings('<div class="permission-row" data-tool-name="web_search"><button>Allow always</button></div>'), false);
+      await check(settings('<div class="tool-permission" data-tool-name="calendar_lookup">' + controls + '</div>'), true);
+      await check(settings('<p>Ask whenever Muse wants to run a tool.</p>'), false);
+      await check(settings('<div class="permission-row"><span data-testid="tool-name">web_search</span></div>'), false);
+      assert.equal((await wait()).lastText, 'Reply.');
+      await check(settings('<div class="permission-request"><h4>助手请求调用 calendar_lookup</h4>' + controls + '</div>'), true);
+      await check(settings('<div class="permission-request"><span data-testid="tool-name">calendar_lookup</span>' + controls + '</div>'), true);
+      await check(settings('<div role="dialog" data-tool-name="calendar_lookup">' + controls + '</div>'), true);
+      await check(settings('<p>Assistant wants to run <span data-tool-name="calendar_lookup">calendar_lookup</span></p>'), true);
+    });
+  });
+});
+
+test('review-10 NEW-09: slow tool confirmation is clicked once and a distinct call can proceed', {
+  skip: skipBrowser, timeout: 35000
+}, async t => {
+  const { MUSE_PAGE_INIT_JS, APPROVE_SAFE_TOOL_JS } = await import('../muse-engine.mjs');
+  const env = await setup(t);
+  await withBrowser(env.root, env.base(), env.cookies.member, async page => {
+    await page.js(MUSE_PAGE_INIT_JS);
+    await page.js(`
+      document.body.innerHTML = '<main><div class="hatch-chat-groupable-bubble chat-user-bubble">Query</div><div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">Reply.</div></main><section></section>';
+      window.box = document.querySelector('section');
+      window.renderCall = id => {
+        box.innerHTML = '<div role="dialog" data-tool-name="web_search"><h3>Assistant wants to run web_search</h3><button>Allow once</button></div>';
+        if (id) box.firstChild.dataset.toolCallId = id;
+      };
+      window.clicks = [];
+      window.renderCall('');
+      box.onclick = () => {
+        clicks.push('pending');
+        if (clicks.length === 1) {
+          setTimeout(() => renderCall(''), 600);
+          setTimeout(() => box.replaceChildren(), 5100);
+        }
+      };
+    `);
+    const wait = () => waitForMuseReply(page, {
+      baseAgentCount: 0, baseUserCount: 0, baselineSrcs: new Set(), timeoutMs: 15000, autoApproveSafeTools: true
+    });
+    assert.equal((await wait()).lastText, 'Reply.');
+    assert.deepEqual(await page.js('clicks'), ['pending']);
+    await page.js(`
+      window.clicks = [];
+      renderCall('first');
+      box.onclick = () => {
+        const id = box.firstChild.dataset.toolCallId;
+        clicks.push(id);
+        if (id === 'first') renderCall('second');
+        else box.replaceChildren();
+      };
+    `);
+    assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([], { toolId: 'web_search', callId: 'stale' })`), 'changed');
+    assert.deepEqual(await page.js('clicks'), []);
+    assert.equal((await wait()).lastText, 'Reply.');
+    assert.deepEqual(await page.js('clicks'), ['first', 'second']);
+  });
+});

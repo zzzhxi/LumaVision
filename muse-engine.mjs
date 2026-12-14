@@ -5,7 +5,7 @@ import { copyFile, mkdir, open, readdir, readFile, rename, rm, stat, unlink, wri
 import { basename, extname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { connectCdp } from './muse-cdp.mjs';
-import { MuseAuthError } from './muse-accounts.mjs';
+import { MuseAuthError, isMuseAllowedCookieDomain, mapMuseSubscriptionObject } from './muse-accounts.mjs';
 import { HttpError, identify } from './storage.mjs';
 
 export const MAX_ATTACHMENTS = 10;
@@ -39,6 +39,27 @@ export class MuseCancelledError extends Error {
 }
 
 export const QUOTA_EXHAUSTED_RE = /额度不足|积分不足|out of credits|达到上限|token limit|weekly limit reached|usage limit reached/i;
+
+export const MUSE_TRANSIENT_STATUS_WORDS = [
+  '正在预热', '预热中', '空闲中', '已连接', '连接中', '正在连接', '仍在发送中', '发送中',
+  '努力工作中', '工作中', '努力思考中', '检索中', '正在检索', '正在回复', '回复中',
+  '正在分析', '分析中', '正在查询', '查询中', '正在处理', '处理中', '正在生成', '生成中',
+  '正在准备', '准备中', '搜索中', '正在搜索', '正在搜索网页', '正在联网搜索',
+  'Researching channels', 'Researching', 'Searching', '加载中', '待命中'
+];
+
+export function looksIncompleteReply(text, transientWords = MUSE_TRANSIENT_STATUS_WORDS) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  for (const word of transientWords || []) {
+    const w = String(word || '').trim().toLowerCase();
+    if (w && lower.endsWith(w)) return true;
+  }
+  if (/(?:[:：\-*•]|```[a-z0-9_-]*|\d+\.)$/.test(trimmed)) return true;
+  if (trimmed.length < 40 && !/[.!?。！？…"')\]`]$/.test(trimmed)) return true;
+  return false;
+}
 
 export class MuseGenerationError extends Error {
   constructor(message, options) {
@@ -572,7 +593,7 @@ const ATTACHED_COUNT_JS = `(function(){${COMPOSER_ROOTS_JS}
 })()`;
 
 const SEND_BUTTON_FN = `
-  function __findSendButton() {
+  function __findSendButton(extraSelectors) {
     function visible(e) {
       return e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
     }
@@ -581,6 +602,14 @@ const SEND_BUTTON_FN = `
       ta = Array.from(document.querySelectorAll('textarea')).find(visible);
     }
     if (!ta) return null;
+    if (Array.isArray(extraSelectors)) {
+      for (var s of extraSelectors) {
+        try {
+          var custom = document.querySelector(s);
+          if (custom && visible(custom) && !custom.closest('aside,nav,[role="navigation"],div[class*="chat-user-bubble"]')) return custom;
+        } catch (e) {}
+      }
+    }
     var label = /^(?:send(?:\\s+message)?|发送(?:消息)?|發送(?:訊息)?|傳送(?:訊息)?|送出)$/i;
     var testId = /^(?:hatch-composer-send-button|composer-send-button|send-button)$/i;
     function isSend(b) {
@@ -598,21 +627,30 @@ const SEND_BUTTON_FN = `
   }
 `;
 
-const CLICK_SEND_JS = `(function(){${SEND_BUTTON_FN}
-  var b = __findSendButton();
+const CLICK_SEND_JS = `(function(extraSelectors){${SEND_BUTTON_FN}
+  var b = __findSendButton(extraSelectors);
   if (!b) return 'no-button';
   if (b.disabled || b.matches(':disabled') || b.getAttribute('aria-disabled') === 'true' || b.closest('[inert]')) return 'disabled';
   b.click();
   return 'clicked';
-})()`;
+})`;
 
 const SCROLL_BOTTOM_JS = `(function(){
-  var els = [...document.querySelectorAll('*')].filter(function(e){
-    var s = getComputedStyle(e);
-    return (s.overflowY === 'auto' || s.overflowY === 'scroll') && e.scrollHeight > e.clientHeight + 100;
-  });
-  els.sort(function(a,b){ return b.scrollHeight - a.scrollHeight; });
-  if (els[0]) els[0].scrollTop = els[0].scrollHeight;
+  var cached = window.__lumaScrollEl;
+  if (!cached || !cached.isConnected || cached.scrollHeight <= cached.clientHeight + 50) {
+    var root = document.querySelector('main,[class*="chat-scroll"],[class*="hatch-chat-scroll"]') || document.body;
+    var candidates = root ? root.querySelectorAll('div,section,main') : [];
+    var best = null;
+    for (var i = 0; i < candidates.length; i++) {
+      var e = candidates[i];
+      if (e.scrollHeight <= e.clientHeight + 100) continue;
+      var oy = getComputedStyle(e).overflowY;
+      if ((oy === 'auto' || oy === 'scroll') && (!best || e.scrollHeight > best.scrollHeight)) best = e;
+    }
+    cached = best;
+    window.__lumaScrollEl = cached;
+  }
+  if (cached) cached.scrollTop = cached.scrollHeight;
   var s = document.scrollingElement || document.body;
   if (s) s.scrollTop = s.scrollHeight;
   var el = document.querySelector('textarea');
@@ -620,7 +658,7 @@ const SCROLL_BOTTOM_JS = `(function(){
   return 1;
 })()`;
 
-const MARK_BASELINE_JS = `(function(){
+export const MARK_BASELINE_JS = `(function(){
   var scope = document.querySelector('main,[class*="chat-scroll"],[class*="hatch-chat-scroll"]') || document.body;
   var allBubbles = [].slice.call(scope.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'));
   var baseUserCount = 0;
@@ -773,20 +811,508 @@ const QUOTA_DIALOG_JS = `(() => {
   return d ? (d.innerText || '') : '';
 })()`;
 
-// The status panel has its own "Stop task" buttons, even during an idle chat.
-const STOP_BUTTON_JS = `(() => {
-  const buttons = document.querySelectorAll('[data-testid="hatch-composer-stop-button"],button[aria-label*="Stop" i],button[aria-label*="停止"]');
-  return [...buttons].find(b => {
-    if (b.closest('[data-hatch-status-panel-card],aside,nav,[role="navigation"],[role="log"],[role="dialog"],[inert]')) return false;
-    if (!b.getClientRects().length || getComputedStyle(b).visibility === 'hidden' || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
-    return b.dataset.testid === 'hatch-composer-stop-button'
-      || /^(?:stop(?: generation| generating| response)?|停止(?:生成|回复|回覆)?)$/i.test((b.ariaLabel || '').trim());
-  });
+const DEFAULT_BLOCKED_URLS = [
+  '*google-analytics.com*',
+  '*googletagmanager.com*',
+  '*/cdn-cgi/rum*',
+  '*/otlp/*',
+  '*/pixel/*'
+];
+
+export const MUSE_PAGE_INIT_JS = `(() => {
+  try {
+    if (window.__lumaMuseInitInstalled) return;
+    window.__lumaMuseInitInstalled = true;
+
+    // 1. Keep requestAnimationFrame active in headless/background tabs.
+    var origRaf = window.requestAnimationFrame;
+    var origCaf = window.cancelAnimationFrame;
+    if (typeof origRaf === 'function') {
+      var rafTimers = new Map();
+      var nextHandle = 1;
+      window.requestAnimationFrame = function(cb) {
+        if (document.hidden) {
+          var id = nextHandle++;
+          var t = setTimeout(function() { rafTimers.delete(id); try { cb(performance.now()); } catch (e) {} }, 32);
+          rafTimers.set(id, { t: t, orig: 0 });
+          return id;
+        }
+        var id = nextHandle++;
+        var settled = false;
+        var origId = origRaf.call(window, function(ts) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(fallbackTimer);
+          rafTimers.delete(id);
+          cb(ts);
+        });
+        var fallbackTimer = setTimeout(function() {
+          if (settled) return;
+          settled = true;
+          if (typeof origCaf === 'function') try { origCaf.call(window, origId); } catch (e) {}
+          rafTimers.delete(id);
+          try { cb(performance.now()); } catch (e) {}
+        }, 64);
+        rafTimers.set(id, { t: fallbackTimer, orig: origId });
+        return id;
+      };
+      window.cancelAnimationFrame = function(id) {
+        var entry = rafTimers.get(id);
+        if (entry) {
+          clearTimeout(entry.t);
+          if (entry.orig && typeof origCaf === 'function') try { origCaf.call(window, entry.orig); } catch (e) {}
+          rafTimers.delete(id);
+        } else if (typeof origCaf === 'function') {
+          origCaf.call(window, id);
+        }
+      };
+    }
+
+    // 2. Passive Turbopack chunk scanner for Server Action quota extraction.
+    function scanTpChunk(chunk) {
+      try {
+        if (!Array.isArray(chunk)) return;
+        for (var i = 0; i < chunk.length; i++) {
+          var item = chunk[i];
+          if (typeof item !== 'function') continue;
+          var src = Function.prototype.toString.call(item);
+          var mSub = /createServerReference\\)\\("([0-9a-f]{32,64})"[^)]*"fetchSubscriptionAction"\\)/.exec(src);
+          if (mSub) {
+            window.__lumaMuseSubActionId = mSub[1];
+            if (i > 0 && (typeof chunk[i - 1] === 'number' || typeof chunk[i - 1] === 'string')) {
+              window.__lumaMuseSubModId = chunk[i - 1];
+            }
+          }
+          var mPre = /\\.A\\((\\d+)\\)\\.then\\(\\(\\{preloadHatchSettingsData\\b/.exec(src);
+          if (mPre) window.__lumaMusePreloadModId = Number(mPre[1]);
+        }
+      } catch (e) {}
+    }
+    function wrapTpArray(arr) {
+      if (!arr || arr.__lumaWrapped) return arr;
+      try {
+        arr.__lumaWrapped = true;
+        for (var i = 0; i < arr.length; i++) scanTpChunk(arr[i]);
+        var origPush = arr.push;
+        if (typeof origPush === 'function') {
+          arr.push = function() {
+            for (var j = 0; j < arguments.length; j++) scanTpChunk(arguments[j]);
+            return origPush.apply(this, arguments);
+          };
+        }
+      } catch (e) {}
+      return arr;
+    }
+    var tpVal = globalThis.TURBOPACK;
+    if (tpVal) wrapTpArray(tpVal);
+    try {
+      Object.defineProperty(globalThis, 'TURBOPACK', {
+        configurable: true,
+        enumerable: true,
+        get: function() { return tpVal; },
+        set: function(v) { tpVal = wrapTpArray(v); }
+      });
+    } catch (e) {}
+
+    // 3. Passive fetch observer for same-origin Muse core 401 / checkpoint 403 invalidation.
+    var EXCLUDE_RE = /\\/(?:api\\/logout|api\\/auth\\/checkpoint\\/terminate|api\\/falco|api\\/metaconfig\\/exposure_sessionless|api\\/marketing\\/|_next\\/static|assets\\/|media\\/|preview|download)/i;
+    var CORE_AUTH_PATH_RE = /^\\/(?:api\\/(?:session|auth|hatch|chat|thread|threads|account|user|subscription)(?:\\/|$)|thread\\/)/i;
+    var INVALID_RE = /"type"\\s*:\\s*"checkpointRequired"|"error"\\s*:\\s*"Authentication required"|"invalidation"/i;
+    var origFetch = window.fetch;
+    if (typeof origFetch === 'function') {
+      window.fetch = function(input, init) {
+        var urlStr = '';
+        try { urlStr = typeof input === 'string' ? input : (input && input.url ? input.url : ''); } catch (e) {}
+        var p = origFetch.apply(this, arguments);
+        if (urlStr) {
+          p.then(function(res) {
+            try {
+              if (!res) return;
+              var parsed = new URL(urlStr, location.href);
+              if (parsed.origin !== location.origin) return;
+              if (parsed.hostname !== 'muse.ai' && !parsed.hostname.endsWith('.muse.ai')) return;
+              var pathname = parsed.pathname || '/';
+              if (EXCLUDE_RE.test(pathname)) return;
+              if (res.status === 401 && CORE_AUTH_PATH_RE.test(pathname)) {
+                window.__lumaAuthInvalid = 'http_401';
+                return;
+              }
+              if (res.status === 403) {
+                res.clone().text().then(function(t) {
+                  if (INVALID_RE.test((t || '').slice(0, 4096))) window.__lumaAuthInvalid = 'http_403_checkpoint';
+                }).catch(function(){});
+              }
+            } catch (e) {}
+          }).catch(function(){});
+        }
+        return p;
+      };
+    }
+
+    // 4. Scoped DOM mutation timestamp: only current-turn reply bubbles & attachment nodes reset stability.
+    window.__lumaLastDomMutAt = Date.now();
+    var REPLY_SEL = 'div[class*="hatch-chat-groupable-bubble"][class*="hatch-agent-bubble-bg"],[data-testid^="hatch-chat-attachment-presentation-"]';
+    var isBeforeTurnAnchor = function(turnAnchor, el, mut) {
+      var pos = turnAnchor.compareDocumentPosition(el);
+      if (!(pos & 1)) return !(pos & 4);
+      if (!mut) return false;
+      if (mut.nextSibling) {
+        var nPos = turnAnchor.compareDocumentPosition(mut.nextSibling);
+        if (!(nPos & 1) && (mut.nextSibling === turnAnchor || !(nPos & 4))) return true;
+      }
+      if (mut.target && mut.target.nodeType === 1 && !mut.target.contains(turnAnchor)) {
+        var tPos = turnAnchor.compareDocumentPosition(mut.target);
+        if (!(tPos & 1) && !(tPos & 4)) return true;
+      }
+      return false;
+    };
+    var isIgnoredReplyNode = function(el, mut) {
+      if (!el || el.nodeType !== 1) return true;
+      if (el.hasAttribute('data-luma-baseline')) return true;
+      if (el.closest && el.closest('[data-luma-baseline],form,[class*=chat-user-bubble],[class*="group/msg"]')) return true;
+      var turnAnchor = document.querySelector('[data-luma-turn="1"]');
+      if (turnAnchor && isBeforeTurnAnchor(turnAnchor, el, mut)) return true;
+      return false;
+    };
+    var targetInReply = function(node, mut) {
+      if (!node) return false;
+      var el = node.nodeType === 1 ? node : node.parentElement;
+      if (!el) return false;
+      if (el.closest && el.closest('[data-luma-baseline]')) return false;
+      var hit = el.closest ? el.closest(REPLY_SEL) : (el.matches && el.matches(REPLY_SEL) ? el : null);
+      return Boolean(hit && !isIgnoredReplyNode(hit, mut));
+    };
+    var subtreeTouchesReply = function(node, mut) {
+      if (targetInReply(node, mut)) return true;
+      if (!node || node.nodeType !== 1 || !node.querySelectorAll) return false;
+      var found = node.querySelectorAll(REPLY_SEL);
+      for (var k = 0; k < found.length; k++) {
+        if (!isIgnoredReplyNode(found[k], mut)) return true;
+      }
+      return false;
+    };
+    var listTouchesReply = function(nodes, mut) {
+      if (!nodes || !nodes.length) return false;
+      for (var j = 0; j < nodes.length; j++) {
+        if (subtreeTouchesReply(nodes[j], mut)) return true;
+      }
+      return false;
+    };
+    var attachObserver = function() {
+      try {
+        var target = document.body || document.documentElement;
+        if (!target || window.__lumaMutObserver) return;
+        var mo = new MutationObserver(function(muts) {
+          // Resolve adjacent removals backwards to the first sibling still in the document.
+          var removedPositions = new Map();
+          for (var i = muts.length - 1; i >= 0; i--) {
+            var m = muts[i];
+            var next = m.nextSibling;
+            if (next && !next.isConnected) next = removedPositions.get(next)?.nextSibling;
+            // Earlier text/child edits inside a detached subtree share its removal position.
+            var removed = !m.target.isConnected && removedPositions.get(m.target.getRootNode());
+            var position = removed || { target: m.target, nextSibling: next };
+            for (var j = 0; j < m.removedNodes.length; j++) removedPositions.set(m.removedNodes[j], position);
+            if (targetInReply(m.target, position) || listTouchesReply(m.addedNodes, position) || listTouchesReply(m.removedNodes, position)) {
+              window.__lumaLastDomMutAt = Date.now();
+              return;
+            }
+          }
+        });
+        mo.observe(target, { childList: true, subtree: true, characterData: true });
+        window.__lumaMutObserver = mo;
+      } catch (e) {}
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', attachObserver, { once: true });
+    else attachObserver();
+  } catch (e) {}
 })()`;
 
-const POLL_STATE_JS = `(function(baseAgentCount, baseUserCount){
+// The status panel has its own "Stop task" buttons, even during an idle chat.
+const STOP_BUTTON_FN = `
+  function __findStopButton(extraStopSelectors) {
+    var baseSel = '[data-testid="hatch-composer-stop-button"],button[aria-label*="Stop" i],button[aria-label*="停止"]';
+    var sel = Array.isArray(extraStopSelectors) && extraStopSelectors.length
+      ? baseSel + ',' + extraStopSelectors.join(',') : baseSel;
+    var buttons = [];
+    try { buttons = document.querySelectorAll(sel); } catch (e) { buttons = document.querySelectorAll(baseSel); }
+    var hit = [...buttons].find(function(b) {
+      if (b.closest('[data-hatch-status-panel-card],aside,nav,[role="navigation"],[role="log"],[role="dialog"],[inert]')) return false;
+      if (!b.getClientRects().length || getComputedStyle(b).visibility === 'hidden' || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+      if (b.dataset.testid === 'hatch-composer-stop-button' || /^(?:stop(?: generation| generating| response)?|停止(?:生成|回复|回覆)?)$/i.test((b.ariaLabel || '').trim())) return true;
+      return Array.isArray(extraStopSelectors) && extraStopSelectors.some(function(s){ try { return b.matches(s); } catch(e){ return false; } });
+    });
+    if (hit) return hit;
+    var ta = document.querySelector('textarea');
+    if (ta && !String(ta.value || '').trim()) {
+      var roots = [];
+      for (var r = ta.parentElement, k = 0; r && r !== document.body && k < 4; r = r.parentElement, k++) roots.push(r);
+      for (var i = 0; i < roots.length; i++) {
+        var btns = roots[i].querySelectorAll('button,[role="button"]');
+        for (var j = 0; j < btns.length; j++) {
+          var b = btns[j];
+          if (b.closest('[data-hatch-status-panel-card],aside,nav,[role="navigation"],[role="log"],[role="dialog"],[inert]')) continue;
+          if (!b.getClientRects().length || getComputedStyle(b).visibility === 'hidden' || b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+          var svg = b.querySelector('svg');
+          if (!svg) continue;
+          var rects = svg.querySelectorAll('rect');
+          var others = svg.querySelectorAll('path,circle,polygon,line,polyline,ellipse');
+          if (rects.length === 1 && others.length === 0) {
+            var rr = rects[0].getBoundingClientRect();
+            if (rr.width >= 6 && rr.width <= 20 && rr.height >= 6 && rr.height <= 20) return b;
+          }
+        }
+      }
+    }
+    return null;
+  }
+`;
+const STOP_BUTTON_JS = `(() => { ${STOP_BUTTON_FN} return __findStopButton(); })()`;
+
+const APPROVAL_SCAN_FN = `
+  var approvalScope = '[role="dialog"],[aria-modal="true"],[class*="permission" i],[class*="approval" i],[data-testid*="permission" i],[data-testid*="approval" i]';
+  function approvalVisible(e) {
+    return e && !e.closest('[hidden],[inert],[aria-hidden="true"]') && e.getClientRects().length > 0 &&
+      getComputedStyle(e).visibility === 'visible' && (!e.checkVisibility || e.checkVisibility({ opacityProperty: true }));
+  }
+  function ownsApprovalButton(box, button) {
+    for (var node = button; node && node !== box; node = node.parentElement) {
+      if (node.matches('[role="dialog"],[aria-modal="true"],[data-tool-name],[data-tool-id],[data-tool]')) return false;
+      if (!node.matches(approvalScope)) continue;
+      // A toolbar may share the request's CSS prefix. Never cross a nested request.
+      if (node.hasAttribute('aria-labelledby') || node.querySelector('h1,h2,h3,h4,h5,h6,[role="heading"]')) return false;
+      var markers = [node.getAttribute('data-testid') || ''].concat(Array.from(node.classList));
+      if (markers.some(function(marker) {
+        if (!/permission|approval/i.test(marker)) return false;
+        return /request|prompt|dialog|modal/i.test(marker) ||
+          !/(?:permission|approval)[-_]?(?:actions?|buttons?|footer|toolbar)(?:$|[-_])/i.test(marker);
+      })) return false;
+    }
+    return true;
+  }
+  function __classifyApprovalBox(box, extraDangerKeywords, context) {
+    var settings = context.settings;
+    var singleAllowRe = /^(?:allow\\s+once|允许本次)$/i;
+    var explicitPermBtnRe = /^(?:allow\\s+once|allow\\s+for\\s+this\\s+chat|allow\\s+always|allow\\s+this\\s+tool|run\\s+once|允许本次|始终允许|授权运行)$/i;
+    var anyApproveRe = /^(?:allow(?:\\s+once|\\s+for\\s+this\\s+chat|\\s+always)?|approve|accept|run\\s+once|allow\\s+this\\s+tool|允许本次|允许|始终允许|批准|授权运行)$/i;
+    var baseDanger = /删除|注销|退出登录|支付|付款|购买|密码|凭证|导出全部|修改密码|rm\\s+-rf|delete|remove|logout|sign\\s*out|payment|billing|credit\\s*card|password|credential|token|secret|write_file|edit_file|exec|bash|shell/i;
+    var invocationRe = /\\b(?:wants?\\s+to\\s+(?:run|execute|use|call|access|invoke)|permission\\s+(?:required|request|to\\s+(?:run|execute|use|call|access|invoke))|approve\\s+(?:this\\s+)?(?:tool|command|action)|allow\\s+[^\\n]{1,40}\\s+to\\s+(?:run|execute|use|call|access|invoke))\\b|(?:请求|是否允许[^\\n]{0,40}?)\\s*(?:执行|调用|运行|使用|访问|授权)/i;
+    var callFieldRe = /^(?:tool\\s+(?:call|request|execution|permission|approval)(?:\\s+request)?|工具(?:调用|请求|权限|授权))\\s*[:：]\\s*(.+)$/i;
+    var directCallRe = /^(?:(?:run|invoke|execute|call|use)\\s+|(?:允许|确认|需要)?\\s*(?:运行|调用|使用|执行)\\s*)[a-z][a-z0-9_.-]{1,40}(?:\\s*吗)?[?？]?$/i;
+    var toolContextRe = /\\btool\\s+(?:call|use|permission|approval|request|execution)\\b|(?:^|\\n)\\s*(?:tool(?:\\s+(?:name|id))?|工具(?:名称|标识)?)\\s*[:：]|工具(?:权限|授权|调用|请求)/i;
+    var preferencePromptRe = /^allow\\s+.{1,40}\\s+to\\s+(?:access|use)\\s+(?:your\\s+)?(?:notifications?|location|microphone|camera)\\??$/i;
+    var SAFE_TOOL_ID_RE = /^(?:web_search|search_web|read_file|view_file|list_files)$/i;
+
+    var hasAttrMarker = box.matches('[class*="permission" i],[class*="approval" i],[data-testid*="permission" i],[data-testid*="approval" i]');
+    var txt = (box.innerText || '').trim();
+
+    var btns = Array.from(box.querySelectorAll('button,[role="button"]')).filter(approvalVisible);
+    var btnLabel = function(b) { return (b.innerText || b.getAttribute('aria-label') || '').trim(); };
+    var appBtns = btns.filter(function(b){ return anyApproveRe.test(btnLabel(b)); });
+
+    var TOOL_ID_RE = /^[a-z][a-z0-9_.-]{1,40}$/i;
+    var lineFieldRe = /^(?:tool(?:\\s+(?:name|id))?|工具(?:名称|标识)?)\\s*[:：]\\s*(.+)$/i;
+    var pushToolId = function(list, raw) {
+      var clean = String(raw || '').trim().toLowerCase();
+      if (TOOL_ID_RE.test(clean) && list.indexOf(clean) < 0) list.push(clean);
+    };
+    var structuredIds = [];
+    var toolIds = [];
+    var hasStructuredSlot = false;
+    var hasUnresolvedTool = false;
+    var inspectStructured = function(raw) {
+      hasStructuredSlot = true;
+      var clean = String(raw == null ? '' : raw).trim();
+      var mfSlot = lineFieldRe.exec(clean);
+      if (mfSlot) clean = mfSlot[1].trim();
+      if (!clean) {
+        hasUnresolvedTool = true;
+        return;
+      }
+      if (TOOL_ID_RE.test(clean)) {
+        pushToolId(structuredIds, clean);
+        pushToolId(toolIds, clean);
+      } else {
+        hasUnresolvedTool = true;
+      }
+    };
+    var TOOL_ATTRS = ['data-tool-name', 'data-tool-id', 'data-tool'];
+    var inspectAttrsOn = function(el) {
+      for (var ai = 0; ai < TOOL_ATTRS.length; ai++) {
+        if (el.hasAttribute(TOOL_ATTRS[ai])) {
+          inspectStructured(el.getAttribute(TOOL_ATTRS[ai]));
+        }
+      }
+    };
+    inspectAttrsOn(box);
+    // Descendant metadata can contradict a request, never establish its identity.
+    var requestIdentified = structuredIds.length === 1;
+    var slotEls = box.querySelectorAll('[data-testid*="tool-name" i],[data-testid*="tool-id" i],[data-tool-name],[data-tool-id],[data-tool]');
+    for (var s = 0; s < slotEls.length; s++) {
+      var el = slotEls[s];
+      if (!approvalVisible(el)) continue;
+      inspectAttrsOn(el);
+      if (el.matches('[data-testid*="tool-name" i],[data-testid*="tool-id" i]')) {
+        inspectStructured(el.innerText);
+      }
+    }
+
+    var hasExplicitPermBtn = appBtns.some(function(b){ return explicitPermBtnRe.test(btnLabel(b)); });
+    var lines = txt.split(/\\r?\\n/).map(function(line) { return line.trim(); }).concat(context.headings);
+    var hasInvocation = lines.some(function(line) {
+      return invocationRe.test(line) || directCallRe.test(line) || callFieldRe.test(line) || lineFieldRe.test(line);
+    });
+    var hasToolSignal = hasInvocation || toolContextRe.test(txt);
+    var requestScope = box.matches('[role="dialog"],[aria-modal="true"]') ||
+      /(?:permission|approval)[-_]?(?:request|prompt|dialog|modal)|tool[-_]?(?:permission|approval)\\b/i.test(box.className + ' ' + box.getAttribute('data-testid'));
+    var independentRequest = requestScope && !context.settingsTitle && hasStructuredSlot && btns.length > 0;
+    if (settings && !independentRequest) {
+      // Settings list tools and quote examples. Inspect only this scope's own
+      // request text. Nested prompts and receipts get their own pass below.
+      var ownLines = [context.title];
+      for (var el of box.querySelectorAll('p,h1,h2,h3,h4,h5,h6,[role="heading"],div,span')) {
+        if (el.closest(approvalScope) !== box || !approvalVisible(el) || el.querySelector(approvalScope)) continue;
+        ownLines.push(el.innerText.trim());
+      }
+      var explicitCall = ownLines.some(function(line) {
+        return directCallRe.test(line) || /^(?:tool\\s+(?:call|execution)|工具调用)\\s*[:：]/i.test(line) ||
+          (invocationRe.test(line) && /^(?:(?:assistant|muse|ai|agent|plugin|model|system)\\s+wants?\\s+to|(?:助手|模型|Muse)?\\s*请求|是否允许|allow\\s+.+\\s+to\\s+|permission\\s+required)/i.test(line));
+      });
+      if (!explicitCall) return null;
+    }
+    if (!hasAttrMarker && !hasStructuredSlot && !hasExplicitPermBtn && !toolContextRe.test(txt) &&
+        preferencePromptRe.test(context.title)) return null;
+
+    // A receipt can include a timestamp and informational controls. Unknown actions
+    // remain pending, including confirmation controls mounted after the status text.
+    var detailsRe = /^(?:(?:show|view|hide)\\s+)?details$|^(?:查看|显示|隐藏)?详情$|^(?:close|关闭)$/i;
+    var hasActions = btns.some(function(b) {
+      return !b.disabled && b.getAttribute('aria-disabled') !== 'true' && !detailsRe.test(btnLabel(b));
+    });
+    var receiptRe = /^(?:[a-z][a-z0-9_.-]{1,40}\\s+)?(?:(?:allowed|approved|denied|rejected)\\b|已(?:允许|批准|拒绝))/i;
+    if (!hasActions && (lines.some(function(line) { return receiptRe.test(line); }) ||
+        Array.from(box.querySelectorAll('[role="status"],span,p')).some(function(el) {
+          return approvalVisible(el) && receiptRe.test(el.innerText.trim());
+        }))) {
+      context.receipt = true;
+      return null;
+    }
+
+    // Waiting for an explicit call needs no exact tool identifier. Only the
+    // separate identity checks below may authorize a single click.
+    var markedRequest = hasAttrMarker && (hasStructuredSlot || hasToolSignal);
+    var visibleCall = independentRequest || (hasToolSignal && hasStructuredSlot) || (hasInvocation && hasActions);
+    if (!appBtns.length && !markedRequest && !visibleCall) return null;
+    if (!(hasStructuredSlot || hasToolSignal || hasExplicitPermBtn || hasAttrMarker)) return null;
+
+    // In a labelled field, "Tool execution" is the field name. Keep the
+    // value, all other prose and accessible headings in the risk check.
+    var riskText = lines.map(function(line) {
+      var field = callFieldRe.exec(line);
+      return field ? field[1] : line;
+    }).join('\\n');
+    var dangerous = baseDanger.test(riskText);
+    if (!dangerous && Array.isArray(extraDangerKeywords)) {
+      var lower = txt.toLowerCase() + ' ' + context.headings.join(' ').toLowerCase();
+      dangerous = extraDangerKeywords.some(function(w){ return w && lower.includes(String(w).toLowerCase()); });
+    }
+
+    var lineHeadlineRe = /^(?:(?:assistant|muse|ai|agent|plugin|model|system|助手)\\s+wants?\\s+to\\s+(?:run|execute|use|call|access|invoke)\\s+|(?:助手|模型|Muse)?\\s*请求\\s*(?:执行|调用|运行|使用|访问)\\s*)([^\\s:：,;()]+?)(?:\\s+for\\s+this\\s+chat)?[.?!。？！]?$/i;
+    // Unresolved headings can block delivery but cannot authorize a click.
+    for (var heading of context.headings) {
+      if (TOOL_ID_RE.test(heading)) pushToolId(toolIds, heading);
+      else if (!lineHeadlineRe.test(heading) && !callFieldRe.test(heading) && !lineFieldRe.test(heading) &&
+          !/^(?:tool (?:permission|approval|request)|permission (?:required|request)|approve (?:this )?tool(?: run)?|工具(?:权限|授权|请求))$/i.test(heading)) {
+        hasUnresolvedTool = true;
+      }
+    }
+    for (var line of lines) {
+      if (!line) continue;
+      if (TOOL_ID_RE.test(line) && line.includes('_')) pushToolId(toolIds, line);
+      var mf = lineFieldRe.exec(line) || callFieldRe.exec(line);
+      if (mf) {
+        var fVal = mf[1].trim();
+        if (TOOL_ID_RE.test(fVal)) pushToolId(toolIds, fVal);
+        else hasUnresolvedTool = true;
+        continue;
+      }
+      var mh = lineHeadlineRe.exec(line);
+      if (mh) {
+        if (TOOL_ID_RE.test(mh[1])) pushToolId(toolIds, mh[1]);
+        else hasUnresolvedTool = true;
+      } else if ((invocationRe.test(line) || directCallRe.test(line)) && !/^approve (?:this )?tool(?: run)?$/i.test(line)) {
+        hasUnresolvedTool = true;
+      }
+    }
+
+    var onceBtns = appBtns.filter(function(b){ return singleAllowRe.test(btnLabel(b)); });
+    var singleBtn = onceBtns.length === 1 ? onceBtns[0] : null;
+    var safeLowRisk = !dangerous && !settings &&
+      !hasUnresolvedTool &&
+      !!singleBtn &&
+      requestIdentified &&
+      !singleBtn.disabled && singleBtn.getAttribute('aria-disabled') !== 'true' &&
+      ownsApprovalButton(box, singleBtn) &&
+      !singleBtn.closest('aside,nav,[role="list"],[role="note"],[role="tooltip"]') &&
+      structuredIds.length === 1 &&
+      toolIds.length === 1 &&
+      structuredIds[0] === toolIds[0] &&
+      SAFE_TOOL_ID_RE.test(structuredIds[0]);
+    return {
+      detected: true,
+      dangerous: dangerous,
+      safeLowRisk: safeLowRisk,
+      toolId: requestIdentified ? structuredIds[0] : '',
+      callId: box.getAttribute('data-tool-call-id') || box.getAttribute('data-request-id') || '',
+      label: appBtns.length ? btnLabel(appBtns[0]) : '',
+      singleBtn: singleBtn
+    };
+  }
+  function __firstApproval(extraDangerKeywords) {
+    var scopes = Array.from(document.querySelectorAll(approvalScope)).filter(approvalVisible);
+    var contexts = new Map();
+    for (var box of scopes) {
+      var parent = contexts.get(box.parentElement?.closest(approvalScope));
+      if (parent?.receipt) {
+        contexts.set(box, parent);
+        continue;
+      }
+      var headings = Array.from(box.querySelectorAll('h1,h2,h3,h4,h5,h6,[role="heading"]'))
+        .filter(approvalVisible).map(function(el) { return el.innerText.trim(); });
+      var label = box.getAttribute('aria-label')?.trim();
+      if (label) headings.push(label);
+      var title = headings[0] || (box.innerText || '').trim().split(/\\r?\\n/)[0];
+      var settingsTitle = /\\b(?:settings|preferences)\\b|(?:权限|授权|工具|偏好|系统)设置/i.test(title);
+      var context = { title, headings, settingsTitle, settings: settingsTitle || parent?.settings };
+      contexts.set(box, context);
+      var hit = __classifyApprovalBox(box, extraDangerKeywords, context);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  function __scanPendingApproval(extraDangerKeywords) {
+    var hit = __firstApproval(extraDangerKeywords);
+    if (!hit) return null;
+    var { detected, dangerous, safeLowRisk, label, toolId, callId } = hit;
+    return { detected, dangerous, safeLowRisk, label, toolId, callId };
+  }
+`;
+
+export const APPROVE_SAFE_TOOL_JS = `(function(extraDangerKeywords, expected){ ${APPROVAL_SCAN_FN}
+  var hit = __firstApproval(extraDangerKeywords);
+  if (!hit) return 'none';
+  if (hit.dangerous) return 'dangerous';
+  if (!hit.safeLowRisk || !hit.singleBtn) return 'unknown';
+  if (expected && (expected.toolId !== hit.toolId || expected.callId !== hit.callId)) return 'changed';
+  hit.singleBtn.click();
+  return 'approved';
+})`;
+
+export const POLL_STATE_JS = `(function(baseAgentCount, baseUserCount, extraStopSelectors, extraDangerKeywords){
   ${TURN_SCOPE_JS}
   ${FILE_CARDS_JS}
+  ${STOP_BUTTON_FN}
+  ${APPROVAL_SCAN_FN}
   var bs = [].slice.call(scope.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
     .filter(function(b){ return /hatch-agent-bubble-bg/.test(b.className || ''); });
   function ser(node) {
@@ -816,7 +1342,14 @@ const POLL_STATE_JS = `(function(baseAgentCount, baseUserCount){
     if (tag === 'strong' || tag === 'b') return inner.trim() ? '**' + inner.trim() + '**' : '';
     if (tag === 'em' || tag === 'i') return inner.trim() ? '*' + inner.trim() + '*' : '';
     if (tag === 'li') return '- ' + inner.trim() + '\\n';
-    if (tag === 'p' || tag === 'div' || tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4' || tag === 'blockquote') {
+    if (tag === 'h1') return inner.trim() ? '# ' + inner.trim() + '\\n\\n' : '';
+    if (tag === 'h2') return inner.trim() ? '## ' + inner.trim() + '\\n\\n' : '';
+    if (tag === 'h3' || tag === 'h4') return inner.trim() ? '### ' + inner.trim() + '\\n\\n' : '';
+    if (tag === 'blockquote') {
+      var bq = inner.trim();
+      return bq ? bq.split('\\n').map(function(l){ return '> ' + l; }).join('\\n') + '\\n\\n' : '';
+    }
+    if (tag === 'p' || tag === 'div') {
       return inner.trim() ? inner.trim() + '\\n\\n' : '';
     }
     return inner;
@@ -838,15 +1371,19 @@ const POLL_STATE_JS = `(function(baseAgentCount, baseUserCount){
     var md = ser(b).replace(/\\n{3,}/g, '\\n\\n').trim();
     return md || (b.innerText || '').trim();
   }).filter(Boolean).join('\\n\\n');
-  var hasStop = !!${STOP_BUTTON_JS};
+  var hasStop = !!__findStopButton(extraStopSelectors);
   var tail = document.body ? (document.body.innerText || '').slice(-1200) : '';
   return JSON.stringify({
     totalBubbles: bs.length,
+    turnBubbles: newBubbles.length,
     text: text,
     hasStop: hasStop,
     tail: tail,
     path: location.pathname || '',
-    href: location.href || ''
+    href: location.href || '',
+    authInvalid: window.__lumaAuthInvalid || null,
+    lastDomMutAgeMs: typeof window.__lumaLastDomMutAt === 'number' ? Math.max(0, Date.now() - window.__lumaLastDomMutAt) : null,
+    pendingApproval: __scanPendingApproval(extraDangerKeywords)
   });
 })`;
 
@@ -858,19 +1395,10 @@ function mediaStatusPending(text) {
   return /\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|generated\s+.*image|verified\s+generated|artifact|^(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)(?:[，。！\s]|$)|(?:视频|影片|短片|图片|图像)[^。！？!?\n]{0,40}(?:已(?:经)?(?:成功)?生成|生成(?:成功|好了|完毕|完成)|已(?:经)?完成|做好了)|\b(?:video|clip|image|picture|animation)\b[^.\n]{0,60}\b(?:generated|created|rendered|completed|ready)\b/i.test(text);
 }
 
-function pickExt(mime, url, isVideo) {
-  const m = String(mime || '').toLowerCase();
-  for (const [key, ext] of [['mp4', '.mp4'], ['webm', '.webm'], ['png', '.png'], ['jpeg', '.jpg'], ['jpg', '.jpg'], ['webp', '.webp'], ['gif', '.gif']]) {
-    if (m.includes(key)) return ext;
-  }
-  for (const ext of ['.mp4', '.webm', '.png', '.jpg', '.webp', '.gif']) {
-    if (String(url || '').toLowerCase().includes(ext)) return ext;
-  }
-  return isVideo ? '.mp4' : '.png';
-}
-
 export async function waitForMuseReply(page, {
-  threadUrl, baselineSrcs, baseUserCount, baseAgentCount, timeoutMs, signal, onProgress
+  threadUrl, baselineSrcs, baseUserCount, baseAgentCount, timeoutMs, signal, onProgress,
+  autoApproveSafeTools = false, transientStatusWords = MUSE_TRANSIENT_STATUS_WORDS,
+  extraStopSelectors = [], extraDangerKeywords = []
 }) {
   const deadline = Date.now() + timeoutMs;
   const startAt = Date.now();
@@ -882,6 +1410,11 @@ export async function waitForMuseReply(page, {
   let resent = false;
   let finalAtts = null;
   let totalBubbles = baseAgentCount;
+  let approvalFirstSeenAt = 0;
+  let lastAutoApproveAt = 0;
+  let autoApproveCount = 0;
+  const approvedCalls = new Set();
+  let approvedTool = null;
 
   while (Date.now() < deadline) {
     if (signal?.aborted) {
@@ -892,7 +1425,7 @@ export async function waitForMuseReply(page, {
 
     await delay(250);
     await page.js(SCROLL_BOTTOM_JS).catch(() => {});
-    const state = await page.js(`${POLL_STATE_JS}(${baseAgentCount}, ${baseUserCount})`).catch(() => null);
+    const state = await page.js(`${POLL_STATE_JS}(${baseAgentCount}, ${baseUserCount}, ${JSON.stringify(extraStopSelectors)}, ${JSON.stringify(extraDangerKeywords)})`).catch(() => null);
     const attachments = await page.js(`${ATTACHMENTS_JS}(${baseUserCount})`).catch(() => null);
     if (!state || !attachments) {
       stableCount = 0;
@@ -900,7 +1433,11 @@ export async function waitForMuseReply(page, {
     }
     const st = JSON.parse(state);
     const atts = JSON.parse(attachments);
-    totalBubbles = Number(st.totalBubbles || baseAgentCount);
+    if (st.authInvalid) {
+      throw new MuseAuthError('会话已被 muse.ai 拒绝或需要重新验证，请重新导入 Cookie。');
+    }
+    totalBubbles = Number.isFinite(Number(st.totalBubbles)) ? Number(st.totalBubbles) : baseAgentCount;
+    const turnBubbles = Number.isFinite(Number(st.turnBubbles)) ? Number(st.turnBubbles) : Math.max(0, totalBubbles - baseAgentCount);
 
     if (!capturedThreadUrl && /^\/thread\/(?!new(?:\/|$))[^/?#]+/.test(st.path || '')) {
       capturedThreadUrl = st.href.split('#')[0];
@@ -918,17 +1455,61 @@ export async function waitForMuseReply(page, {
     if (QUOTA_EXHAUSTED_RE.test(tail) || QUOTA_EXHAUSTED_RE.test(curText)) {
       throw new MuseQuotaExhaustedError();
     }
+    if (st.pendingApproval?.detected) {
+      stableCount = 0;
+      lastSnapshotKey = '';
+      if (st.pendingApproval.dangerous) {
+        throw new MuseGenerationError(`Muse 请求执行高危操作授权（${st.pendingApproval.label || '敏感权限'}），已安全拦截。`);
+      }
+      if (autoApproveSafeTools) {
+        // A slow acknowledgement must not turn "Allow once" into repeated clicks.
+        // Without a call ID, require the prompt to disappear before approving the same tool again.
+        const { toolId, callId } = st.pendingApproval;
+        if (callId ? approvedCalls.has(callId) : approvedTool === toolId) continue;
+        if (st.pendingApproval.safeLowRisk === false) {
+          throw new MuseGenerationError(`Muse 请求未识别的工具授权（${st.pendingApproval.label || '未知操作'}），已停止等待。`);
+        }
+        if (autoApproveCount < 4 && Date.now() - lastAutoApproveAt >= 4000) {
+          lastAutoApproveAt = Date.now();
+          const expected = JSON.stringify({ toolId, callId });
+          const res = await page.js(`${APPROVE_SAFE_TOOL_JS}(${JSON.stringify(extraDangerKeywords)}, ${expected})`).catch(() => {
+            throw new MuseGenerationError('无法确认工具授权结果，已停止自动批准。');
+          });
+          if (res === 'approved') {
+            autoApproveCount++;
+            if (callId) approvedCalls.add(callId);
+            approvedTool = toolId;
+          }
+          if (res === 'dangerous') {
+            throw new MuseGenerationError('Muse 请求执行高危操作授权，已安全拦截。');
+          }
+          if (res === 'unknown') {
+            throw new MuseGenerationError('Muse 请求未识别或非单次工具授权，已停止等待。');
+          }
+        }
+      } else {
+        if (!approvalFirstSeenAt) approvalFirstSeenAt = Date.now();
+        if (Date.now() - approvalFirstSeenAt > 8000) {
+          throw new MuseGenerationError('Muse 正在等待工具权限确认，当前未开启安全自动允许。');
+        }
+      }
+      continue;
+    } else {
+      approvalFirstSeenAt = 0;
+      approvedTool = null;
+    }
+
     const elapsed = Date.now() - startAt;
-    if (elapsed > 25_000 && totalBubbles === baseAgentCount) {
+    if (elapsed > 25_000 && turnBubbles === 0) {
       const taLen = Number(await page.js("(document.querySelector('textarea')||{value:''}).value.length").catch(() => 0));
       if (taLen > 0 && !resent) {
         resent = true;
-        await page.js(CLICK_SEND_JS).catch(() => {});
+        await page.js(`${CLICK_SEND_JS}(${JSON.stringify([])})`).catch(() => {});
       } else if (taLen > 0 && elapsed > 60_000) {
         throw new MuseGenerationError('提示词未成功发送至 Muse，请重试。');
       }
     }
-    if (elapsed > 30_000 && totalBubbles === baseAgentCount && /Still sending|Delivery not confirmed|正在发送|未确认送达/i.test(tail)) {
+    if (elapsed > 15_000 && turnBubbles === 0 && /Still sending|Delivery not confirmed|仍在发送|正在发送|未确认送达/i.test(tail)) {
       throw new MuseGatewayError('Muse 云端工作区响应超时 (Still sending)。');
     }
 
@@ -937,8 +1518,9 @@ export async function waitForMuseReply(page, {
       (a.tid || '').toLowerCase().includes('video') && !a.vSrc && !baselineSrcs.has(a.src || '') && !newAtts.includes(a)
     );
 
-    const snapKey = JSON.stringify([totalBubbles, curText, st.hasStop, pendingVideo, newAtts.map(a => a.fileCard || a.vSrc || a.src)]);
-    if (snapKey === lastSnapshotKey) stableCount++;
+    const snapKey = JSON.stringify([turnBubbles, curText, st.hasStop, pendingVideo, newAtts.map(a => a.fileCard || a.vSrc || a.src)]);
+    const recentDomMut = typeof st.lastDomMutAgeMs === 'number' && st.lastDomMutAgeMs < 2500;
+    if (snapKey === lastSnapshotKey && !recentDomMut) stableCount++;
     else { lastSnapshotKey = snapKey; stableCount = 0; }
 
     const activeSignal = curText || newAtts.length > 0;
@@ -947,7 +1529,8 @@ export async function waitForMuseReply(page, {
         if (!mediaGraceDeadline) mediaGraceDeadline = Date.now() + 20_000;
         if (Date.now() < mediaGraceDeadline) continue;
       }
-      if (stableCount >= 10 && Date.now() < deadline) {
+      const neededStable = !newAtts.length && looksIncompleteReply(curText, transientStatusWords) ? 18 : 10;
+      if (stableCount >= neededStable && Date.now() < deadline) {
         finalAtts = newAtts;
         break;
       }
@@ -1001,17 +1584,116 @@ export async function attachMuseReferences(page, refsDir, attachments, signal) {
   throw new MuseGenerationError('Muse 未确认接收全部参考文件，请检查格式和大小。本轮消息未发送。');
 }
 
+export function buildCdpCookiesForAccount(account, nowSec = Math.floor(Date.now() / 1000)) {
+  const params = [];
+  const entries = Array.isArray(account?.cookie_entries) && account.cookie_entries.length
+    ? account.cookie_entries
+    : Object.entries(account?.cookies || {}).filter(([, v]) => v).map(([name, value]) => {
+      const meta = account?.cookie_meta?.[name];
+      const exp = account?.cookies_exp?.[name] ?? meta?.expires ?? null;
+      return {
+        name,
+        value,
+        domain: meta?.domain || '',
+        path: meta?.path || '/',
+        secure: meta?.secure !== false,
+        httpOnly: Boolean(meta?.httpOnly),
+        hostOnly: Boolean(meta?.hostOnly),
+        ...(meta?.sameSite ? { sameSite: meta.sameSite } : {}),
+        ...(exp !== null && exp !== undefined ? { expires: exp } : {})
+      };
+    });
+
+  for (const entry of entries) {
+    if (!entry?.name || !entry?.value) continue;
+    let expires;
+    if (entry.expires !== undefined && entry.expires !== null) {
+      const expNum = Number(entry.expires);
+      if (Number.isFinite(expNum) && expNum > 0) {
+        if (expNum <= nowSec) continue;
+        expires = Math.trunc(expNum);
+      }
+    }
+    const path = typeof entry.path === 'string' && entry.path.startsWith('/') ? entry.path : '/';
+    const secure = entry.secure !== false;
+    const httpOnly = Boolean(entry.httpOnly);
+    const sameSite = entry.sameSite;
+    if (entry.domain) {
+      const cleanDom = String(entry.domain).trim().replace(/^\.+/, '');
+      if (!cleanDom) continue;
+      if (entry.hostOnly) {
+        params.push({
+          name: entry.name,
+          value: entry.value,
+          url: `https://${cleanDom}${path}`,
+          path,
+          secure,
+          httpOnly,
+          ...(sameSite ? { sameSite } : {}),
+          ...(expires !== undefined ? { expires } : {})
+        });
+      } else {
+        params.push({
+          name: entry.name,
+          value: entry.value,
+          domain: entry.domain,
+          path,
+          secure,
+          httpOnly,
+          ...(sameSite ? { sameSite } : {}),
+          ...(expires !== undefined ? { expires } : {})
+        });
+      }
+    } else {
+      for (const domain of ['.muse.ai', 'muse.ai']) {
+        params.push({
+          name: entry.name,
+          value: entry.value,
+          domain,
+          path: '/',
+          secure: true,
+          ...(expires !== undefined ? { expires } : {})
+        });
+      }
+    }
+  }
+  return params;
+}
+
 export function createMuseEngine(storageRoot) {
   const museDir = join(storageRoot, 'muse');
   const homeDir = join(museDir, 'home');
   const profileDir = join(museDir, 'profile');
   const downloadsDir = join(museDir, 'downloads');
+  const overridesPath = join(museDir, 'adapter-overrides.json');
 
   let spawnedProc = null;
   let browserCdp = null;
+  let cachedCdpPort = '';
   let startPromise = null;
   let closing = false;
   const activeContexts = new Set();
+  let cachedOverrides = { mtimeMs: -1, data: {} };
+
+  async function loadAdapterOverrides() {
+    try {
+      const info = await stat(overridesPath);
+      if (info.mtimeMs === cachedOverrides.mtimeMs) return cachedOverrides.data;
+      const raw = JSON.parse(await readFile(overridesPath, 'utf8'));
+      const strArr = v => Array.isArray(v) ? v.map(x => String(x || '').trim()).filter(Boolean).slice(0, 40) : [];
+      const data = raw && typeof raw === 'object' ? {
+        transientStatusWords: strArr(raw.transientStatusWords),
+        extraDangerKeywords: strArr(raw.extraDangerKeywords),
+        blockedUrlPatterns: strArr(raw.blockedUrlPatterns),
+        stopButtonSelectors: strArr(raw.stopButtonSelectors),
+        sendButtonSelectors: strArr(raw.sendButtonSelectors)
+      } : {};
+      cachedOverrides = { mtimeMs: info.mtimeMs, data };
+      return data;
+    } catch {
+      return {};
+    }
+  }
 
   async function ensureBrowser() {
     if (closing) throw new MuseGenerationError('服务正在关闭，无法启动浏览器。');
@@ -1061,6 +1743,7 @@ export function createMuseEngine(storageRoot) {
         if (spawnedProc !== proc) return;
         browserCdp?.close();
         browserCdp = null;
+        cachedCdpPort = '';
         spawnedProc = null;
       };
       proc.once('exit', clearBrowser);
@@ -1083,6 +1766,7 @@ export function createMuseEngine(storageRoot) {
             const info = await fetch(`http://127.0.0.1:${debugPort}/json/version`, { signal: AbortSignal.timeout(1000) }).then(r => r.json());
             if (info?.webSocketDebuggerUrl) {
               wsUrl = info.webSocketDebuggerUrl;
+              cachedCdpPort = String(debugPort);
               break;
             }
           } catch {
@@ -1093,7 +1777,8 @@ export function createMuseEngine(storageRoot) {
             const raw = await readFile(activePortFile, 'utf8');
             const [portLine, pathLine] = raw.trim().split(/\r?\n/);
             if (portLine && pathLine) {
-              wsUrl = `ws://127.0.0.1:${portLine.trim()}${pathLine.trim()}`;
+              cachedCdpPort = portLine.trim();
+              wsUrl = `ws://127.0.0.1:${cachedCdpPort}${pathLine.trim()}`;
               break;
             }
           } catch {
@@ -1111,6 +1796,7 @@ export function createMuseEngine(storageRoot) {
       }
       client.onClose(() => {
         if (browserCdp === client) browserCdp = null;
+        cachedCdpPort = '';
         if (!closing && spawnedProc === proc && proc.exitCode === null) proc.kill();
       });
       browserCdp = client;
@@ -1129,13 +1815,13 @@ export function createMuseEngine(storageRoot) {
     }
   }
 
-  async function openIsolatedPage(turnDownloadDir) {
+  async function openIsolatedPage(turnDownloadDir, overrides = {}) {
     const browser = await ensureBrowser();
-    const explicitPort = (process.env.LUMA_MUSE_CDP_PORT || '').trim();
-    let cdpPort = explicitPort;
+    let cdpPort = cachedCdpPort || (process.env.LUMA_MUSE_CDP_PORT || '').trim();
     if (!cdpPort) {
       const raw = await readFile(join(profileDir, 'DevToolsActivePort'), 'utf8');
       cdpPort = raw.trim().split(/\r?\n/)[0].trim();
+      cachedCdpPort = cdpPort;
     }
     const ctxRes = await browser.send('Target.createBrowserContext');
     const contextId = ctxRes?.result?.browserContextId;
@@ -1150,6 +1836,14 @@ export function createMuseEngine(storageRoot) {
       await page.send('Network.enable');
       await page.send('Page.enable');
       await page.send('Runtime.enable');
+      const blocked = [...DEFAULT_BLOCKED_URLS, ...(overrides.blockedUrlPatterns || [])];
+      await page.send('Network.setBlockedURLs', { urls: blocked }).catch(() => {});
+      await page.send('Page.addScriptToEvaluateOnNewDocument', { source: MUSE_PAGE_INIT_JS }).catch(() => {});
+      page.onEvent(ev => {
+        if (ev.method === 'Page.javascriptDialogOpening') {
+          void page.send('Page.handleJavaScriptDialog', { accept: false }).catch(() => {});
+        }
+      });
       if (turnDownloadDir) {
         await mkdir(turnDownloadDir, { recursive: true, mode: 0o700 });
         await page.send('Browser.setDownloadBehavior', {
@@ -1180,46 +1874,77 @@ export function createMuseEngine(storageRoot) {
     }
   }
 
-  async function applyCookies(page, cookies, expiries) {
+  async function applyCookies(page, accountOrCookies, expiries, cookieMeta, cookieEntries) {
+    const account = (accountOrCookies && typeof accountOrCookies === 'object' && accountOrCookies.cookies)
+      ? accountOrCookies
+      : { cookies: accountOrCookies, cookies_exp: expiries, cookie_meta: cookieMeta, cookie_entries: cookieEntries };
     await page.send('Network.clearBrowserCookies').catch(() => {});
-    const nowSec = Math.floor(Date.now() / 1000);
-    for (const [name, value] of Object.entries(cookies || {})) {
-      if (!value) continue;
-      const exp = Number(expiries?.[name]);
-      const expires = Number.isFinite(exp) && exp > nowSec + 3600 ? exp : nowSec + 7 * 86400;
-      for (const domain of ['.muse.ai', 'muse.ai']) {
-        await page.send('Network.setCookie', {
-          name,
-          value,
-          domain,
-          path: '/',
-          secure: true,
-          expires
-        }).catch(() => {});
-      }
+    for (const param of buildCdpCookiesForAccount(account)) {
+      await page.send('Network.setCookie', param).catch(() => {});
     }
   }
 
   async function readCookies(page) {
     try {
-      const msg = await page.send('Network.getCookies', { urls: ['https://muse.ai'] }, 15_000);
+      let snapshotKind = 'complete';
+      let msg = await page.send('Network.getAllCookies', {}, 15_000).catch(() => null);
+      if (!Array.isArray(msg?.result?.cookies)) {
+        snapshotKind = 'partial';
+        msg = await page.send('Network.getCookies', { urls: ['https://muse.ai'] }, 15_000).catch(() => null);
+      }
+      if (!Array.isArray(msg?.result?.cookies)) {
+        return { cookies: {}, expiries: {}, entries: [], snapshotKind: 'failed' };
+      }
       const cookies = {};
       const expiries = {};
-      for (const c of msg?.result?.cookies || []) {
-        if (!c?.name || !c?.value) continue;
-        cookies[c.name] = c.value;
-        if (Number.isFinite(c.expires) && c.expires > 0) expiries[c.name] = Math.floor(c.expires);
+      const entries = [];
+      const rankMap = new Map();
+      const score = (dom, path) => {
+        const bare = String(dom || '').replace(/^\.+/, '').toLowerCase();
+        const dScore = bare === 'muse.ai' || bare.endsWith('.muse.ai') ? 2 : 0;
+        const pScore = path === '/' ? 1 : 0;
+        return dScore * 10 + pScore;
+      };
+      for (const c of msg.result.cookies) {
+        if (!c?.name || !c?.value || !c?.domain || !isMuseAllowedCookieDomain(c.domain)) continue;
+        const path = typeof c.path === 'string' && c.path.startsWith('/') ? c.path : '/';
+        const exp = Number.isFinite(c.expires) && c.expires > 0 ? Math.floor(c.expires) : null;
+        const hostOnly = !String(c.domain).startsWith('.');
+        const sameSite = typeof c.sameSite === 'string' && /^(?:Lax|Strict|None)$/i.test(c.sameSite)
+          ? c.sameSite[0].toUpperCase() + c.sameSite.slice(1).toLowerCase()
+          : undefined;
+        entries.push({
+          name: c.name,
+          value: c.value,
+          domain: c.domain,
+          path,
+          secure: Boolean(c.secure),
+          httpOnly: Boolean(c.httpOnly),
+          hostOnly,
+          ...(sameSite ? { sameSite } : {}),
+          ...(exp !== null ? { expires: exp } : {})
+        });
+        const r = score(c.domain, path);
+        if (r > (rankMap.get(c.name) ?? -1)) {
+          rankMap.set(c.name, r);
+          cookies[c.name] = c.value;
+          if (exp !== null) expiries[c.name] = exp;
+          else delete expiries[c.name];
+        }
       }
-      return { cookies, expiries };
+      return { cookies, expiries, entries, snapshotKind };
     } catch {
-      return { cookies: {}, expiries: {} };
+      return { cookies: {}, expiries: {}, entries: [], snapshotKind: 'failed' };
     }
   }
 
-  async function waitWsReady(page, timeoutMs = 20_000) {
+  async function waitWsReady(page, timeoutMs = 20_000, signal) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
+      if (signal?.aborted) throw new MuseCancelledError();
       const st = await page.js(`(function(){
+        if (window.__lumaAuthInvalid) return 'auth-invalid';
+        if (/^\\/(?:login|signin|sign-in|auth\\/login|passport)\\b/i.test(location.pathname || '')) return 'login-url';
         if (document.readyState !== 'complete') return 'loading';
         if (!document.querySelector('textarea')) return 'no-ta';
         var h = document.querySelector('[data-hatch-shell-hydration-state]');
@@ -1230,8 +1955,12 @@ export function createMuseEngine(storageRoot) {
         return 'ready';
       })()`).catch(() => 'err');
       if (st === 'ready') return;
+      if (st === 'auth-invalid' || st === 'login-url') {
+        throw new MuseAuthError('会话已被 muse.ai 登出或需要验证，请重新导入 Cookie。');
+      }
       await delay(150);
     }
+    if (signal?.aborted) throw new MuseCancelledError();
     const body = await page.js("document.body ? document.body.innerText.slice(0, 1200) : ''").catch(() => '');
     const lower = String(body || '').toLowerCase();
     if (/log in|sign in|create an account|登录|use another account/.test(lower)) {
@@ -1274,6 +2003,71 @@ export function createMuseEngine(storageRoot) {
     throw threadDeletionError(code);
   }
 
+  async function readQuotaFromTurbopack(page, timeoutMs = 5000) {
+    try {
+      const raw = await page.js(`(async () => {
+        try {
+          var tpGlobal = globalThis.TURBOPACK;
+          if (!tpGlobal) return null;
+          if (!window.__lumaMuseTp && typeof tpGlobal.push === 'function') {
+            try {
+              tpGlobal.push(['__luma_init__', 999999991, function(ctx){ window.__lumaMuseTp = ctx; }]);
+              tpGlobal.push(['__luma_run__', { otherChunks: [], runtimeModuleIds: [999999991] }]);
+            } catch (e) {}
+          }
+          var tp = window.__lumaMuseTp;
+          if (tp && window.__lumaMusePreloadModId && typeof tp.A === 'function') {
+            await tp.A(window.__lumaMusePreloadModId).catch(function(){});
+          }
+          if (tp && window.__lumaMuseSubModId !== undefined && typeof tp.i === 'function') {
+            var fn = tp.i(window.__lumaMuseSubModId);
+            if (typeof fn === 'function') {
+              return await fn({ includeAgreement: true });
+            }
+          }
+          var aid = window.__lumaMuseSubActionId || '40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63';
+          if (tp && tp.c && typeof tp.c.values === 'function') {
+            for (var mod of tp.c.values()) {
+              var callServer = mod && mod.exports && mod.exports.callServer;
+              if (typeof callServer === 'function') {
+                return await callServer(aid, [{ includeAgreement: true }]);
+              }
+            }
+          }
+          return null;
+        } catch (e) {
+          return null;
+        }
+      })()`, { awaitPromise: true, timeoutMs }).catch(() => null);
+      if (!raw || typeof raw !== 'object') return null;
+      const mapped = mapMuseSubscriptionObject(raw, Math.floor(Date.now() / 1000));
+      return mapped ? { ...mapped, source: 'turbopack' } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function readDetectedNameFromPage(page) {
+    try {
+      const name = await page.js(`(() => {
+        var bad = /^(?:settings?|new|menu|close|more|help|language|设置|設定|新建|新对话|菜单|关闭|更多|语言|語言|发送|send)$/i;
+        var btns = Array.from(document.querySelectorAll('[role="button"][aria-label], button[aria-label]'));
+        for (var i = 0; i < btns.length; i++) {
+          var b = btns[i];
+          var r = b.getBoundingClientRect();
+          if (!r.width || r.top > 120) continue;
+          var label = (b.getAttribute('aria-label') || '').trim();
+          if (!label || label.length > 48 || bad.test(label)) continue;
+          if (b.querySelector('img,video,canvas') || r.left > window.innerWidth * 0.6) return label;
+        }
+        return null;
+      })()`, { timeoutMs: 2000 }).catch(() => null);
+      return typeof name === 'string' && name.trim() ? name.trim().slice(0, 60) : null;
+    } catch {
+      return null;
+    }
+  }
+
   async function readQuotaFromPage(page) {
     await waitAndClick(page, QUOTA_SETTINGS_JS, '找不到设置入口（Settings／設定／设置）');
     await waitAndClick(page, QUOTA_MENU_JS, '设置菜单未出现可识别的设置项');
@@ -1286,14 +2080,14 @@ export function createMuseEngine(storageRoot) {
       if (parsed.found) {
         if (parsed.weeklyReset !== null || parsed.extraUsedPct !== null) {
           const { found: _found, ...rest } = parsed;
-          return { ...rest, checkedAt: Math.floor(Date.now() / 1000) };
+          return { ...rest, source: 'page', checkedAt: Math.floor(Date.now() / 1000) };
         }
         if (!firstFound) {
           firstFound = parsed;
           firstFoundAt = Date.now();
         } else if (Date.now() - firstFoundAt >= 600) {
           const { found: _found, ...rest } = parsed;
-          return { ...rest, checkedAt: Math.floor(Date.now() / 1000) };
+          return { ...rest, source: 'page', checkedAt: Math.floor(Date.now() / 1000) };
         }
         await delay(300);
         continue;
@@ -1302,7 +2096,7 @@ export function createMuseEngine(storageRoot) {
     }
     if (firstFound) {
       const { found: _found, ...rest } = firstFound;
-      return { ...rest, checkedAt: Math.floor(Date.now() / 1000) };
+      return { ...rest, source: 'page', checkedAt: Math.floor(Date.now() / 1000) };
     }
     throw new MuseGenerationError('额度面板未读到有效用量；旧缓存未覆盖');
   }
@@ -1311,9 +2105,10 @@ export function createMuseEngine(storageRoot) {
     async deleteThread({ account, threadUrl }) {
       const target = museSideThreadUrl(threadUrl);
       if (!target) throw threadDeletionError('invalid_target');
-      const { browser, contextId, page } = await openIsolatedPage();
+      const overrides = await loadAdapterOverrides();
+      const { browser, contextId, page } = await openIsolatedPage(null, overrides);
       try {
-        await applyCookies(page, account.cookies, account.cookies_exp);
+        await applyCookies(page, account);
         const navigation = await page.send('Page.navigate', { url: target.href }, 15_000);
         if (navigation.result?.errorText) throw new MuseGatewayError('Muse 官网会话页无法打开。');
         await waitWsReady(page, 25_000);
@@ -1338,48 +2133,59 @@ export function createMuseEngine(storageRoot) {
       }
     },
     async testAccount({ account }) {
-      const turnDownloadDir = join(downloadsDir, `test-${randomUUID()}`);
-      const { browser, contextId, page } = await openIsolatedPage(turnDownloadDir);
+      const overrides = await loadAdapterOverrides();
+      const { browser, contextId, page } = await openIsolatedPage(null, overrides);
       try {
-        await applyCookies(page, account.cookies, account.cookies_exp);
+        await applyCookies(page, account);
         await page.send('Page.navigate', { url: 'https://muse.ai/thread/new' });
         await waitWsReady(page, 25_000);
-        let quota = null;
+        const detectedName = await readDetectedNameFromPage(page);
+        let quota = await readQuotaFromTurbopack(page);
         let quotaError = null;
-        try {
-          quota = await readQuotaFromPage(page);
-        } catch (err) {
-          quotaError = err.message || String(err);
+        if (!quota) {
+          try {
+            quota = await readQuotaFromPage(page);
+          } catch (err) {
+            quotaError = err.message || String(err);
+          }
         }
-        const { cookies, expiries } = await readCookies(page);
+        const { cookies, expiries, entries, snapshotKind } = await readCookies(page);
         return {
           ok: true,
           note: quota
             ? `浏览器进入对话输入框正常（周额度已用 ${quota.weeklyUsedPct}%）`
             : '浏览器进入对话输入框正常',
+          detectedName,
           quota,
           quotaError,
           rotatedCookies: cookies,
-          rotatedExpiries: expiries
+          rotatedExpiries: expiries,
+          rotatedEntries: entries,
+          rotatedCookiesSnapshotKind: snapshotKind
         };
       } finally {
         await closeIsolatedPage(browser, contextId, page);
-        await rm(turnDownloadDir, { recursive: true, force: true });
       }
     },
     async checkQuota({ account }) {
-      const turnDownloadDir = join(downloadsDir, `quota-${randomUUID()}`);
-      const { browser, contextId, page } = await openIsolatedPage(turnDownloadDir);
+      const overrides = await loadAdapterOverrides();
+      const { browser, contextId, page } = await openIsolatedPage(null, overrides);
       try {
-        await applyCookies(page, account.cookies, account.cookies_exp);
+        await applyCookies(page, account);
         await page.send('Page.navigate', { url: 'https://muse.ai/thread/new' });
         await waitWsReady(page, 25_000);
-        const quota = await readQuotaFromPage(page);
-        const { cookies, expiries } = await readCookies(page);
-        return { ok: true, quota, rotatedCookies: cookies, rotatedExpiries: expiries };
+        const quota = (await readQuotaFromTurbopack(page)) || (await readQuotaFromPage(page));
+        const { cookies, expiries, entries, snapshotKind } = await readCookies(page);
+        return {
+          ok: true,
+          quota,
+          rotatedCookies: cookies,
+          rotatedExpiries: expiries,
+          rotatedEntries: entries,
+          rotatedCookiesSnapshotKind: snapshotKind
+        };
       } finally {
         await closeIsolatedPage(browser, contextId, page);
-        await rm(turnDownloadDir, { recursive: true, force: true });
       }
     },
     async runTurn({
@@ -1391,19 +2197,21 @@ export function createMuseEngine(storageRoot) {
       prompt,
       attachments = [],
       timeoutMs = 480_000,
+      autoApproveSafeTools = false,
       signal,
       onProgress
     }) {
       const turnKey = randomUUID();
       const turnDownloadDir = join(downloadsDir, turnKey);
       const refsDir = join(profileDir, `refs-${turnKey}`);
-      const { browser, contextId, page } = await openIsolatedPage(turnDownloadDir);
+      const overrides = await loadAdapterOverrides();
+      const { browser, contextId, page } = await openIsolatedPage(turnDownloadDir, overrides);
       let promptSent = false;
 
       try {
-        await applyCookies(page, account.cookies, account.cookies_exp);
+        await applyCookies(page, account);
         await page.send('Page.navigate', { url: threadUrl || 'https://muse.ai/thread/new' });
-        await waitWsReady(page, 30_000);
+        await waitWsReady(page, 30_000, signal);
 
         if (!threadUrl) {
           const preBody = await page.js("document.body ? (document.body.innerText || '') : ''").catch(() => '');
@@ -1417,6 +2225,7 @@ export function createMuseEngine(storageRoot) {
           let lastSnap = '';
           let stableCount = 0;
           while (Date.now() < hydrateDeadline) {
+            if (signal?.aborted) throw new MuseCancelledError();
             await page.js(SCROLL_BOTTOM_JS).catch(() => {});
             const snapRaw = await page.js(`(function(){
               var scope = document.querySelector('main,[class*="chat-scroll"],[class*="hatch-chat-scroll"]') || document.body;
@@ -1443,6 +2252,7 @@ export function createMuseEngine(storageRoot) {
           }
         }
 
+        if (signal?.aborted) throw new MuseCancelledError();
         await page.js(SCROLL_BOTTOM_JS).catch(() => {});
         const baseline = JSON.parse((await page.js(MARK_BASELINE_JS).catch(() => '{}')) || '{}');
         const baselineSrcs = new Set(Array.isArray(baseline.baselineSrcs) ? baseline.baselineSrcs : []);
@@ -1470,8 +2280,10 @@ export function createMuseEngine(storageRoot) {
         }
         let sent = 'no-button';
         const sendDeadline = Date.now() + 4000;
+        const sendExpr = `${CLICK_SEND_JS}(${JSON.stringify(overrides.sendButtonSelectors || [])})`;
         while (Date.now() < sendDeadline) {
-          sent = await page.js(CLICK_SEND_JS).catch(() => 'error');
+          if (signal?.aborted) throw new MuseCancelledError();
+          sent = await page.js(sendExpr).catch(() => 'error');
           if (sent === 'clicked') break;
           await delay(100);
         }
@@ -1479,8 +2291,19 @@ export function createMuseEngine(storageRoot) {
         promptSent = true;
         onProgress?.({ stage: 'streaming' });
 
+        const transientWords = overrides.transientStatusWords?.length ? overrides.transientStatusWords : MUSE_TRANSIENT_STATUS_WORDS;
         const { capturedThreadUrl, lastText, finalAtts, totalBubbles } = await waitForMuseReply(page, {
-          threadUrl, baselineSrcs, baseUserCount, baseAgentCount, timeoutMs, signal, onProgress
+          threadUrl,
+          baselineSrcs,
+          baseUserCount,
+          baseAgentCount,
+          timeoutMs,
+          signal,
+          onProgress,
+          autoApproveSafeTools,
+          transientStatusWords: transientWords,
+          extraStopSelectors: overrides.stopButtonSelectors || [],
+          extraDangerKeywords: overrides.extraDangerKeywords || []
         });
 
         onProgress?.({ stage: 'downloading', text: lastText });
@@ -1488,15 +2311,19 @@ export function createMuseEngine(storageRoot) {
           uploadHashes, knownHashSet, signal
         });
 
-        const { cookies, expiries } = await readCookies(page);
+        const quota = await readQuotaFromTurbopack(page, 2000).catch(() => null);
+        const { cookies, expiries, entries, snapshotKind } = await readCookies(page);
         return {
           threadUrl: capturedThreadUrl,
           text: lastText,
           museBubbleCount: totalBubbles,
           missing,
           media,
+          quota,
           rotatedCookies: cookies,
           rotatedExpiries: expiries,
+          rotatedEntries: entries,
+          rotatedCookiesSnapshotKind: snapshotKind,
           downloadDir: turnDownloadDir
         };
       } catch (err) {
@@ -1528,6 +2355,7 @@ export function createMuseEngine(storageRoot) {
         }
         browser.close();
         browserCdp = null;
+        cachedCdpPort = '';
       }
       if (spawnedProc && spawnedProc.exitCode === null) {
         spawnedProc.kill('SIGTERM');
@@ -1856,9 +2684,13 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
         })(${JSON.stringify(selectedSrc)}, ${JSON.stringify(att.previewVideo ? selectedSrc : att.src || selectedSrc)})`);
       });
       if (!downloadedPath) return null;
-      const bytes = await readFile(downloadedPath);
-      const sha256 = createHash('sha256').update(bytes).digest('hex');
-      const head = bytes.subarray(0, 512);
+      const hash = createHash('sha256');
+      let head = Buffer.alloc(0);
+      for await (const chunk of createReadStream(downloadedPath, { signal })) {
+        if (head.length < 512) head = Buffer.concat([head, chunk.subarray(0, 512 - head.length)]);
+        hash.update(chunk);
+      }
+      const sha256 = hash.digest('hex');
       const sniffed = sniffAttachmentMime(head, downloadedPath);
       if (!sniffed?.startsWith(isVideo ? 'video/' : 'image/')) return null;
       let duration = null;

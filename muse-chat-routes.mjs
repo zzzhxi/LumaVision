@@ -88,7 +88,13 @@ export async function serveMuseChat(req, res, {
       }
       if (req.method === 'PUT') {
         const input = await readJson(req, 4096);
-        const saved = await writeAsAdmin(() => museChat.saveConfig(input));
+        const body = input && typeof input === 'object' && !Array.isArray(input) ? {
+          ...(Object.hasOwn(input, 'enabled') ? { enabled: input.enabled } : {}),
+          ...(Object.hasOwn(input, 'turnTimeoutSec') ? { turnTimeoutSec: input.turnTimeoutSec } : {}),
+          ...(Object.hasOwn(input, 'memoryIsolationGuard') ? { memoryIsolationGuard: input.memoryIsolationGuard } : {}),
+          ...(Object.hasOwn(input, 'autoApproveSafeTools') ? { autoApproveSafeTools: input.autoApproveSafeTools } : {})
+        } : input;
+        const saved = await writeAsAdmin(() => museChat.saveConfig(body));
         sendJson(res, 200, { config: saved });
         return;
       }
