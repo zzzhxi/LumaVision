@@ -2099,6 +2099,73 @@ test('waitForMuseReply enforces auth invalidation, tool approval safety, incompl
   assert.equal(abortPage.calls.stopped, true);
 });
 
+test('Muse UI preserves message DOM across polls, supports creator P1 controls and responsive viewports', {
+  timeout: 25_000,
+  skip: skipBrowser
+}, async t => {
+  const env = await setup(t, {
+    async runTurn({ prompt }) {
+      return { text: `Reply: ${prompt}`, media: [] };
+    }
+  });
+  await env.app.museChat.saveConfig({ enabled: true, memoryIsolationGuard: false, autoApproveSafeTools: false });
+  await env.app.museChat.accounts.importAccounts({ mode: 'batch', batchText: 'UI | hatch_sess=ui-sess' });
+  const first = await env.app.museChat.createThread(env.users.member, { title: 'Alpha Story' });
+  const second = await env.app.museChat.createThread(env.users.member, { title: 'Beta Video' });
+
+  await env.http(`/api/muse-chat/threads/${first.id}/messages`, {
+    actor: 'member', method: 'POST', body: { text: 'Initial message' }
+  });
+  await waitTurnIdle(env, first.id, 'member');
+
+  await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
+    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat/${first.id}` });
+    await until(() => page.js('document.querySelectorAll(".mc-msg").length >= 2 && !!document.querySelector("[data-mc-input]")').catch(() => false),
+      'initial thread messages did not render');
+
+    // Mark the completed assistant .mc-msg DOM node so we can assert incremental DOM reuse preserves its identity across new turns
+    await page.js('window.__keptMsgNode = document.querySelectorAll(".mc-msg")[1]; window.__keptMsgNode.__keepTag = "yes";');
+    await page.js('{ const ta = document.querySelector("[data-mc-input]"); ta.value = "Second check"; ta.dispatchEvent(new Event("input", { bubbles: true })); document.querySelector("[data-mc-send]").click(); }');
+    await until(() => page.js('document.querySelector(".mc-messages")?.innerText.includes("Reply: Second check")').catch(() => false),
+      'second reply did not render');
+    const keptAlive = await page.js('document.querySelectorAll(".mc-msg")[1] === window.__keptMsgNode && window.__keptMsgNode.__keepTag === "yes"');
+    assert.equal(keptAlive, true);
+
+    // Sidebar thread search filter
+    await page.js('{ const s = document.querySelector("[data-mc-thread-search]"); s.value = "Beta"; s.dispatchEvent(new Event("input", { bubbles: true })); }');
+    await until(() => page.js('document.querySelectorAll("[data-mc-select]").length === 1 && document.querySelector("[data-mc-select]")?.innerText.includes("Beta Video")'),
+      'thread search filter failed');
+    await page.js('document.querySelector("[data-mc-thread-search-clear]").click()');
+    await until(() => page.js('document.querySelectorAll("[data-mc-select]").length === 2'), 'thread search clear failed');
+
+    // In-thread message search highlight
+    await page.js('{ document.querySelector("[data-mc-msg-search-toggle]").click(); const ms = document.querySelector("[data-mc-msg-search-input]"); ms.value = "Reply:"; ms.dispatchEvent(new Event("input", { bubbles: true })); }');
+    await until(() => page.js('document.querySelectorAll(".mc-msg.is-search-hit").length >= 1'), 'message search did not highlight matches');
+
+    // Slash menu opens on '/'
+    await page.js('{ const ta = document.querySelector("[data-mc-input]"); ta.value = "/"; ta.dispatchEvent(new Event("input", { bubbles: true })); }');
+    await until(() => page.js('!document.querySelector("[data-mc-slash-menu]").hidden && document.querySelectorAll(".mc-slash-opt").length >= 1'),
+      'slash menu did not open');
+    await page.js('document.querySelector(".mc-slash-opt").click()');
+    const slashFilled = await page.js('document.querySelector("[data-mc-input]").value.length > 1');
+    assert.equal(slashFilled, true);
+
+    // Handoff creates a new thread with summary in composer
+    await page.js('document.querySelector("[data-mc-handoff]").click()');
+    await until(() => page.js(`location.hash.startsWith("#muse-chat/mchat-") && location.hash !== ${JSON.stringify('#muse-chat/' + first.id)} && document.querySelector("[data-mc-input]").value.length > 0`),
+      'handoff did not switch to new thread with context');
+
+    // Desktop & narrow mobile viewport overflow check
+    const desktopOk = await page.js('document.documentElement.scrollWidth <= window.innerWidth + 2');
+    assert.equal(desktopOk, true);
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await page.js('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
+    const mobileOk = await page.js('document.documentElement.scrollWidth <= window.innerWidth + 2');
+    assert.equal(mobileOk, true);
+  });
+});
+
+
 test('P0-01 CDP cookies preserve <1h expiry & session semantics, P0-02 masks email labels, and P0-04 rejects non-boolean config', async t => {
   const { buildCdpCookiesForAccount } = await import('../muse-engine.mjs');
   const nowSec = 1_800_000_000;
@@ -2352,6 +2419,100 @@ test('P0-04, P1-04, P1-06: real Chromium DOM checks for approval safety, fetch a
   });
 });
 
+test('P0-03, P1-07, P1-08, P2-01: browser UI isolation across accounts, single-turn card, handoff race & slash menu keyboard', {
+  timeout: 25_000,
+  skip: skipBrowser
+}, async t => {
+  const seenPrompts = [];
+  const env = await setup(t, {
+    async runTurn({ prompt }) {
+      seenPrompts.push(prompt);
+      return { text: `Echo: ${prompt}`, media: [] };
+    }
+  });
+  await env.app.museChat.saveConfig({ enabled: true, memoryIsolationGuard: false, autoApproveSafeTools: false });
+  await env.app.museChat.accounts.importAccounts({ mode: 'batch', batchText: 'UI2 | hatch_sess=ui2-sess' });
+  const tA = await env.app.museChat.createThread(env.users.member, { title: 'Thread A' });
+  const tB = await env.app.museChat.createThread(env.users.member, { title: 'Thread B' });
+  await env.http(`/api/muse-chat/threads/${tA.id}/messages`, {
+    actor: 'member', method: 'POST', body: { text: 'Context from A' }
+  });
+  await waitTurnIdle(env, tA.id, 'member');
+
+  await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
+    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat/${tA.id}` });
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-open-cards]"))').catch(() => false), 'UI did not mount');
+
+    // P0-03 & P1-07: User A creates private card and attaches it for 1 turn only
+    await page.js('document.querySelector("[data-mc-open-cards]").click()');
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-cc-form]"))'), 'card modal did not open');
+    await page.js('{ const f = document.querySelector("[data-mc-cc-form]"); f.elements.title.value = "Member Secret Card"; f.elements.content.value = "Secret lore XYZ"; f.requestSubmit(); }');
+    await until(() => page.js('document.body.innerText.includes("Member Secret Card")'), 'new card did not render');
+    await page.js('Array.from(document.querySelectorAll("[data-mc-cc-attach]")).at(-1).click(); document.querySelector("[data-mc-sub-close]").click();');
+
+    // Turn 1 includes card prefix; Turn 2 must NOT reuse attached card
+    await page.js('{ const ta = document.querySelector("[data-mc-input]"); ta.value = "Turn one"; ta.dispatchEvent(new Event("input", { bubbles: true })); document.querySelector("[data-mc-send]").click(); }');
+    await until(() => page.js('document.querySelector(".mc-messages")?.innerText.includes("Turn one") && !document.querySelector("[data-mc-send]").disabled'), 'turn 1 failed');
+    assert.match(seenPrompts.at(-1), /\[创作记忆卡\][\s\S]*Secret lore XYZ[\s\S]*Turn one/);
+
+    await page.js('{ const ta = document.querySelector("[data-mc-input]"); ta.value = "Turn two"; ta.dispatchEvent(new Event("input", { bubbles: true })); document.querySelector("[data-mc-send]").click(); }');
+    await until(() => page.js('document.querySelector(".mc-messages")?.innerText.includes("Turn two") && !document.querySelector("[data-mc-send]").disabled'), 'turn 2 failed');
+    assert.equal(seenPrompts.at(-1), 'Turn two');
+
+    // P1-08: Delayed handoff on Thread A must not overwrite draft typed after switching to Thread B
+    await page.js(`(() => {
+      window.__origFetch = window.fetch;
+      window.fetch = async (url, opts) => {
+        if (String(url).includes('/api/muse-chat/threads') && opts?.method === 'POST' && !String(url).includes('/messages')) {
+          await new Promise(resolve => { window.__releaseHandoff = resolve; });
+        }
+        return window.__origFetch(url, opts);
+      };
+      document.querySelector('[data-mc-handoff]').click();
+    })()`);
+    await until(() => page.js('typeof window.__releaseHandoff === "function"'), 'handoff request did not start');
+    await page.js(`document.querySelector(${JSON.stringify('[data-mc-select="' + tB.id + '"]')}).click()`);
+    await until(() => page.js(`location.hash === ${JSON.stringify('#muse-chat/' + tB.id)}`), 'did not switch to Thread B');
+    await page.js('{ const ta = document.querySelector("[data-mc-input]"); ta.value = "Draft on B"; ta.dispatchEvent(new Event("input", { bubbles: true })); }');
+    await page.js('window.fetch = window.__origFetch; window.__releaseHandoff();');
+    await delay(120);
+    assert.equal(await page.js('location.hash'), `#muse-chat/${tB.id}`);
+    assert.equal(await page.js('document.querySelector("[data-mc-input]").value'), 'Draft on B');
+
+    // P2-01: Narrow viewport 390x844 aria-controls, scroll-into-view & slash close on quick pill click
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    assert.equal(await page.js('document.querySelector("[data-mc-input]").getAttribute("aria-controls")'), 'mc-slash-listbox');
+    await page.js('{ const ta = document.querySelector("[data-mc-input]"); ta.value = "/"; ta.dispatchEvent(new Event("input", { bubbles: true })); ta.focus(); }');
+    await until(() => page.js('!document.querySelector("[data-mc-slash-menu]").hidden && document.querySelectorAll(".mc-slash-opt").length > 2'), 'slash menu did not show');
+    for (let i = 0; i < 6; i++) {
+      await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 });
+    }
+    const activeInView = await page.js(`(() => {
+      const m = document.querySelector('[data-mc-slash-menu]').getBoundingClientRect();
+      const a = document.querySelector('.mc-slash-opt.is-active').getBoundingClientRect();
+      return a.bottom <= m.bottom + 2 && a.top >= m.top - 2;
+    })()`);
+    assert.equal(activeInView, true);
+
+    await page.js('document.querySelector(".mc-quick-pill[data-mc-quick-id]").click()');
+    assert.equal(await page.js('document.querySelector("[data-mc-slash-menu]").hidden'), true);
+
+    // P0-03: Switch cookie in same browser to User B ('other') via about:blank reset and verify Member Secret Card is invisible
+    await page.send('Page.navigate', { url: 'about:blank' });
+    await until(() => page.js('location.href === "about:blank"').catch(() => false), 'about:blank transition failed');
+    const otherCookieVal = env.cookies.other.slice(env.cookies.other.indexOf('=') + 1);
+    const cookieName = env.cookies.other.slice(0, env.cookies.other.indexOf('='));
+    await page.send('Network.setCookie', { name: cookieName, value: otherCookieVal, url: env.base(), httpOnly: true });
+    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-open-cards]"))').catch(() => false), 'User B UI did not load');
+    await page.js('document.querySelector("[data-mc-open-cards]").click()');
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-cc-form]"))'), 'User B card modal did not open');
+    const seesSecret = await page.js('document.body.innerText.includes("Member Secret Card")');
+    assert.equal(seesSecret, false);
+  });
+});
+
+
 test('recheck P0-02 cancelTurn masks historical email labels & P1-03 retains full cookie attributes across HTTP->browser fallback and restart', async t => {
   // 1. P0-02: cancelTurn must mask email in historical thread
   let releaseTurn;
@@ -2517,6 +2678,148 @@ test('recheck P0-04, P1-05, P1-06: Chromium DOM prose vs tool identity, bare All
   });
 });
 
+test('recheck P0-03, P1-07, P1-08, NEW-01, NEW-02: UI storage failures, exclusive legacy claim, first-send 429, in-thread handoff edit & admin query race', {
+  timeout: 30_000,
+  skip: skipBrowser
+}, async t => {
+  const env = await setup(t, { async runTurn({ prompt }) { return { text: `Echo: ${prompt}`, media: [] }; } });
+  await env.app.museChat.saveConfig({ enabled: true, memoryIsolationGuard: false, autoApproveSafeTools: false });
+  await env.app.museChat.accounts.importAccounts({ mode: 'batch', batchText: 'UI3 | hatch_sess=ui3-sess' });
+
+  // Member Chromium tests: NEW-02, P0-03, P1-07, P1-08
+  await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
+    // Seed unscoped legacy card BEFORE mounting #muse-chat
+    await page.send('Page.navigate', { url: `${env.base()}/` });
+    await page.js(`localStorage.setItem('luma:muse-chat:context-cards', JSON.stringify([{ id: 'cc-old', slug: 'old', category: 'custom', title: 'LegacySharedCard', content: 'Legacy secret' }]))`);
+    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-open-cards]"))').catch(() => false), 'UI did not mount');
+
+    // NEW-02 + P0-03 retry on localStorage QuotaExceededError
+    await page.js('document.querySelector("[data-mc-open-cards]").click()');
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-cc-form]"))'), 'card modal missing');
+    await page.js(`(() => {
+      window.__origSetItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function() { throw new DOMException('full', 'QuotaExceededError'); };
+      const f = document.querySelector('[data-mc-cc-form]');
+      f.elements.title.value = 'RetryCard';
+      f.elements.content.value = 'RetryContent';
+      f.requestSubmit();
+    })()`);
+    await delay(50);
+    assert.equal(await page.js('document.body.innerText.includes("RetryCard")'), false);
+    assert.equal(await page.js('document.querySelector("[data-mc-cc-form]").elements.title.value'), 'RetryCard');
+
+    // Failing legacy import must leave legacy box available for retry
+    await page.js('document.querySelector("[data-mc-legacy-import]").click()');
+    assert.equal(await page.js('Boolean(document.querySelector("[data-mc-legacy-box]"))'), true);
+
+    // Restore storage, retry submit + legacy import -> succeeds & wipes legacy key
+    await page.js('Storage.prototype.setItem = window.__origSetItem; document.querySelector("[data-mc-cc-form]").requestSubmit(); document.querySelector("[data-mc-legacy-import]").click();');
+    await until(() => page.js('document.body.innerText.includes("RetryCard") && document.body.innerText.includes("LegacySharedCard") && !document.querySelector("[data-mc-legacy-box]")'),
+      'retry persistence failed');
+    assert.equal(await page.js('localStorage.getItem("luma:muse-chat:context-cards")'), null);
+
+    // P1-07: Attach card with no active thread -> first POST /messages returns 429 -> card stays attached!
+    await page.js(`(() => {
+      Array.from(document.querySelectorAll('[data-mc-cc-attach]')).at(-1).click();
+      document.querySelector('[data-mc-sub-close]').click();
+      window.__origFetch = window.fetch;
+      window.fetch = async (url, opts) => {
+        if (String(url).includes('/messages') && opts?.method === 'POST') {
+          return new Response(JSON.stringify({ message: 'rate limit' }), { status: 429, headers: { 'content-type': 'application/json' } });
+        }
+        return window.__origFetch(url, opts);
+      };
+      const ta = document.querySelector('[data-mc-input]');
+      ta.value = 'First failed turn';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('[data-mc-send]').click();
+    })()`);
+    await until(() => page.js('!document.querySelector("[data-mc-send]").disabled && location.hash.startsWith("#muse-chat/mchat-")'), '429 failure did not settle');
+    assert.equal(await page.js('document.querySelectorAll(".mc-attached-cards .mc-card-chip").length'), 1);
+
+    // Restore fetch, send actual turn so handoff button appears
+    await page.js('window.fetch = window.__origFetch; document.querySelector("[data-mc-send]").click();');
+    await until(() => page.js('document.querySelector(".mc-messages")?.innerText.includes("First failed turn") && Boolean(document.querySelector("[data-mc-handoff]"))'), 'turn did not finish');
+    const aHash = await page.js('location.hash');
+
+    // P1-08: Trigger handoff then edit inside Thread A while delayed -> must stay on Thread A with draft intact!
+    await page.js(`(() => {
+      window.fetch = async (url, opts) => {
+        if (String(url).endsWith('/api/muse-chat/threads') && opts?.method === 'POST') {
+          await new Promise(resolve => { window.__relHandoff = resolve; });
+        }
+        return window.__origFetch(url, opts);
+      };
+      document.querySelector('[data-mc-handoff]').click();
+    })()`);
+    await until(() => page.js('typeof window.__relHandoff === "function"'), 'handoff not started');
+    await page.js('{ const ta = document.querySelector("[data-mc-input]"); ta.value = "Edited in A"; ta.dispatchEvent(new Event("input", { bubbles: true })); }');
+    await page.js('window.fetch = window.__origFetch; window.__relHandoff();');
+    await delay(120);
+    assert.equal(await page.js('location.hash'), aHash);
+    assert.equal(await page.js('document.querySelector("[data-mc-input]").value'), 'Edited in A');
+
+    // P0-03: Switch to User B ('other') -> cannot see or import LegacySharedCard
+    await page.send('Page.navigate', { url: 'about:blank' });
+    await until(() => page.js('location.href === "about:blank"').catch(() => false), 'about:blank failed');
+    const otherCookieVal = env.cookies.other.slice(env.cookies.other.indexOf('=') + 1);
+    const cookieName = env.cookies.other.slice(0, env.cookies.other.indexOf('='));
+    await page.send('Network.setCookie', { name: cookieName, value: otherCookieVal, url: env.base(), httpOnly: true });
+    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-open-cards]"))').catch(() => false), 'User B failed to mount');
+    await page.js('document.querySelector("[data-mc-open-cards]").click()');
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-cc-form]"))'), 'User B modal failed');
+    assert.equal(await page.js('document.body.innerText.includes("LegacySharedCard") || Boolean(document.querySelector("[data-mc-legacy-box]"))'), false);
+  });
+
+  // NEW-01: Admin stale out-of-order user quota lookup must never hijack Save target
+  const uidA = env.users.member.id;
+  const uidB = env.users.other.id;
+  await withBrowser(env.root, env.base(), env.cookies.admin, async (page, until) => {
+    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-admin-settings]"))').catch(() => false), 'admin view missing');
+    await page.js('document.querySelector("[data-mc-admin-settings]").click()');
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-user-quota-form]") && !document.querySelector("[data-mc-cfg-form] [type=submit]").disabled)'), 'settings dialog not ready');
+
+    await page.js(`(() => {
+      window.__savedTargets = [];
+      window.__origFetch = window.fetch;
+      window.fetch = async (url, opts) => {
+        const s = String(url);
+        if (s.includes(${JSON.stringify(uidA)}) && (!opts?.method || opts.method === 'GET')) {
+          await new Promise(resolve => { window.__relA = resolve; });
+        }
+        if (opts?.method === 'PUT' && s.includes('/api/admin/muse-chat/quota/')) {
+          window.__savedTargets.push(s);
+        }
+        return window.__origFetch(url, opts);
+      };
+      const f = document.querySelector('[data-mc-user-quota-form]');
+      f.elements.userId.value = ${JSON.stringify(uidA)};
+      document.querySelector('[data-mc-user-lookup]').click();
+    })()`);
+    await until(() => page.js('typeof window.__relA === "function"'), 'query A did not start');
+
+    await page.js(`(() => {
+      const f = document.querySelector('[data-mc-user-quota-form]');
+      f.elements.userId.value = ${JSON.stringify(uidB)};
+      f.elements.userId.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('[data-mc-user-lookup]').click();
+    })()`);
+    await until(() => page.js(`document.querySelector("[data-mc-user-quota-status]")?.innerText.includes("今日生图已用")`), 'query B did not populate');
+
+    // Release stale A response and save -> must keep B and PUT B!
+    await page.js('window.__relA();');
+    await delay(80);
+    assert.equal(await page.js('document.querySelector("[data-mc-user-quota-form]").elements.userId.value'), uidB);
+    await page.js('document.querySelector("[data-mc-user-quota-form]").elements.imageDaily.value = "99"; document.querySelector("[data-mc-user-quota-form]").requestSubmit();');
+    await until(() => page.js('window.__savedTargets.length === 1'), 'PUT quota did not fire');
+    assert.ok(await page.js(`window.__savedTargets[0].includes(${JSON.stringify(uidB)})`));
+    assert.ok(!(await page.js(`window.__savedTargets[0].includes(${JSON.stringify(uidA)})`)));
+  });
+});
+
 test('review-3 P0-04, P1-05, P1-06: inline code tag in prose, non-standard reject label & sibling replacement inside main', {
   timeout: 20_000,
   skip: skipBrowser
@@ -2577,6 +2880,153 @@ test('review-3 P0-04, P1-05, P1-06: inline code tag in prose, non-standard rejec
     assert.equal(stNotNow.pendingApproval?.detected, true);
     assert.equal(stNotNow.pendingApproval?.safeLowRisk, false);
     assert.equal(await page.js(`${APPROVE_SAFE_TOOL_JS}([])`), 'unknown');
+  });
+});
+
+test('review-3 P0-03, P1-08, NEW-01: failed legacy removeItem locks User B out & supports retry, file/card attachment cancels handoff hijack & admin user quota resets stale fields', {
+  timeout: 30_000,
+  skip: skipBrowser
+}, async t => {
+  const env = await setup(t, { async runTurn({ prompt }) { return { text: `Echo: ${prompt}`, media: [] }; } });
+  await env.app.museChat.saveConfig({ enabled: true, memoryIsolationGuard: false, autoApproveSafeTools: false });
+  await env.app.museChat.accounts.importAccounts({ mode: 'batch', batchText: 'UI4 | hatch_sess=ui4-sess' });
+
+  await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
+    await page.send('Page.navigate', { url: `${env.base()}/` });
+    await page.js(`localStorage.setItem('luma:muse-chat:context-cards', JSON.stringify([{ id: 'cc-r3', slug: 'r3', category: 'custom', title: 'R3SharedCard', content: 'R3 secret' }]))`);
+    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-open-cards]"))').catch(() => false), 'UI did not mount');
+
+    // P0-03: removeItem throws on User A's import -> User A sees retry box, User B is locked out!
+    await page.js('document.querySelector("[data-mc-open-cards]").click()');
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-legacy-import]"))'), 'legacy box missing');
+    await page.js(`(() => {
+      window.__origRemoveItem = Storage.prototype.removeItem;
+      Storage.prototype.removeItem = function(k) {
+        if (String(k).startsWith('luma:muse-chat:')) throw new DOMException('blocked', 'SecurityError');
+        return window.__origRemoveItem.call(this, k);
+      };
+      document.querySelector('[data-mc-legacy-import]').click();
+    })()`);
+    await until(() => page.js('document.body.innerText.includes("R3SharedCard") && Boolean(document.querySelector("[data-mc-legacy-clear]"))'), 'retry cleanup banner missing');
+
+    // User B logs in -> must NOT see legacy box or R3SharedCard!
+    await page.send('Page.navigate', { url: 'about:blank' });
+    await until(() => page.js('location.href === "about:blank"').catch(() => false), 'about:blank failed');
+    const bVal = env.cookies.other.slice(env.cookies.other.indexOf('=') + 1);
+    const bName = env.cookies.other.slice(0, env.cookies.other.indexOf('='));
+    await page.send('Network.setCookie', { name: bName, value: bVal, url: env.base(), httpOnly: true });
+    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-open-cards]"))').catch(() => false), 'User B mount failed');
+    await page.js('document.querySelector("[data-mc-open-cards]").click()');
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-cc-form]"))'), 'User B modal failed');
+    assert.equal(await page.js('document.body.innerText.includes("R3SharedCard") || Boolean(document.querySelector("[data-mc-legacy-box]"))'), false);
+
+    // Back to User A -> restore removeItem & complete retry cleanup -> key wiped & banner gone
+    await page.send('Page.navigate', { url: 'about:blank' });
+    await until(() => page.js('location.href === "about:blank"').catch(() => false), 'about:blank failed');
+    const aVal = env.cookies.member.slice(env.cookies.member.indexOf('=') + 1);
+    await page.send('Network.setCookie', { name: bName, value: aVal, url: env.base(), httpOnly: true });
+    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-open-cards]"))').catch(() => false), 'User A remount failed');
+    await page.js('document.querySelector("[data-mc-open-cards]").click()');
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-legacy-clear]"))'), 'User A retry banner missing');
+    await page.js('document.querySelector("[data-mc-legacy-clear]").click()');
+    await until(() => page.js('!document.querySelector("[data-mc-legacy-box]")'), 'retry cleanup did not dismiss box');
+    assert.equal(await page.js('localStorage.getItem("luma:muse-chat:context-cards")'), null);
+
+    // P1-08: Send turn to enable handoff, then attach pending file during delayed handoff -> stay on Thread A with file!
+    await page.js(`(() => {
+      document.querySelector('[data-mc-sub-close]').click();
+      const ta = document.querySelector('[data-mc-input]');
+      ta.value = 'Turn for P1-08';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('[data-mc-send]').click();
+    })()`);
+    await until(() => page.js('document.querySelector(".mc-messages")?.innerText.includes("Turn for P1-08") && Boolean(document.querySelector("[data-mc-handoff]"))'), 'turn did not finish');
+    const threadAHash = await page.js('location.hash');
+
+    await page.js(`(() => {
+      window.__origFetch = window.fetch;
+      window.fetch = async (url, opts) => {
+        if (String(url).endsWith('/api/muse-chat/threads') && opts?.method === 'POST') {
+          await new Promise(resolve => { window.__relHandoffFile = resolve; });
+        }
+        return window.__origFetch(url, opts);
+      };
+      document.querySelector('[data-mc-handoff]').click();
+    })()`);
+    await until(() => page.js('typeof window.__relHandoffFile === "function"'), 'handoff did not start');
+    await page.js(`(() => {
+      const inp = document.querySelector('[data-mc-file-input]');
+      const dt = new DataTransfer();
+      dt.items.add(new File(['hello'], 'ref.txt', { type: 'text/plain' }));
+      inp.files = dt.files;
+      inp.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await page.js('window.fetch = window.__origFetch; window.__relHandoffFile();');
+    await delay(120);
+    assert.equal(await page.js('location.hash'), threadAHash);
+    assert.equal(await page.js('document.querySelectorAll(".mc-pending-files .mc-pending-item").length'), 1);
+
+    // P1-08 second scenario: attach context card during delayed handoff -> stay on Thread A!
+    await page.js(`(() => {
+      window.fetch = async (url, opts) => {
+        if (String(url).endsWith('/api/muse-chat/threads') && opts?.method === 'POST') {
+          await new Promise(resolve => { window.__relHandoffCard = resolve; });
+        }
+        return window.__origFetch(url, opts);
+      };
+      document.querySelector('[data-mc-handoff]').click();
+    })()`);
+    await until(() => page.js('typeof window.__relHandoffCard === "function"'), 'card handoff did not start');
+    await page.js(`(() => {
+      document.querySelector('[data-mc-open-cards]').click();
+    })()`);
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-cc-attach]"))'), 'card attach missing');
+    await page.js('document.querySelector("[data-mc-cc-attach]").click(); document.querySelector("[data-mc-sub-close]").click();');
+    await page.js('window.fetch = window.__origFetch; window.__relHandoffCard();');
+    await delay(120);
+    assert.equal(await page.js('location.hash'), threadAHash);
+    assert.equal(await page.js('document.querySelectorAll(".mc-attached-cards .mc-card-chip").length'), 1);
+  });
+
+  // NEW-01: Load User B quota (37/11), type User A UUID without querying -> inputs cleared & Save/Reset disabled!
+  const uidA = env.users.member.id;
+  const uidB = env.users.other.id;
+  const putB = await env.http(`/api/admin/muse-chat/quota/${uidB}`, {
+    method: 'PUT',
+    body: { imageDaily: 37, videoDaily: 11 }
+  });
+  assert.equal(putB.status, 200);
+  await withBrowser(env.root, env.base(), env.cookies.admin, async (page, until) => {
+    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-admin-settings]"))').catch(() => false), 'admin view missing');
+    await page.js('document.querySelector("[data-mc-admin-settings]").click()');
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-user-quota-form]") && !document.querySelector("[data-mc-cfg-form] [type=submit]").disabled)'), 'settings not ready');
+
+    // Initially Save & Reset MUST be disabled
+    assert.equal(await page.js('document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled'), true);
+    assert.equal(await page.js('document.querySelector("[data-mc-user-reset]").disabled'), true);
+
+    await page.js(`(() => {
+      const f = document.querySelector('[data-mc-user-quota-form]');
+      f.elements.userId.value = ${JSON.stringify(uidB)};
+      f.elements.userId.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('[data-mc-user-lookup]').click();
+    })()`);
+    await until(() => page.js('document.querySelector("[data-mc-user-quota-form]").elements.imageDaily.value === "37" && !document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled'), 'User B quota did not load');
+
+    // Change userId to uidA without pressing 查询 -> inputs MUST clear and Save/Reset MUST disable!
+    await page.js(`(() => {
+      const f = document.querySelector('[data-mc-user-quota-form]');
+      f.elements.userId.value = ${JSON.stringify(uidA)};
+      f.elements.userId.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    assert.equal(await page.js('document.querySelector("[data-mc-user-quota-form]").elements.imageDaily.value'), '');
+    assert.equal(await page.js('document.querySelector("[data-mc-user-quota-form]").elements.videoDaily.value'), '');
+    assert.equal(await page.js('document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled'), true);
+    assert.equal(await page.js('document.querySelector("[data-mc-user-reset]").disabled'), true);
   });
 });
 
@@ -2727,6 +3177,211 @@ test('review-4 P0-04, P1-05 & P1-06: root tool attrs vs prose examples, approve-
     });
     assert.equal(await page.js('window.__clicks'), 1);
     assert.equal(autoRes.lastText, 'Stable reply.');
+  });
+});
+
+test('review-4 P1-03, P1-08 & NEW-03: busy import 409 during checkQuota, deleting attached vs unattached card during handoff & admin reset/save serialization', {
+  timeout: 35_000,
+  skip: skipBrowser
+}, async t => {
+  let relCheckQuota;
+  const env = await setup(t, {
+    async checkQuota() {
+      await new Promise(resolve => { relCheckQuota = resolve; });
+      return {
+        ok: true,
+        quota: { plan: 'Pro', weeklyUsedPct: 25 },
+        rotatedCookies: { hatch_sess: 'r4-sess' },
+        rotatedEntries: [{ name: 'hatch_sess', value: 'r4-sess', domain: 'muse.ai', path: '/', hostOnly: true }],
+        rotatedCookiesSnapshotKind: 'complete'
+      };
+    },
+    async runTurn({ prompt }) {
+      return { text: `Echo: ${prompt}`, media: [] };
+    }
+  });
+  await env.app.museChat.saveConfig({ enabled: true, memoryIsolationGuard: false, autoApproveSafeTools: false });
+  const imp = await env.app.museChat.accounts.importAccounts({ mode: 'batch', batchText: 'R4 | hatch_sess=r4-sess' });
+  const aid = imp.accounts[0].id;
+
+  // P1-03: Re-importing matching account while checkAccountQuota holds lease must return 409 account_busy!
+  const checkPromise = env.app.museChat.checkAccountQuota(aid);
+  for (let i = 0; i < 40 && !relCheckQuota; i++) await delay(10);
+  assert.ok(relCheckQuota, 'checkQuota did not enter driver');
+  const busyImport = await env.http('/api/admin/muse-chat/accounts', {
+    method: 'POST',
+    body: { mode: 'single', label: 'R4', cookieText: 'hatch_sess=r4-sess; new_item=1' }
+  });
+  assert.equal(busyImport.status, 409);
+  relCheckQuota();
+  const checkDone = await checkPromise;
+  assert.equal(checkDone.ok, true);
+
+  // P1-08: Deleting unattached card allows handoff; deleting attached card cancels handoff cleanly
+  await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
+    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-input]"))').catch(() => false), 'UI did not mount');
+
+    await page.js(`(() => {
+      const ta = document.querySelector('[data-mc-input]');
+      ta.value = 'Turn for P1-08 r4';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('[data-mc-send]').click();
+    })()`);
+    await until(() => page.js('document.querySelector(".mc-messages")?.innerText.includes("Turn for P1-08 r4") && Boolean(document.querySelector("[data-mc-handoff]"))'), 'turn did not finish');
+    const threadAHash = await page.js('location.hash');
+
+    // Attach 2 cards, leave 3rd unattached; delete unattached 3rd during delayed handoff -> handoff STILL completes!
+    await page.js('document.querySelector("[data-mc-open-cards]").click()');
+    await until(() => page.js('document.querySelectorAll("[data-mc-cc-attach]").length >= 3'), 'default cards missing');
+    await page.js(`(() => {
+      document.querySelectorAll('[data-mc-cc-attach]')[0].click();
+      document.querySelectorAll('[data-mc-cc-attach]')[1].click();
+      document.querySelector('[data-mc-sub-close]').click();
+      window.__origFetch = window.fetch;
+      window.fetch = async (url, opts) => {
+        if (String(url).endsWith('/api/muse-chat/threads') && opts?.method === 'POST') {
+          await new Promise(resolve => { window.__relH1 = resolve; });
+        }
+        return window.__origFetch(url, opts);
+      };
+      document.querySelector('[data-mc-handoff]').click();
+    })()`);
+    await until(() => page.js('typeof window.__relH1 === "function"'), 'first handoff did not start');
+    await page.js('document.querySelector("[data-mc-open-cards]").click()');
+    await until(() => page.js('document.querySelectorAll("[data-mc-cc-del]").length >= 3'), 'card del buttons missing');
+    await page.js('document.querySelectorAll("[data-mc-cc-del]")[2].click(); document.querySelector("[data-mc-sub-close]").click(); window.fetch = window.__origFetch; window.__relH1();');
+    await until(() => page.js(`location.hash !== ${JSON.stringify(threadAHash)} && location.hash.startsWith("#muse-chat/mchat-")`), 'deleting unattached card should NOT cancel handoff');
+
+    // Return to Thread A, attach 2 cards again, delete 1 attached card during delayed handoff -> stay on Thread A with 1 card & draft intact!
+    await page.send('Page.navigate', { url: `${env.base()}/${threadAHash}` });
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-handoff]"))').catch(() => false), 'Thread A return failed');
+    await page.js('document.querySelector("[data-mc-open-cards]").click()');
+    await until(() => page.js('document.querySelectorAll("[data-mc-cc-attach]").length >= 2'), 'Thread A cards missing');
+    await page.js(`(() => {
+      document.querySelectorAll('[data-mc-cc-attach]')[0].click();
+      document.querySelectorAll('[data-mc-cc-attach]')[1].click();
+      document.querySelector('[data-mc-sub-close]').click();
+      const ta = document.querySelector('[data-mc-input]');
+      ta.value = 'Draft on A';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      window.__origFetch = window.fetch;
+      window.fetch = async (url, opts) => {
+        if (String(url).endsWith('/api/muse-chat/threads') && opts?.method === 'POST') {
+          await new Promise(resolve => { window.__relH2 = resolve; });
+        }
+        return window.__origFetch(url, opts);
+      };
+      document.querySelector('[data-mc-handoff]').click();
+    })()`);
+    await until(() => page.js('typeof window.__relH2 === "function"'), 'second handoff did not start');
+    await page.js('document.querySelector("[data-mc-open-cards]").click()');
+    await until(() => page.js('document.querySelectorAll("[data-mc-cc-del]").length >= 2'), 'del missing');
+    await page.js('document.querySelectorAll("[data-mc-cc-del]")[0].click(); document.querySelector("[data-mc-sub-close]").click(); window.fetch = window.__origFetch; window.__relH2();');
+    await delay(120);
+    assert.equal(await page.js('location.hash'), threadAHash);
+    assert.equal(await page.js('document.querySelector("[data-mc-input]").value'), 'Draft on A');
+    assert.equal(await page.js('document.querySelectorAll(".mc-attached-cards .mc-card-chip").length'), 1);
+  });
+
+  // NEW-03: Admin Reset vs Save serialization, server-confirmed field refresh, retry on failure & mid-write userId change
+  const uidA = env.users.member.id;
+  const uidB = env.users.other.id;
+  const expectedDefImg = String((await env.http(`/api/admin/muse-chat/quota/${uidA}`)).body.imageDaily);
+  await env.http(`/api/admin/muse-chat/quota/${uidB}`, { method: 'PUT', body: { imageDaily: 37, videoDaily: 11 } });
+  await withBrowser(env.root, env.base(), env.cookies.admin, async (page, until) => {
+    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-admin-settings]"))').catch(() => false), 'admin view missing');
+    await page.js('document.querySelector("[data-mc-admin-settings]").click()');
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-user-quota-form]") && !document.querySelector("[data-mc-cfg-form] [type=submit]").disabled)'), 'settings not ready');
+
+    // Lookup uidB (loads 37 / 11)
+    await page.js(`(() => {
+      const f = document.querySelector('[data-mc-user-quota-form]');
+      f.elements.userId.value = ${JSON.stringify(uidB)};
+      f.elements.userId.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('[data-mc-user-lookup]').click();
+    })()`);
+    await until(() => page.js('document.querySelector("[data-mc-user-quota-form]").elements.imageDaily.value === "37" && !document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled'), 'uidB did not load');
+
+    // Pause DELETE reset -> Save & Reset MUST disable while DELETE is in flight; on release inputs update to default (5/2)
+    await page.js(`(() => {
+      window.__origFetch = window.fetch;
+      window.fetch = async (url, opts) => {
+        if (String(url).includes('/api/admin/muse-chat/quota/') && opts?.method === 'DELETE') {
+          await new Promise(resolve => { window.__relDel = resolve; });
+        }
+        return window.__origFetch(url, opts);
+      };
+      document.querySelector('[data-mc-user-reset]').click();
+    })()`);
+    await until(() => page.js('typeof window.__relDel === "function"'), 'DELETE reset did not start');
+    assert.equal(await page.js('document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled'), true);
+    assert.equal(await page.js('document.querySelector("[data-mc-user-reset]").disabled'), true);
+    await page.js('window.fetch = window.__origFetch; window.__relDel();');
+    await until(() => page.js(`document.querySelector("[data-mc-user-quota-form]").elements.imageDaily.value === ${JSON.stringify(expectedDefImg)} && !document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled`), 'DELETE reset did not refresh inputs');
+
+    // Failed PUT returns 500 -> re-enables buttons so retry succeeds cleanly
+    await page.js(`(() => {
+      window.fetch = async (url, opts) => {
+        if (String(url).includes('/api/admin/muse-chat/quota/') && opts?.method === 'PUT') {
+          return new Response(JSON.stringify({ error: 'boom' }), { status: 500, headers: { 'content-type': 'application/json' } });
+        }
+        return window.__origFetch(url, opts);
+      };
+      const f = document.querySelector('[data-mc-user-quota-form]');
+      f.elements.imageDaily.value = '42';
+      f.requestSubmit();
+    })()`);
+    await until(() => page.js('!document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled && document.querySelector("[data-mc-user-quota-status]").innerText.includes("boom")'), 'failed PUT did not recover controls');
+    await page.js('window.fetch = window.__origFetch; document.querySelector("[data-mc-user-quota-form]").requestSubmit();');
+    await until(() => page.js('document.querySelector("[data-mc-user-quota-status]").innerText.includes("已保存") && document.querySelector("[data-mc-user-quota-form]").elements.imageDaily.value === "42"'), 'retry PUT did not save');
+
+    // Pause PUT while checking Reset is also disabled (Save-then-Reset ordering), then Reset refreshes back to default
+    await page.js(`(() => {
+      window.fetch = async (url, opts) => {
+        if (String(url).includes('/api/admin/muse-chat/quota/') && opts?.method === 'PUT') {
+          await new Promise(resolve => { window.__relPutOrder = resolve; });
+        }
+        return window.__origFetch(url, opts);
+      };
+      const f = document.querySelector('[data-mc-user-quota-form]');
+      f.elements.imageDaily.value = '45';
+      f.requestSubmit();
+    })()`);
+    await until(() => page.js('typeof window.__relPutOrder === "function"'), 'order PUT did not start');
+    assert.equal(await page.js('document.querySelector("[data-mc-user-reset]").disabled'), true);
+    assert.equal(await page.js('document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled'), true);
+    await page.js('window.fetch = window.__origFetch; window.__relPutOrder();');
+    await until(() => page.js('document.querySelector("[data-mc-user-quota-form]").elements.imageDaily.value === "45" && !document.querySelector("[data-mc-user-reset]").disabled'), 'ordered PUT did not finish');
+    await page.js('document.querySelector("[data-mc-user-reset]").click();');
+    await until(() => page.js(`document.querySelector("[data-mc-user-quota-form]").elements.imageDaily.value === ${JSON.stringify(expectedDefImg)} && document.querySelector("[data-mc-user-quota-status]").innerText.includes("恢复")`), 'sequential reset after save did not refresh');
+
+    // Pause PUT for uidB, switch input to uidA mid-write -> late PUT response must NOT overwrite cleared inputs or re-enable Save!
+    await page.js(`(() => {
+      window.fetch = async (url, opts) => {
+        if (String(url).includes('/api/admin/muse-chat/quota/') && opts?.method === 'PUT') {
+          await new Promise(resolve => { window.__relPut = resolve; });
+        }
+        return window.__origFetch(url, opts);
+      };
+      const f = document.querySelector('[data-mc-user-quota-form]');
+      f.elements.imageDaily.value = '55';
+      f.requestSubmit();
+    })()`);
+    await until(() => page.js('typeof window.__relPut === "function"'), 'paused PUT did not start');
+    await page.js(`(() => {
+      const f = document.querySelector('[data-mc-user-quota-form]');
+      f.elements.userId.value = ${JSON.stringify(uidA)};
+      f.elements.userId.dispatchEvent(new Event('input', { bubbles: true }));
+      window.fetch = window.__origFetch;
+      window.__relPut();
+    })()`);
+    await delay(80);
+    assert.equal(await page.js('document.querySelector("[data-mc-user-quota-form]").elements.userId.value'), uidA);
+    assert.equal(await page.js('document.querySelector("[data-mc-user-quota-form]").elements.imageDaily.value'), '');
+    assert.equal(await page.js('document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled'), true);
+    assert.equal(await page.js('document.querySelector("[data-mc-user-reset]").disabled'), true);
   });
 });
 
@@ -2921,6 +3576,275 @@ test('review-5 P0-04, P1-05 & P1-06: conflicting tool attrs, standalone prose ex
   });
 });
 
+test('review-5 P1-03 & NEW-03: import-first checkAccountQuota occupancy & admin user quota decoupled write lock (re-query, whitespace, switch-back, retry)', {
+  timeout: 40_000,
+  skip: skipBrowser
+}, async t => {
+  let seenBrowserCookieRev = null;
+  let seenExtraInBrowser = null;
+  const env = await setup(t, {
+    async checkQuota({ account }) {
+      seenBrowserCookieRev = account.cookie_rev;
+      seenExtraInBrowser = account.cookies?.extra_svc ?? null;
+      return {
+        ok: true,
+        quota: { plan: 'Pro', weeklyUsedPct: 18 },
+        rotatedEntries: account.cookie_entries,
+        rotatedCookiesSnapshotKind: 'complete'
+      };
+    },
+    async runTurn({ prompt }) {
+      return { text: `Echo: ${prompt}`, media: [] };
+    }
+  });
+  await env.app.museChat.saveConfig({ enabled: true, memoryIsolationGuard: false, autoApproveSafeTools: false });
+
+  // P1-03 service-level reverse order: import starts FIRST -> concurrent checkAccountQuota gets 409 account_busy; retry after import sees rev 1 & preserves new cookie
+  const seeded = await env.app.museChat.accounts.importAccounts({ mode: 'single', label: 'SvcRace', cookieText: 'hatch_sess=r5-svc-sess' });
+  const aid = seeded.accounts[0].id;
+  const pImpFirst = env.app.museChat.accounts.importAccounts({ mode: 'single', label: 'SvcRace', cookieText: 'hatch_sess=r5-svc-sess; extra_svc=kept' });
+  const pCheckSecond = env.app.museChat.checkAccountQuota(aid).then(
+    res => ({ status: 200, res }),
+    err => ({ status: err?.status, code: err?.code })
+  );
+  const [impRes, checkDuring] = await Promise.all([pImpFirst, pCheckSecond]);
+  assert.equal(impRes.updated, 1);
+  assert.equal(checkDuring.status, 409);
+  assert.equal(checkDuring.code, 'account_busy');
+
+  const checkAfter = await env.app.museChat.checkAccountQuota(aid);
+  assert.equal(checkAfter.ok, true);
+  assert.equal(seenBrowserCookieRev, 1);
+  assert.equal(seenExtraInBrowser, 'kept');
+  assert.equal((await env.app.museChat.accounts.getInternal(aid)).cookies.extra_svc, 'kept');
+
+  // NEW-03: Decoupled write lock by normalized uid
+  const uidA = env.users.member.id;
+  const uidB = env.users.other.id;
+  const defImgNum = (await env.http(`/api/admin/muse-chat/quota/${uidB}`)).body.imageDaily;
+  const defImg = String(defImgNum);
+  await env.http(`/api/admin/muse-chat/quota/${uidB}`, { method: 'PUT', body: { imageDaily: 37, videoDaily: 9 } });
+
+  await withBrowser(env.root, env.base(), env.cookies.admin, async (page, until) => {
+    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-admin-settings]"))').catch(() => false), 'admin view missing');
+    await page.js('document.querySelector("[data-mc-admin-settings]").click()');
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-user-quota-form]") && !document.querySelector("[data-mc-cfg-form] [type=submit]").disabled)'), 'settings not ready');
+
+    // Load uidB (37 / 9)
+    await page.js(`(() => {
+      const f = document.querySelector('[data-mc-user-quota-form]');
+      f.elements.userId.value = ${JSON.stringify(uidB)};
+      f.elements.userId.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('[data-mc-user-lookup]').click();
+    })()`);
+    await until(() => page.js('document.querySelector("[data-mc-user-quota-form]").elements.imageDaily.value === "37" && !document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled'), 'uidB load failed');
+
+    // 1) Re-query during in-flight DELETE reset: must NOT leave buttons permanently disabled once DELETE settles!
+    await page.js(`(() => {
+      window.__origFetch = window.fetch;
+      window.fetch = async (url, opts) => {
+        if (String(url).includes('/api/admin/muse-chat/quota/') && opts?.method === 'DELETE') {
+          const res = await window.__origFetch(url, opts);
+          await new Promise(resolve => { window.__relDelResp = resolve; });
+          return res;
+        }
+        return window.__origFetch(url, opts);
+      };
+      document.querySelector('[data-mc-user-reset]').click();
+    })()`);
+    await until(() => page.js('typeof window.__relDelResp === "function"'), 'DELETE response pause not reached');
+    // Click Lookup on the same uidB while DELETE response is waiting
+    await page.js('document.querySelector("[data-mc-user-lookup]").click()');
+    await until(() => page.js(`document.querySelector("[data-mc-user-quota-form]").elements.imageDaily.value === ${JSON.stringify(defImg)}`), 'mid-write GET did not return');
+    // Still disabled while DELETE has not settled
+    assert.equal(await page.js('document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled'), true);
+    assert.equal(await page.js('document.querySelector("[data-mc-user-reset]").disabled'), true);
+    // Release DELETE response -> BOTH buttons MUST re-enable and subsequent Save 37 MUST succeed!
+    await page.js('window.fetch = window.__origFetch; window.__relDelResp();');
+    await until(() => page.js('!document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled && !document.querySelector("[data-mc-user-reset]").disabled'), 'buttons remained locked after re-query + DELETE release');
+
+    await page.js(`(() => {
+      const f = document.querySelector('[data-mc-user-quota-form]');
+      f.elements.imageDaily.value = '37';
+      f.requestSubmit();
+    })()`);
+    await until(() => page.js('document.querySelector("[data-mc-user-quota-status]").innerText.includes("已保存") && !document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled'), 'Save 37 after re-query failed');
+    assert.equal((await env.http(`/api/admin/muse-chat/quota/${uidB}`)).body.imageDaily, 37);
+
+    // 2) Whitespace-only edit while DELETE is paused before reaching server: must NOT unlock buttons or allow concurrent PUT!
+    await page.js(`(() => {
+      window.__putCount = 0;
+      window.fetch = async (url, opts) => {
+        if (String(url).includes('/api/admin/muse-chat/quota/') && opts?.method === 'DELETE') {
+          await new Promise(resolve => { window.__relDelPre = resolve; });
+        }
+        if (String(url).includes('/api/admin/muse-chat/quota/') && opts?.method === 'PUT') {
+          window.__putCount++;
+        }
+        return window.__origFetch(url, opts);
+      };
+      document.querySelector('[data-mc-user-reset]').click();
+    })()`);
+    await until(() => page.js('typeof window.__relDelPre === "function"'), 'pre-send DELETE pause not reached');
+    await page.js(`(() => {
+      const f = document.querySelector('[data-mc-user-quota-form]');
+      f.elements.userId.value = ${JSON.stringify(uidB + ' ')};
+      f.elements.userId.dispatchEvent(new Event('input', { bubbles: true }));
+      f.elements.imageDaily.value = '37';
+      f.requestSubmit();
+    })()`);
+    assert.equal(await page.js('document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled'), true);
+    assert.equal(await page.js('document.querySelector("[data-mc-user-reset]").disabled'), true);
+    assert.equal(await page.js('window.__putCount'), 0);
+    await page.js('window.fetch = window.__origFetch; window.__relDelPre();');
+    await until(() => page.js(`document.querySelector("[data-mc-user-quota-form]").elements.imageDaily.value === ${JSON.stringify(defImg)} && !document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled && !document.querySelector("[data-mc-user-reset]").disabled`), 'DELETE after whitespace edit did not converge');
+    assert.equal((await env.http(`/api/admin/muse-chat/quota/${uidB}`)).body.imageDaily, defImgNum);
+
+    // 3) Switch user uidB -> uidA -> switch back to uidB while uidB PUT(48) is in flight
+    await page.js(`(() => {
+      window.fetch = async (url, opts) => {
+        if (String(url).includes(${JSON.stringify(encodeURIComponent(uidB))}) && opts?.method === 'PUT') {
+          await new Promise(resolve => { window.__relPutB = resolve; });
+        }
+        return window.__origFetch(url, opts);
+      };
+      const f = document.querySelector('[data-mc-user-quota-form]');
+      f.elements.imageDaily.value = '48';
+      f.requestSubmit();
+    })()`);
+    await until(() => page.js('typeof window.__relPutB === "function"'), 'uidB PUT did not pause');
+
+    // Switch to uidA & query uidA -> uidA buttons are enabled!
+    await page.js(`(() => {
+      const f = document.querySelector('[data-mc-user-quota-form]');
+      f.elements.userId.value = ${JSON.stringify(uidA)};
+      f.elements.userId.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('[data-mc-user-lookup]').click();
+    })()`);
+    await until(() => page.js('!document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled && !document.querySelector("[data-mc-user-reset]").disabled'), 'uidA buttons should be enabled');
+
+    // Switch back to uidB & query uidB while uidB PUT is STILL paused -> uidB buttons MUST remain disabled until PUT finishes!
+    await page.js(`(() => {
+      const f = document.querySelector('[data-mc-user-quota-form]');
+      f.elements.userId.value = ${JSON.stringify(uidB)};
+      f.elements.userId.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('[data-mc-user-lookup]').click();
+    })()`);
+    await until(() => page.js('document.querySelector("[data-mc-user-quota-status]").innerText.includes("写入请求尚未结束")'), 'uidB pending write notice missing on return');
+    assert.equal(await page.js('document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled'), true);
+    assert.equal(await page.js('document.querySelector("[data-mc-user-reset]").disabled'), true);
+
+    await page.js('window.fetch = window.__origFetch; window.__relPutB();');
+    await until(() => page.js('document.querySelector("[data-mc-user-quota-form]").elements.imageDaily.value === "48" && !document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled && !document.querySelector("[data-mc-user-reset]").disabled'), 'uidB PUT did not finalize on return');
+    assert.equal((await env.http(`/api/admin/muse-chat/quota/${uidB}`)).body.imageDaily, 48);
+
+    // 4) Write failure (500) & retry -> server readback and both button states verified
+    await page.js(`(() => {
+      window.fetch = async (url, opts) => {
+        if (String(url).includes('/api/admin/muse-chat/quota/') && opts?.method === 'PUT') {
+          return new Response(JSON.stringify({ error: 'temporary_fail' }), { status: 500, headers: { 'content-type': 'application/json' } });
+        }
+        return window.__origFetch(url, opts);
+      };
+      const f = document.querySelector('[data-mc-user-quota-form]');
+      f.elements.imageDaily.value = '52';
+      f.requestSubmit();
+    })()`);
+    await until(() => page.js('document.querySelector("[data-mc-user-quota-status]").innerText.includes("temporary_fail") && !document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled && !document.querySelector("[data-mc-user-reset]").disabled'), 'failed PUT did not unlock buttons');
+
+    await page.js('window.fetch = window.__origFetch; document.querySelector("[data-mc-user-quota-form]").requestSubmit();');
+    await until(() => page.js('document.querySelector("[data-mc-user-quota-status]").innerText.includes("已保存") && document.querySelector("[data-mc-user-quota-form]").elements.imageDaily.value === "52" && !document.querySelector("[data-mc-user-quota-form] [type=submit]").disabled && !document.querySelector("[data-mc-user-reset]").disabled'), 'retry PUT did not save 52');
+    assert.equal((await env.http(`/api/admin/muse-chat/quota/${uidB}`)).body.imageDaily, 52);
+  });
+});
+
+test('review-6 NEW-04: the account pool shows zero busy immediately after re-import', {
+  timeout: 20000, skip: skipBrowser
+}, async t => {
+  const env = await setup(t);
+  await env.app.museChat.saveConfig({ enabled: true });
+  const cookieText = 'hatch_sess=pool-display-test';
+  await env.app.museChat.accounts.importAccounts({ mode: 'single', cookieText });
+  await withBrowser(env.root, env.base(), env.cookies.admin, async (page, until) => {
+    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-admin-accounts]"))').catch(() => false), 'account pool missing');
+    await page.js('document.querySelector("[data-mc-admin-accounts]").click()');
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-account-list] .status-chip"))'), 'initial account missing');
+    for (const width of [1200, 390]) {
+      await page.send('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: width < 500 });
+      await page.js(`(() => {
+        const form = document.querySelector('[data-mc-import-panel="single"]');
+        form.elements.cookieText.value = ${JSON.stringify(cookieText)};
+        form.requestSubmit();
+      })()`);
+      await until(() => page.js('document.querySelector("[data-mc-pool-feedback]").textContent.includes("更新 1")'), 're-import failed');
+      assert.match(await page.js('document.querySelector("[data-mc-pool-stats]").textContent'), /占用中 0/);
+      assert.equal(await page.js('document.querySelector("[data-mc-account-list] .status-chip").textContent'), '待检测');
+    }
+  });
+});
+
+test('review-6 NEW-03: reopening admin settings waits for the same user write and reads back the result', {
+  timeout: 30000, skip: skipBrowser
+}, async t => {
+  const env = await setup(t);
+  await env.app.museChat.saveConfig({ enabled: true });
+  const uid = env.users.member.id;
+  const path = `/api/admin/muse-chat/quota/${uid}`;
+  const defaults = (await env.http(path)).body.imageDaily;
+  await withBrowser(env.root, env.base(), env.cookies.admin, async (page, until) => {
+    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-admin-settings]"))').catch(() => false), 'admin view missing');
+    const openAndQuery = async expected => {
+      await page.js('document.querySelector("[data-mc-admin-settings]").click()');
+      await until(() => page.js('document.querySelector("[data-mc-cfg-form] [type=submit]")?.disabled === false'), 'settings not ready');
+      await page.js(`
+        window.form = document.querySelector('[data-mc-user-quota-form]');
+        window.saveBtn = form.querySelector('[type=submit]');
+        window.resetBtn = document.querySelector('[data-mc-user-reset]');
+        form.elements.userId.value = ${JSON.stringify(uid)};
+        form.elements.userId.dispatchEvent(new Event('input', { bubbles: true }));
+        document.querySelector('[data-mc-user-lookup]').click();
+      `);
+      await until(() => page.js(`form.elements.imageDaily.valueAsNumber === ${expected}`), 'quota lookup failed');
+    };
+    for (const width of [1200, 390]) {
+      await page.send('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: width < 500 });
+      await env.http(path, { method: 'PUT', body: { imageDaily: 48, videoDaily: 9 } });
+      await openAndQuery(48);
+      await page.js(`
+        window.original = window.fetch;
+        window.puts = 0;
+        window.releaseReset = null;
+        window.fetch = async (url, opts) => {
+          if (String(url).includes(${JSON.stringify(path)})) {
+            if (opts?.method === 'DELETE') await new Promise(resolve => { window.releaseReset = resolve; });
+            if (opts?.method === 'PUT') window.puts++;
+          }
+          return original(url, opts);
+        };
+        resetBtn.click();
+      `);
+      await until(() => page.js('Boolean(window.releaseReset)'), 'reset not started');
+      await page.js('document.querySelector("#generation-settings").close()');
+      await openAndQuery(48);
+      const locked = await page.js('saveBtn.disabled && resetBtn.disabled');
+      await page.js('form.elements.imageDaily.value = 37; form.requestSubmit()');
+      const puts = await page.js('window.puts');
+      await page.js('window.fetch = original; window.releaseReset()');
+      assert.equal(locked, true);
+      assert.equal(puts, 0);
+      await until(() => page.js(`!saveBtn.disabled && !resetBtn.disabled && form.elements.imageDaily.valueAsNumber === ${defaults}`), 'reopened form stayed stale');
+      assert.equal((await env.http(path)).body.imageDaily, defaults);
+      await page.js('form.elements.imageDaily.value = 37; form.requestSubmit()');
+      await until(() => page.js('!saveBtn.disabled && document.querySelector("[data-mc-user-quota-status]").textContent.includes("已保存")'), 'save after reset failed');
+      assert.equal((await env.http(path)).body.imageDaily, 37);
+      await page.js('document.querySelector("#generation-settings").close()');
+    }
+  });
+});
+
 test('review-6 authorization and adjacent history in an isolated document', { skip: skipBrowser, timeout: 35000 }, async t => {
   const { MUSE_PAGE_INIT_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('../muse-engine.mjs');
   const env = await setup(t);
@@ -3004,6 +3928,83 @@ test('review-6 authorization and adjacent history in an isolated document', { sk
         await page.js('clearInterval(window.historyTimer)');
       }
     });
+  });
+});
+
+test('review-7 NEW-07: quota lookup reports failed writes across reopen without leaking errors to other users', {
+  timeout: 30000, skip: skipBrowser
+}, async t => {
+  const env = await setup(t);
+  await env.app.museChat.saveConfig({ enabled: true });
+  const uid = env.users.member.id;
+  const path = `/api/admin/muse-chat/quota/${uid}`;
+  await env.http(path, { method: 'PUT', body: { imageDaily: 48, videoDaily: 9 } });
+  await withBrowser(env.root, env.base(), env.cookies.admin, async (page, until) => {
+    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-admin-settings]"))').catch(() => false), 'admin view missing');
+    const open = async () => {
+      await page.js('document.querySelector("[data-mc-admin-settings]").click()');
+      await until(() => page.js('document.querySelector("[data-mc-cfg-form] [type=submit]")?.disabled === false'), 'settings not ready');
+      await page.js(`
+        window.form = document.querySelector('[data-mc-user-quota-form]');
+        window.feedback = document.querySelector('[data-mc-user-quota-status]');
+        window.resetBtn = document.querySelector('[data-mc-user-reset]');
+        window.saveBtn = form.querySelector('[type=submit]');
+      `);
+    };
+    const query = async id => page.js(`
+      form.elements.userId.value = ${JSON.stringify(id)};
+      form.elements.userId.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('[data-mc-user-lookup]').click();
+    `);
+    const ready = () => until(() => page.js('!saveBtn.disabled && !resetBtn.disabled'), 'buttons stayed disabled');
+    for (const [width, reopen, method, switchUser] of [
+      [1200, false, 'DELETE', false], [390, true, 'DELETE', false],
+      [1200, true, 'PUT', false], [390, false, 'DELETE', true]
+    ]) {
+      await t.test(`${width} ${method} reopen=${reopen} switch=${switchUser}`, async () => {
+        await page.send('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: width < 500 });
+        await open();
+        await query(uid);
+        await ready();
+        await page.js(`
+          window.original = window.fetch;
+          window.resume = null;
+          window.fetch = async (url, opts) => {
+            if (String(url).includes(${JSON.stringify(path)}) && opts?.method === '${method}') {
+              await new Promise(resolve => { window.resume = resolve; });
+              return Response.json({ error: 'quota_write_failed' }, { status: 500 });
+            }
+            return original(url, opts);
+          };
+          if ('${method}' === 'DELETE') resetBtn.click();
+          else { form.elements.imageDaily.value = 37; form.requestSubmit(); }
+        `);
+        await until(() => page.js('Boolean(window.resume)'), 'write was not delayed');
+        if (reopen) {
+          await page.js('document.querySelector("#generation-settings").close()');
+          await open();
+        }
+        await query(uid);
+        await until(() => page.js('feedback.textContent.includes("写入请求尚未结束")'), 'pending lookup missing');
+        if (switchUser) {
+          await query(env.users.other.id);
+          await ready();
+        }
+        await page.js('window.fetch = original; window.resume()');
+        await ready();
+        const actual = await env.http(path);
+        assert.equal(actual.body.imageDaily, 48);
+        const message = await page.js('feedback.textContent');
+        const displayed = await page.js('form.elements.imageDaily.valueAsNumber');
+        await page.js('document.querySelector("#generation-settings").close()');
+        assert.equal(message.includes('quota_write_failed'), !switchUser, message);
+        if (!switchUser) {
+          assert.equal(displayed, 48);
+          assert.match(message, /自定义额度/);
+        }
+      });
+    }
   });
 });
 
@@ -3124,6 +4125,83 @@ test('review-7 tool prompts, receipts, action bars and detached history', { skip
         await page.js('clearInterval(window.timer)');
       }
     });
+  });
+});
+
+test('review-8 NEW-07: nickname lookup keeps only the matching in-flight write outcome', {
+  skip: skipBrowser, timeout: 25000
+}, async t => {
+  const env = await setup(t);
+  await env.app.museChat.saveConfig({ enabled: true });
+  const uid = env.users.member.id;
+  const path = `/api/admin/muse-chat/quota/${uid}`;
+  await env.http(path, { method: 'PUT', body: { imageDaily: 48, videoDaily: 9 } });
+  await withBrowser(env.root, env.base(), env.cookies.admin, async (page, until) => {
+    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-admin-settings]"))').catch(() => false), 'admin view missing');
+    await page.js('document.querySelector("[data-mc-admin-settings]").click()');
+    await until(() => page.js('document.querySelector("[data-mc-cfg-form] [type=submit]")?.disabled === false'), 'settings not ready');
+    await page.js(`
+      window.form = document.querySelector('[data-mc-user-quota-form]');
+      window.feedback = document.querySelector('[data-mc-user-quota-status]');
+      window.resetBtn = document.querySelector('[data-mc-user-reset]');
+      window.saveBtn = form.querySelector('[type=submit]');
+      window.lookup = value => {
+        form.elements.userId.value = value;
+        form.elements.userId.dispatchEvent(new Event('input', { bubbles: true }));
+        document.querySelector('[data-mc-user-lookup]').click();
+      };
+      window.original = window.fetch;
+      window.fetch = async (url, opts) => {
+        if (String(url).includes(${JSON.stringify(path)}) && ['DELETE', 'PUT'].includes(opts?.method)) {
+          await new Promise(resolve => { window.finishWrite = resolve; });
+          return Response.json({ error: 'nickname_write_failed' }, { status: 500 });
+        }
+        if (String(url).includes('/api/admin/users?')) {
+          await new Promise(resolve => { window.finishSearch = resolve; });
+        }
+        return original(url, opts);
+      };
+    `);
+    const ready = () => until(() => page.js('!saveBtn.disabled && !resetBtn.disabled'), 'buttons stayed disabled');
+    for (const [width, action, first, nickname, query = nickname] of [
+      [1200, 'DELETE', 'search', 'member'], [1200, 'DELETE', 'write', 'member'],
+      [390, 'PUT', 'write', 'member'], [390, 'DELETE', 'write', 'other'],
+      [390, 'DELETE', 'write', 'member', 'musechat.test'], [1200, 'DELETE', 'write', 'other', 'musechat.test']
+    ]) {
+      await t.test(`${action} ${first} first, ${query} resolved to ${nickname}`, async () => {
+        await page.send('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: width < 500 });
+        await page.js(`window.finishWrite = window.finishSearch = null; lookup(${JSON.stringify(uid)})`);
+        await ready();
+        assert.equal(await page.js('feedback.textContent.includes("nickname_write_failed")'), false);
+        await page.js(action === 'DELETE' ? 'resetBtn.click()' : 'form.elements.imageDaily.value = 37; form.requestSubmit()');
+        await until(() => page.js('Boolean(window.finishWrite)'), 'write did not pause');
+        await page.js(`lookup('${query}')`);
+        await until(() => page.js('Boolean(window.finishSearch)'), 'search did not pause');
+        if (first === 'search') {
+          await page.js('finishSearch()');
+          await until(() => page.js('feedback.textContent.includes("写入请求尚未结束")'), 'pending lookup missing');
+          await page.js('finishWrite()');
+        } else {
+          await page.js('finishWrite(); new Promise(resolve => setTimeout(resolve, 0))', { awaitPromise: true });
+          await page.js('finishSearch()');
+        }
+        if (query !== nickname) {
+          const selector = `[data-pick-uid="${env.users[nickname].id}"]`;
+          await until(() => page.js(`Boolean(document.querySelector('${selector}'))`), 'candidate missing');
+          await page.js(`document.querySelector('${selector}').click()`);
+        }
+        await ready();
+        assert.equal(await page.js('form.elements.userId.value'), env.users[nickname].id);
+        const message = await page.js('feedback.textContent');
+        assert.equal(message.includes('nickname_write_failed'), nickname === 'member', message);
+        if (nickname === 'member') {
+          assert.equal(await page.js('form.elements.imageDaily.valueAsNumber'), 48);
+          assert.match(message, /自定义额度/);
+        }
+        assert.equal((await env.http(path)).body.imageDaily, 48);
+      });
+    }
   });
 });
 

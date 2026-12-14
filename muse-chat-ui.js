@@ -19,15 +19,154 @@ const POLL_MS = 600;
 const STAGE_LABELS = {
   queued: '排队中…',
   preparing: '准备浏览器与登录态…',
+  connecting: '正在连接 Muse…',
   sending: '正在向 Muse 发送内容…',
   waiting: 'Muse 正在生成回复…',
+  streaming: 'Muse 正在回复…',
   downloading: '正在保存回复附件…',
   completed: '已完成',
   failed: '生成失败',
-  cancelled: '已停止'
+  cancelled: '已停止',
+  timed_out: '等待回复超时'
 };
 const RUN_LABELS = { running: '运行中', completed: '已完成', failed: '失败', cancelled: '已停止' };
 const RUN_DATE = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' });
+
+const LS_QUICK_PROMPTS = 'luma:muse-chat:quick-prompts';
+const LS_CONTEXT_CARDS = 'luma:muse-chat:context-cards';
+const LS_NOTIFY_ENABLED = 'luma:muse-chat:notify';
+const LS_LEGACY_HANDLED = 'luma:muse-chat:legacy-handled';
+const LS_LEGACY_CLAIM = 'luma:muse-chat:legacy-claim';
+
+function userStorageKey(base, uid) {
+  return uid ? `${base}:${uid}` : null;
+}
+
+const DEFAULT_QUICK_PROMPTS = [
+  { id: 'qp-cinema', slug: 'cinema', label: '电影感 16:9 生图', content: '请生成一张电影感 16:9 画面，注重光影层次、构图纵深与胶片质感：' },
+  { id: 'qp-video10', slug: 'video10', label: '转 10 秒运镜视频', content: '请基于当前内容生成一段 10 秒视频，慢速稳定推进镜头，动作自然连贯：' },
+  { id: 'qp-prompt', slug: 'prompt', label: '拆解提示词', content: '请把刚才的画面拆解为可直接复用的中英文提示词（含主体、构图、光线、镜头与风格关键词）。' },
+  { id: 'qp-scene', slug: 'scene', label: '保留主体换场景', content: '请保持原主体特征和外观一致性不变，将背景环境替换为：' }
+];
+
+const DEFAULT_CONTEXT_CARDS = [
+  { id: 'cc-style', slug: 'style', category: 'style', title: '视觉风格偏好', content: '画面追求电影级自然光影与克制的高级感，避免过度锐化与塑料感皮肤，构图留白得当。' },
+  { id: 'cc-character', slug: 'character', category: 'character', title: '固定角色设定', content: '主角特征：黑发齐肩、深棕色眼睛、穿米白色风衣；所有镜头需保持面部特征与服饰一致。' },
+  { id: 'cc-project', slug: 'project', category: 'project', title: '项目交付规范', content: '输出用于品牌视觉提案，请先给可执行画面方案与关键分镜，最后附带可直接生图/生视频的提示词。' }
+];
+
+function readLocalList(key, fallback) {
+  if (!key) return fallback.map(item => ({ ...item }));
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback.map(item => ({ ...item }));
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return fallback.map(item => ({ ...item }));
+    return parsed.filter(item => item && typeof item === 'object');
+  } catch {
+    return fallback.map(item => ({ ...item }));
+  }
+}
+
+function writeLocalList(key, list) {
+  if (!key) return false;
+  try {
+    localStorage.setItem(key, JSON.stringify(list));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readLocalFlag(key, fallback = false) {
+  if (!key) return fallback;
+  try {
+    const raw = localStorage.getItem(key);
+    return raw === null ? fallback : raw === '1';
+  } catch {
+    return fallback;
+  }
+}
+
+function writeLocalFlag(key, value) {
+  if (!key) return false;
+  try {
+    localStorage.setItem(key, value ? '1' : '0');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function slugifyCardName(name) {
+  const cleaned = String(name || '').trim().toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return cleaned.slice(0, 28) || 'card';
+}
+
+function parseSkillMarkdownLite(raw, fallbackTitle = '未命名记忆卡') {
+  const text = String(raw || '').replace(/^\uFEFF/, '').trim();
+  if (!text) throw new Error('记忆卡内容为空。');
+  let fm = {};
+  let body = text;
+  const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text);
+  if (m) {
+    body = m[2].trim();
+    for (const line of m[1].split(/\r?\n/)) {
+      const kv = /^\s*([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(line);
+      if (!kv) continue;
+      let val = kv[2].trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      fm[kv[1].toLowerCase()] = val;
+    }
+  }
+  const title = (fm.name || body.match(/^#\s+(.+)$/m)?.[1] || fallbackTitle).trim().slice(0, 48);
+  const category = ['profile', 'style', 'character', 'project', 'custom'].includes((fm.category || '').toLowerCase())
+    ? fm.category.toLowerCase() : 'custom';
+  const slug = slugifyCardName(fm.slug || title);
+  const content = body.slice(0, 4000);
+  if (!content) throw new Error('记忆卡正文不能为空。');
+  return { title, slug, category, content };
+}
+
+function serializeSkillMarkdownLite(card) {
+  const escYaml = s => String(s || '').replace(/\r?\n/g, ' ').replace(/"/g, '\\"');
+  return `---\nname: "${escYaml(card.title)}"\nslug: "${escYaml(card.slug)}"\ncategory: "${escYaml(card.category)}"\n---\n\n${String(card.content || '').trim()}\n`;
+}
+
+function buildHandoffText(thread) {
+  const title = thread?.title || '原对话';
+  const entries = [];
+  for (const msg of thread?.messages || []) {
+    if (msg.role === 'user') {
+      const attNote = msg.attachments?.length ? ` [附带 ${msg.attachments.length} 个参考素材]` : '';
+      const txt = `${String(msg.text || '').trim()}${attNote}`.trim();
+      if (txt) entries.push(`用户：${txt}`);
+    } else if (msg.role === 'assistant' && msg.stage === 'completed') {
+      const imgs = (msg.attachments || []).filter(a => a.type === 'image').length;
+      const vids = (msg.attachments || []).filter(a => a.type === 'video').length;
+      const mediaParts = [];
+      if (imgs) mediaParts.push(`${imgs} 张图片`);
+      if (vids) mediaParts.push(`${vids} 段视频`);
+      const mediaNote = mediaParts.length ? ` [已产出 ${mediaParts.join('、')}]` : '';
+      const txt = `${String(msg.text || '').trim()}${mediaNote}`.trim();
+      if (txt) entries.push(`Muse：${txt}`);
+    }
+  }
+  const picked = [];
+  let chars = 0;
+  for (const item of entries.slice(-6).reverse()) {
+    const clipped = item.length > 650 ? `${item.slice(0, 650)}…` : item;
+    if (chars + clipped.length > 2400 && picked.length > 0) break;
+    picked.unshift(clipped);
+    chars += clipped.length;
+  }
+  const excerpt = picked.length ? picked.join('\n\n') : '（原对话暂无已完成的文字/媒体摘要）';
+  return `【从「${title}」接力续聊】\n请基于以下最近对话上下文继续协助我：\n\n${excerpt}\n\n我接下来想继续：`;
+}
 
 const MC_ICONS = {
   plus: 'M12 5v14M5 12h14',
@@ -46,7 +185,12 @@ const MC_ICONS = {
   sliders: 'M4 7h7m4 0h5M4 17h3m4 0h9M11 4v6M7 14v6',
   users: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 7a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75',
   check: 'm5 12 4 4L19 6',
-  sparkles: 'm12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5z'
+  sparkles: 'm12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5z',
+  search: 'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16zm10 2-4.35-4.35',
+  bell: 'M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0',
+  copy: 'M9 9h11v11H9zM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1',
+  arrowRight: 'M5 12h14m-6-6 6 6-6 6',
+  layers: 'm12 2 9 4.5-9 4.5-9-4.5zM3 12l9 4.5 9-4.5M3 17.5 12 22l9-4.5'
 };
 
 function mcIcon(name) {
@@ -89,7 +233,7 @@ function safeHttpUrl(raw) {
 }
 
 function appendInlineNodes(parent, text) {
-  const tokenRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[([^\]\n]+)\]\(([^)\s]+)\))/g;
+  const tokenRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[([^\]\n]+)\]\(([^)\s]+)\))/g;
   let lastIndex = 0;
   let match;
   while ((match = tokenRe.exec(text)) !== null) {
@@ -105,6 +249,10 @@ function appendInlineNodes(parent, text) {
       const strong = document.createElement('strong');
       strong.textContent = token.slice(2, -2);
       parent.append(strong);
+    } else if (token.startsWith('*') && token.endsWith('*') && token.length > 2) {
+      const em = document.createElement('em');
+      em.textContent = token.slice(1, -1);
+      parent.append(em);
     } else if (token.startsWith('[')) {
       const href = safeHttpUrl(match[3]);
       if (href) {
@@ -270,6 +418,250 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   let drawerOpen = false;
   let draftText = '';
   let lightboxDialog = null;
+  let subDialog = null;
+  let threadFilter = '';
+  let msgSearchOpen = false;
+  let msgSearchQuery = '';
+  let msgSearchHits = [];
+  let msgSearchIdx = -1;
+  let renderedThreadId = null;
+  const renderedMsgNodes = new Map();
+  let activeStorageUid = null;
+  let draftVersion = 0;
+  let quickPrompts = DEFAULT_QUICK_PROMPTS.map(item => ({ ...item }));
+  let contextCards = DEFAULT_CONTEXT_CARDS.map(item => ({ ...item }));
+  const attachedCardIds = new Set();
+  let slashItems = [];
+  let slashActiveIdx = 0;
+  let notifyEnabled = false;
+
+  function resetPersonalRuntimeState() {
+    attachedCardIds.clear();
+    threadFilter = '';
+    msgSearchOpen = false;
+    msgSearchQuery = '';
+    msgSearchHits = [];
+    msgSearchIdx = -1;
+    slashItems = [];
+    slashActiveIdx = 0;
+    draftText = '';
+    draftVersion++;
+    clearPendingFiles();
+  }
+
+  function syncUserScopedState(uid) {
+    const nextUid = uid || null;
+    if (nextUid === activeStorageUid) return;
+    resetPersonalRuntimeState();
+    activeStorageUid = nextUid;
+    quickPrompts = readLocalList(userStorageKey(LS_QUICK_PROMPTS, nextUid), DEFAULT_QUICK_PROMPTS);
+    contextCards = readLocalList(userStorageKey(LS_CONTEXT_CARDS, nextUid), DEFAULT_CONTEXT_CARDS);
+    notifyEnabled = readLocalFlag(userStorageKey(LS_NOTIFY_ENABLED, nextUid), false);
+  }
+
+  function readLegacyClaim() {
+    try {
+      const raw = localStorage.getItem(LS_LEGACY_CLAIM);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && typeof parsed.uid === 'string' && parsed.uid ? parsed : null;
+    } catch {
+      return { uid: '__corrupt__', state: 'locked' };
+    }
+  }
+
+  function writeLegacyClaim(state) {
+    if (!activeStorageUid) return false;
+    try {
+      const payload = JSON.stringify({ uid: activeStorageUid, state, updatedAt: Date.now() });
+      localStorage.setItem(LS_LEGACY_CLAIM, payload);
+      return localStorage.getItem(LS_LEGACY_CLAIM) === payload;
+    } catch {
+      return false;
+    }
+  }
+
+  function hasRemainingLegacySharedKeys() {
+    for (const k of [LS_QUICK_PROMPTS, LS_CONTEXT_CARDS, LS_NOTIFY_ENABLED]) {
+      try {
+        if (localStorage.getItem(k) !== null) return true;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function getLegacyLocalSnapshot() {
+    if (!activeStorageUid) return null;
+    const claim = readLegacyClaim();
+    if (claim && claim.uid !== activeStorageUid) return null;
+    if (claim && claim.uid === activeStorageUid && claim.state === 'cleanup_pending' && hasRemainingLegacySharedKeys()) {
+      return { qpList: [], ccList: [], cleanupPending: true };
+    }
+    if (readLocalFlag(userStorageKey(LS_LEGACY_HANDLED, activeStorageUid), false)) return null;
+    try {
+      const rawQp = localStorage.getItem(LS_QUICK_PROMPTS);
+      const rawCc = localStorage.getItem(LS_CONTEXT_CARDS);
+      const legacyQp = rawQp ? JSON.parse(rawQp) : null;
+      const legacyCc = rawCc ? JSON.parse(rawCc) : null;
+      const qpList = Array.isArray(legacyQp) ? legacyQp.filter(x => x && typeof x === 'object') : [];
+      const ccList = Array.isArray(legacyCc) ? legacyCc.filter(x => x && typeof x === 'object') : [];
+      if (!qpList.length && !ccList.length) return null;
+      return { qpList, ccList, cleanupPending: false };
+    } catch {
+      return null;
+    }
+  }
+
+  function clearLegacySharedKeys() {
+    const keys = [LS_QUICK_PROMPTS, LS_CONTEXT_CARDS, LS_NOTIFY_ENABLED];
+    let allCleared = true;
+    for (const k of keys) {
+      try {
+        localStorage.removeItem(k);
+        if (localStorage.getItem(k) !== null) allCleared = false;
+      } catch {
+        allCleared = false;
+      }
+    }
+    return allCleared;
+  }
+
+  function renderLegacyNoticeHtml() {
+    const snap = getLegacyLocalSnapshot();
+    if (!snap) return '';
+    if (snap.cleanupPending) {
+      return `<div class="mc-admin-section" data-mc-legacy-box>
+        <p class="generation-help">旧版共享缓存尚未彻底清除（其他账号已被锁定无法读取）。请当前账号重试清除。</p>
+        <div class="access-actions">
+          <button type="button" class="button soft" data-mc-legacy-clear>重试清除旧版共享缓存</button>
+        </div>
+      </div>`;
+    }
+    return `<div class="mc-admin-section" data-mc-legacy-box>
+      <p class="generation-help">检测到浏览器内存在旧版未按账号隔离的本地数据。仅当确认其归属于当前账号时再导入；导入成功或清除后，其他账号将无法再读取。</p>
+      <div class="access-actions">
+        <button type="button" class="button soft" data-mc-legacy-import>导入旧版数据到当前账号</button>
+        <button type="button" class="button soft" data-mc-legacy-clear>清除旧版共享缓存</button>
+        <button type="button" class="button soft" data-mc-legacy-ignore>忽略</button>
+      </div>
+    </div>`;
+  }
+
+  function handleLegacyAction(btn, rerender) {
+    if (!activeStorageUid) return false;
+    const existingClaim = readLegacyClaim();
+    if (existingClaim && existingClaim.uid !== activeStorageUid) {
+      rerender();
+      return true;
+    }
+    if (btn.matches('[data-mc-legacy-import]')) {
+      const snap = getLegacyLocalSnapshot();
+      if (!snap || snap.cleanupPending) {
+        rerender();
+        return true;
+      }
+      if (!writeLegacyClaim('pending')) {
+        toast('锁定旧版数据归属失败：浏览器本地存储不可用，请重试。');
+        return true;
+      }
+      const nextQp = quickPrompts.map(item => ({ ...item }));
+      const seenQp = new Set(nextQp.map(q => q.id));
+      for (const item of snap.qpList) {
+        if (!item.id || !seenQp.has(item.id)) nextQp.push(item);
+      }
+      const nextCc = contextCards.map(item => ({ ...item }));
+      const seenCc = new Set(nextCc.map(c => c.id));
+      for (const item of snap.ccList) {
+        if (!item.id || !seenCc.has(item.id)) nextCc.push(item);
+      }
+      const okQp = writeLocalList(userStorageKey(LS_QUICK_PROMPTS, activeStorageUid), nextQp);
+      const okCc = writeLocalList(userStorageKey(LS_CONTEXT_CARDS, activeStorageUid), nextCc);
+      if (!okQp || !okCc) {
+        toast('导入旧版数据失败：浏览器本地存储不可用或空间已满（已锁定其他账号访问），请重试。');
+        rerender();
+        return true;
+      }
+      quickPrompts = nextQp;
+      contextCards = nextCc;
+      const cleared = clearLegacySharedKeys();
+      if (!cleared) {
+        writeLegacyClaim('cleanup_pending');
+        renderQuickStrip();
+        rerender();
+        toast('已将旧版数据导入当前账号，但共享旧缓存清除失败（已锁定其他账号访问），请重试清除。');
+        return true;
+      }
+      writeLegacyClaim('cleared');
+      writeLocalFlag(userStorageKey(LS_LEGACY_HANDLED, activeStorageUid), true);
+      renderQuickStrip();
+      rerender();
+      toast('已将旧版数据导入当前账号，并清除共享旧缓存');
+      return true;
+    }
+    if (btn.matches('[data-mc-legacy-clear]')) {
+      if (!writeLegacyClaim('pending')) {
+        toast('锁定旧版数据归属失败：浏览器本地存储不可用，请重试。');
+        return true;
+      }
+      const cleared = clearLegacySharedKeys();
+      if (!cleared) {
+        writeLegacyClaim('cleanup_pending');
+        rerender();
+        toast('清除旧版共享缓存失败（已锁定其他账号访问），请重试。');
+        return true;
+      }
+      writeLegacyClaim('cleared');
+      writeLocalFlag(userStorageKey(LS_LEGACY_HANDLED, activeStorageUid), true);
+      rerender();
+      toast('已清除旧版共享缓存');
+      return true;
+    }
+    if (btn.matches('[data-mc-legacy-ignore]')) {
+      writeLocalFlag(userStorageKey(LS_LEGACY_HANDLED, activeStorageUid), true);
+      rerender();
+      return true;
+    }
+    return false;
+  }
+  let baseDocTitle = typeof document !== 'undefined' ? document.title : '';
+  let hasUnreadTitle = false;
+
+  function clearUnreadTitle() {
+    if (!hasUnreadTitle || typeof document === 'undefined') return;
+    hasUnreadTitle = false;
+    document.title = baseDocTitle || document.title.replace(/^\[Muse 已完成\]\s*/, '');
+  }
+
+  function handleVisibilityRestore() {
+    if (typeof document !== 'undefined' && !document.hidden) clearUnreadTitle();
+  }
+
+  function notifyCompletionIfHidden(thread) {
+    if (typeof document === 'undefined' || !document.hidden) return;
+    if (!hasUnreadTitle) {
+      baseDocTitle = document.title.replace(/^\[Muse 已完成\]\s*/, '');
+      document.title = `[Muse 已完成] ${baseDocTitle}`;
+      hasUnreadTitle = true;
+    }
+    if (!notifyEnabled || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+    try {
+      const last = thread?.messages?.at(-1);
+      const ok = last?.stage === 'completed';
+      const n = new Notification(ok ? 'Muse 对话已完成' : 'Muse 对话状态更新', {
+        body: thread?.title || (ok ? '生成结果已就绪' : '请返回查看'),
+        tag: `luma-muse-${thread?.id || 'chat'}`
+      });
+      n.onclick = () => {
+        window.focus();
+        clearUnreadTitle();
+        n.close();
+      };
+    } catch {
+      // Ignore environments blocking Notification constructor.
+    }
+  }
 
   async function apiJson(path, options = {}) {
     const epoch = session().epoch;
@@ -333,6 +725,12 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     if (lightboxDialog?.open) lightboxDialog.close();
     lightboxDialog?.remove();
     lightboxDialog = null;
+  }
+
+  function closeSubDialog() {
+    if (subDialog?.open) subDialog.close();
+    subDialog?.remove();
+    subDialog = null;
   }
 
   function openLightbox(url, name) {
@@ -438,6 +836,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       const url = (type === 'image' || type === 'video') ? URL.createObjectURL(file) : '';
       pendingFiles.push({ id: `${Date.now()}-${Math.random().toString(36).slice(2)}`, file, url, type });
     }
+    if (pendingFiles.length > before) draftVersion++;
     renderPendingFiles();
     updateComposerControls();
     return pendingFiles.length - before;
@@ -479,11 +878,21 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     if (!hostEl) return;
     const listEl = hostEl.querySelector('[data-mc-threads]');
     if (!listEl) return;
+    const kw = threadFilter.trim().toLowerCase();
+    const visible = kw
+      ? threads.filter(item =>
+        String(item.title || '').toLowerCase().includes(kw) ||
+        String(item.accountLabel || '').toLowerCase().includes(kw))
+      : threads;
     if (!threads.length) {
       listEl.innerHTML = '<div class="mc-thread-empty">还没有对话，发送消息或点击「新建对话」开始。</div>';
       return;
     }
-    listEl.innerHTML = threads.map(item => {
+    if (!visible.length) {
+      listEl.innerHTML = '<div class="mc-thread-empty">没有匹配关键词的对话。</div>';
+      return;
+    }
+    listEl.innerHTML = visible.map(item => {
       const active = activeThread?.id === item.id;
       const isRunning = item.status === 'running';
       const isUnavailable = item.status === 'account_unavailable';
@@ -535,6 +944,12 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     } else if (activeThread?.status === 'account_unavailable') {
       stateChip = '<span class="mc-chip warn">原账号已不可用</span>';
     }
+    const hasMsgs = Boolean(activeThread?.messages?.length);
+    const userBtns = [
+      hasMsgs ? `<button type="button" class="button soft mc-head-btn" data-mc-handoff title="将最近上下文带到新对话">${mcIcon('arrowRight')}<span>续聊</span></button>` : '',
+      hasMsgs ? `<button type="button" class="button soft mc-head-btn ${msgSearchOpen ? 'is-active' : ''}" data-mc-msg-search-toggle aria-pressed="${msgSearchOpen}">${mcIcon('search')}<span>查找</span></button>` : '',
+      `<button type="button" class="button soft mc-head-btn ${notifyEnabled ? 'is-active' : ''}" data-mc-notify-toggle aria-pressed="${notifyEnabled}" title="后台完成时提醒">${mcIcon('bell')}<span>${notifyEnabled ? '通知已开' : '完成通知'}</span></button>`
+    ].filter(Boolean).join('');
     const adminBtns = user?.role === 'admin'
       ? `<button type="button" class="button soft mc-head-btn" data-mc-admin-settings>${mcIcon('sliders')}<span>服务与额度</span></button>
          <button type="button" class="button soft mc-head-btn" data-mc-admin-accounts>${mcIcon('users')}<span>账号池</span></button>`
@@ -546,7 +961,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           <div class="mc-header-chips">${accountChip}${stateChip}</div>
         </div>
       </div>
-      <div class="mc-header-right">${adminBtns}</div>`;
+      <div class="mc-header-right">${userBtns}${adminBtns}</div>`;
   }
 
   function createAttachmentNode(msg, att, isAssistant) {
@@ -653,15 +1068,173 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     return card;
   }
 
+  function messageFingerprint(msg, canReuse) {
+    const atts = (msg.attachments || []).map(a => `${a.id}:${a.savedGenerationId || ''}:${a.type || ''}`).join(',');
+    const u = msg.usage ? `${msg.usage.images || 0},${msg.usage.videos || 0},${msg.usage.hiddenImages || 0},${msg.usage.hiddenVideos || 0}` : '';
+    return `${msg.role}|${msg.stage || ''}|${msg.updatedAt || msg.createdAt || ''}|${msg.text || ''}|${msg.error || ''}|${u}|${atts}|${canReuse ? 1 : 0}`;
+  }
+
+  function buildMessageNode(msg, canReuse) {
+    const row = document.createElement('article');
+    row.className = `mc-msg is-${msg.role}`;
+    row.dataset.msgId = msg.id || '';
+
+    const bubble = document.createElement('div');
+    bubble.className = 'mc-bubble';
+
+    if (msg.role === 'user') {
+      if (msg.text) {
+        const textEl = document.createElement('div');
+        textEl.className = 'mc-user-text';
+        textEl.textContent = msg.text;
+        bubble.append(textEl);
+      }
+      if (msg.attachments?.length) {
+        const grid = document.createElement('div');
+        grid.className = 'mc-media-grid is-user';
+        for (const att of msg.attachments) {
+          grid.append(createAttachmentNode(msg, att, false));
+        }
+        bubble.append(grid);
+      }
+    } else {
+      const isPending = msg.stage && !['completed', 'failed', 'cancelled'].includes(msg.stage);
+      if (isPending) {
+        const prog = document.createElement('div');
+        prog.className = 'mc-progress';
+        prog.innerHTML = `<span class="mc-pulse"></span><span>${esc(msg.progressText || STAGE_LABELS[msg.stage] || '正在处理…')}</span>`;
+        bubble.append(prog);
+      }
+      if (msg.error) {
+        const errBox = document.createElement('div');
+        errBox.className = `mc-msg-error${msg.stage === 'cancelled' ? ' is-cancelled' : ''}`;
+        errBox.textContent = msg.error;
+        bubble.append(errBox);
+      }
+      if (msg.text) {
+        const md = document.createElement('div');
+        md.className = 'mc-markdown';
+        md.append(renderSafeMarkdown(msg.text, toast));
+        bubble.append(md);
+      }
+      if (msg.attachments?.length) {
+        const grid = document.createElement('div');
+        grid.className = 'mc-media-grid';
+        for (const att of msg.attachments) {
+          grid.append(createAttachmentNode(msg, att, true));
+        }
+        bubble.append(grid);
+      }
+      if (msg.stage === 'completed' && msg.usage) {
+        const parts = [];
+        if (msg.usage.images > 0) parts.push(`生图 ${msg.usage.images} 张`);
+        if (msg.usage.videos > 0) {
+          const videoAtts = (msg.attachments || []).filter(a => a.type === 'video');
+          if (videoAtts.length > 0 && msg.usage.videos > videoAtts.length) {
+            const allHaveDuration = videoAtts.every(a => Number.isFinite(a.duration) && a.duration > 0);
+            if (allHaveDuration) {
+              const totalSec = Math.round(videoAtts.reduce((sum, a) => sum + a.duration, 0));
+              parts.push(`视频 ${msg.usage.videos} 个（${videoAtts.length} 段共 ${totalSec} 秒，每 10 秒计 1 个）`);
+            } else {
+              parts.push(`视频 ${msg.usage.videos} 个（${videoAtts.length} 段成片，每 10 秒计 1 个）`);
+            }
+          } else {
+            parts.push(`视频 ${msg.usage.videos} 个`);
+          }
+        }
+        const note = document.createElement('div');
+        note.className = 'mc-usage-note';
+        const hasFiles = msg.attachments?.some(att => att.type === 'document');
+        note.textContent = parts.length ? `本轮消耗额度：${parts.join(' · ')}`
+          : hasFiles ? '文件下载不扣图片或视频额度' : '纯文字回复（不扣额度）';
+        bubble.append(note);
+
+        const hiddenParts = [];
+        if (msg.usage.hiddenImages > 0) hiddenParts.push(`${msg.usage.hiddenImages} 张图片`);
+        if (msg.usage.hiddenVideos > 0) hiddenParts.push(`${msg.usage.hiddenVideos} 个视频`);
+        if (hiddenParts.length) {
+          const warn = document.createElement('div');
+          warn.className = 'mc-hidden-warn';
+          warn.textContent = `发送本轮时对应今日额度已为 0，已隐藏 ${hiddenParts.join(' 和 ')}。`;
+          bubble.append(warn);
+        }
+      }
+    }
+
+    const foot = document.createElement('div');
+    foot.className = 'mc-msg-foot';
+    const meta = document.createElement('div');
+    meta.className = 'mc-msg-time';
+    meta.textContent = formatTime(msg.updatedAt || msg.createdAt);
+    foot.append(meta);
+
+    if (msg.text || canReuse) {
+      const actions = document.createElement('div');
+      actions.className = 'mc-msg-actions';
+      if (msg.text) {
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'mc-msg-act';
+        copyBtn.dataset.mcCopyMsg = msg.id || '';
+        copyBtn.textContent = '复制';
+        actions.append(copyBtn);
+      }
+      if (canReuse) {
+        const reuseBtn = document.createElement('button');
+        reuseBtn.type = 'button';
+        reuseBtn.className = 'mc-msg-act';
+        reuseBtn.dataset.mcReuseMsg = msg.id || '';
+        reuseBtn.textContent = '重新编辑';
+        actions.append(reuseBtn);
+      }
+      foot.append(actions);
+    }
+
+    row.append(bubble, foot);
+    return row;
+  }
+
+  function applyMsgSearchState({ scrollToCurrent = false } = {}) {
+    if (!hostEl) return;
+    const bar = hostEl.querySelector('[data-mc-msg-search]');
+    const countEl = hostEl.querySelector('[data-mc-msg-search-count]');
+    if (bar) bar.hidden = !msgSearchOpen;
+    const q = msgSearchOpen ? msgSearchQuery.trim().toLowerCase() : '';
+    const msgs = activeThread?.messages || [];
+    msgSearchHits = [];
+    if (q) {
+      for (const msg of msgs) {
+        const hay = `${msg.text || ''}\n${msg.error || ''}\n${(msg.attachments || []).map(a => a.name || '').join(' ')}`.toLowerCase();
+        if (hay.includes(q) && msg.id) msgSearchHits.push(msg.id);
+      }
+    }
+    if (!msgSearchHits.length) msgSearchIdx = -1;
+    else if (msgSearchIdx < 0 || msgSearchIdx >= msgSearchHits.length) msgSearchIdx = msgSearchHits.length - 1;
+
+    const currentId = msgSearchIdx >= 0 ? msgSearchHits[msgSearchIdx] : null;
+    for (const [id, entry] of renderedMsgNodes) {
+      entry.el.classList.toggle('is-search-hit', Boolean(q && msgSearchHits.includes(id)));
+      entry.el.classList.toggle('is-search-current', Boolean(currentId && id === currentId));
+    }
+    if (countEl) {
+      countEl.textContent = q ? (msgSearchHits.length ? `${msgSearchIdx + 1} / ${msgSearchHits.length}` : '0 处匹配') : '';
+    }
+    if (scrollToCurrent && currentId) {
+      renderedMsgNodes.get(currentId)?.el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }
+
   function renderMessages({ preserveScroll = true } = {}) {
     if (!hostEl) return;
     const box = hostEl.querySelector('[data-mc-messages]');
     if (!box) return;
     const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
-    box.replaceChildren();
-
     const msgs = activeThread?.messages || [];
+
     if (!msgs.length) {
+      renderedThreadId = activeThread?.id || null;
+      renderedMsgNodes.clear();
+      box.replaceChildren();
       const empty = document.createElement('div');
       empty.className = 'mc-empty-chat';
       empty.innerHTML = `
@@ -674,102 +1247,46 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           <button type="button" data-mc-suggest="先给我 3 个赛博茶室的视觉方案灵感，先用文字描述画面和光线细节。">先聊创意再出图</button>
         </div>`;
       box.append(empty);
+      applyMsgSearchState();
       return;
     }
 
-    for (const msg of msgs) {
-      const row = document.createElement('article');
-      row.className = `mc-msg is-${msg.role}`;
-
-      const bubble = document.createElement('div');
-      bubble.className = 'mc-bubble';
-
-      if (msg.role === 'user') {
-        if (msg.text) {
-          const textEl = document.createElement('div');
-          textEl.className = 'mc-user-text';
-          textEl.textContent = msg.text;
-          bubble.append(textEl);
-        }
-        if (msg.attachments?.length) {
-          const grid = document.createElement('div');
-          grid.className = 'mc-media-grid is-user';
-          for (const att of msg.attachments) {
-            grid.append(createAttachmentNode(msg, att, false));
-          }
-          bubble.append(grid);
-        }
-      } else {
-        const isPending = msg.stage && !['completed', 'failed', 'cancelled'].includes(msg.stage);
-        if (isPending) {
-          const prog = document.createElement('div');
-          prog.className = 'mc-progress';
-          prog.innerHTML = `<span class="mc-pulse"></span><span>${esc(msg.progressText || STAGE_LABELS[msg.stage] || '正在处理…')}</span>`;
-          bubble.append(prog);
-        }
-        if (msg.error) {
-          const errBox = document.createElement('div');
-          errBox.className = `mc-msg-error${msg.stage === 'cancelled' ? ' is-cancelled' : ''}`;
-          errBox.textContent = msg.error;
-          bubble.append(errBox);
-        }
-        if (msg.text) {
-          const md = document.createElement('div');
-          md.className = 'mc-markdown';
-          md.append(renderSafeMarkdown(msg.text, toast));
-          bubble.append(md);
-        }
-        if (msg.attachments?.length) {
-          const grid = document.createElement('div');
-          grid.className = 'mc-media-grid';
-          for (const att of msg.attachments) {
-            grid.append(createAttachmentNode(msg, att, true));
-          }
-          bubble.append(grid);
-        }
-        if (msg.stage === 'completed' && msg.usage) {
-          const parts = [];
-          if (msg.usage.images > 0) parts.push(`生图 ${msg.usage.images} 张`);
-          if (msg.usage.videos > 0) {
-            const videoAtts = (msg.attachments || []).filter(a => a.type === 'video');
-            if (videoAtts.length > 0 && msg.usage.videos > videoAtts.length) {
-              const allHaveDuration = videoAtts.every(a => Number.isFinite(a.duration) && a.duration > 0);
-              if (allHaveDuration) {
-                const totalSec = Math.round(videoAtts.reduce((sum, a) => sum + a.duration, 0));
-                parts.push(`视频 ${msg.usage.videos} 个（${videoAtts.length} 段共 ${totalSec} 秒，每 10 秒计 1 个）`);
-              } else {
-                parts.push(`视频 ${msg.usage.videos} 个（${videoAtts.length} 段成片，每 10 秒计 1 个）`);
-              }
-            } else {
-              parts.push(`视频 ${msg.usage.videos} 个`);
-            }
-          }
-          const note = document.createElement('div');
-          note.className = 'mc-usage-note';
-          const hasFiles = msg.attachments?.some(att => att.type === 'document');
-          note.textContent = parts.length ? `本轮消耗额度：${parts.join(' · ')}`
-            : hasFiles ? '文件下载不扣图片或视频额度' : '纯文字回复（不扣额度）';
-          bubble.append(note);
-
-          const hiddenParts = [];
-          if (msg.usage.hiddenImages > 0) hiddenParts.push(`${msg.usage.hiddenImages} 张图片`);
-          if (msg.usage.hiddenVideos > 0) hiddenParts.push(`${msg.usage.hiddenVideos} 个视频`);
-          if (hiddenParts.length) {
-            const warn = document.createElement('div');
-            warn.className = 'mc-hidden-warn';
-            warn.textContent = `发送本轮时对应今日额度已为 0，已隐藏 ${hiddenParts.join(' 和 ')}。`;
-            bubble.append(warn);
-          }
-        }
-      }
-
-      const meta = document.createElement('div');
-      meta.className = 'mc-msg-time';
-      meta.textContent = formatTime(msg.updatedAt || msg.createdAt);
-      row.append(bubble, meta);
-      box.append(row);
+    const curThreadId = activeThread?.id || null;
+    if (renderedThreadId !== curThreadId || box.querySelector('.mc-empty-chat')) {
+      box.replaceChildren();
+      renderedMsgNodes.clear();
+      renderedThreadId = curThreadId;
     }
 
+    const activeIds = new Set();
+    msgs.forEach((msg, idx) => {
+      const id = msg.id || `idx-${idx}`;
+      activeIds.add(id);
+      const isLastUser = msg.role === 'user' && (idx === msgs.length - 1 || idx === msgs.length - 2);
+      const isFailedReply = msg.role === 'assistant' && ['failed', 'cancelled'].includes(msg.stage);
+      const canReuse = Boolean(isLastUser || isFailedReply);
+      const fp = messageFingerprint(msg, canReuse);
+      const existing = renderedMsgNodes.get(id);
+      if (existing && existing.fp === fp && existing.el.isConnected) {
+        return;
+      }
+      const nextNode = buildMessageNode(msg, canReuse);
+      if (existing && existing.el.isConnected) {
+        existing.el.replaceWith(nextNode);
+      } else {
+        box.append(nextNode);
+      }
+      renderedMsgNodes.set(id, { fp, el: nextNode });
+    });
+
+    for (const [id, entry] of [...renderedMsgNodes.entries()]) {
+      if (!activeIds.has(id)) {
+        entry.el.remove();
+        renderedMsgNodes.delete(id);
+      }
+    }
+
+    applyMsgSearchState();
     if (!preserveScroll || nearBottom) {
       box.scrollTop = box.scrollHeight;
     }
@@ -794,6 +1311,13 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         img.src = item.url;
         img.alt = item.file.name;
         chip.append(img);
+      } else if (item.type === 'video' && item.url) {
+        const vid = document.createElement('video');
+        vid.src = item.url;
+        vid.muted = true;
+        vid.playsInline = true;
+        vid.preload = 'metadata';
+        chip.append(vid);
       } else {
         const iconSpan = document.createElement('span');
         iconSpan.className = 'mc-pending-icon';
@@ -816,12 +1340,358 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       rmBtn.addEventListener('click', () => {
         if (item.url) URL.revokeObjectURL(item.url);
         pendingFiles = pendingFiles.filter(p => p.id !== item.id);
+        draftVersion++;
         renderPendingFiles();
         updateComposerControls();
       });
 
       chip.append(info, rmBtn);
       strip.append(chip);
+    }
+  }
+
+  function renderQuickStrip() {
+    if (!hostEl) return;
+    const strip = hostEl.querySelector('[data-mc-quick-strip]');
+    if (!strip) return;
+    const pills = quickPrompts.map(item =>
+      `<button type="button" class="mc-quick-pill" data-mc-quick-id="${esc(item.id)}" title="单击填入，Shift+单击直接发送">${esc(item.label)}</button>`
+    ).join('');
+    const cardBtn = `<button type="button" class="mc-quick-pill is-card" data-mc-open-cards>${mcIcon('layers')} 记忆卡${attachedCardIds.size ? ` (${attachedCardIds.size})` : ''}</button>`;
+    const manageBtn = '<button type="button" class="mc-quick-pill is-manage" data-mc-open-quick>+ 管理</button>';
+    strip.innerHTML = `${cardBtn}${pills}${manageBtn}`;
+  }
+
+  function renderAttachedCards() {
+    if (!hostEl) return;
+    const el = hostEl.querySelector('[data-mc-attached-cards]');
+    if (!el) return;
+    const active = contextCards.filter(c => attachedCardIds.has(c.id));
+    if (!active.length) {
+      el.hidden = true;
+      el.replaceChildren();
+      return;
+    }
+    el.hidden = false;
+    el.innerHTML = active.map(c =>
+      `<span class="mc-card-chip"><span>${esc(c.title)}</span><button type="button" data-mc-detach-card="${esc(c.id)}" aria-label="取消附带 ${esc(c.title)}">${mcIcon('x')}</button></span>`
+    ).join('');
+  }
+
+  function closeSlashMenu() {
+    slashItems = [];
+    slashActiveIdx = 0;
+    const menu = hostEl?.querySelector('[data-mc-slash-menu]');
+    const ta = hostEl?.querySelector('[data-mc-input]');
+    if (menu) {
+      menu.hidden = true;
+      menu.replaceChildren();
+    }
+    if (ta) {
+      ta.removeAttribute('aria-activedescendant');
+      ta.setAttribute('aria-expanded', 'false');
+    }
+  }
+
+  function updateSlashMenu() {
+    if (!hostEl) return;
+    const ta = hostEl.querySelector('[data-mc-input]');
+    const menu = hostEl.querySelector('[data-mc-slash-menu]');
+    if (!ta || !menu) return;
+    const val = ta.value || '';
+    if (!val.startsWith('/') || val.includes('\n') || val.includes(' ')) {
+      closeSlashMenu();
+      return;
+    }
+    const kw = val.slice(1).trim().toLowerCase();
+    const candidates = [
+      ...quickPrompts.map(q => ({ kind: 'quick', slug: q.slug || q.label, title: q.label, content: q.content })),
+      ...contextCards.map(c => ({ kind: 'card', id: c.id, slug: c.slug || c.title, title: `记忆卡 · ${c.title}`, content: c.content }))
+    ].filter(item => !kw || item.slug.toLowerCase().includes(kw) || item.title.toLowerCase().includes(kw));
+
+    if (!candidates.length) {
+      closeSlashMenu();
+      return;
+    }
+    slashItems = candidates.slice(0, 8);
+    if (slashActiveIdx >= slashItems.length) slashActiveIdx = 0;
+    menu.hidden = false;
+    ta.setAttribute('aria-expanded', 'true');
+    menu.innerHTML = slashItems.map((item, idx) => {
+      const optId = `mc-slash-opt-${idx}`;
+      const active = idx === slashActiveIdx;
+      return `<button type="button" id="${optId}" role="option" aria-selected="${active}" class="mc-slash-opt${active ? ' is-active' : ''}" data-mc-slash-idx="${idx}"><code>/${esc(item.slug)}</code><strong>${esc(item.title)}</strong><span>${esc(item.content.slice(0, 60))}</span></button>`;
+    }).join('');
+    ta.setAttribute('aria-activedescendant', `mc-slash-opt-${slashActiveIdx}`);
+    menu.querySelector('.mc-slash-opt.is-active')?.scrollIntoView({ block: 'nearest' });
+  }
+
+  function applySlashChoice(idx) {
+    const item = slashItems[idx];
+    const ta = hostEl?.querySelector('[data-mc-input]');
+    if (!item || !ta) return false;
+    ta.value = item.content;
+    draftText = item.content;
+    draftVersion++;
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.min(180, ta.scrollHeight)}px`;
+    closeSlashMenu();
+    ta.focus();
+    return true;
+  }
+
+  function openQuickPromptManager() {
+    if (!hostEl) return;
+    closeSubDialog();
+    const dlg = document.createElement('dialog');
+    dlg.className = 'mc-lightbox mc-cards-dialog';
+    dlg.setAttribute('closedby', 'any');
+
+    const renderBody = () => {
+      dlg.innerHTML = `<div class="mini-form mc-admin-modal" style="padding:18px;">
+        <button type="button" class="icon-button close" data-mc-sub-close aria-label="关闭">${mcIcon('x')}</button>
+        <h2>管理快捷提示词胶囊</h2>
+        <p class="generation-help">在输入框上方一键填入；按住 <code>Shift</code> 点击胶囊可直接发送；输入 <code>/关键词</code> 也可快速匹配。</p>
+        ${renderLegacyNoticeHtml()}
+        <div class="mc-cards-list">${quickPrompts.map(q => `
+          <div class="mc-card-item">
+            <div class="mc-card-item-head"><strong>${esc(q.label)}</strong><code>/${esc(q.slug || q.label)}</code></div>
+            <p class="mc-card-item-body">${esc(q.content)}</p>
+            <div class="mc-card-item-actions"><button type="button" class="button soft" data-mc-qp-del="${esc(q.id)}">删除</button></div>
+          </div>`).join('') || '<p class="generation-help">暂无快捷胶囊。</p>'}
+        </div>
+        <form class="mc-admin-section" data-mc-qp-form>
+          <h3>新增快捷指令</h3>
+          <div class="mc-admin-row">
+            <label class="field">胶囊名称<input name="label" maxlength="24" required placeholder="例如：竖屏海报"></label>
+            <label class="field">斜杠简写（选填）<input name="slug" maxlength="24" placeholder="例如：poster"></label>
+          </div>
+          <label class="field">提示词模板内容<textarea name="content" rows="3" maxlength="4000" required placeholder="输入要填入的提示词内容…"></textarea></label>
+          <div class="access-actions"><button type="submit" class="button dark">添加胶囊</button></div>
+        </form>
+      </div>`;
+    };
+    renderBody();
+    dlg.addEventListener('click', event => {
+      if (event.target === dlg || event.target.closest('[data-mc-sub-close]')) {
+        dlg.close();
+        return;
+      }
+      const legBtn = event.target.closest('[data-mc-legacy-import],[data-mc-legacy-clear],[data-mc-legacy-ignore]');
+      if (legBtn && handleLegacyAction(legBtn, renderBody)) return;
+      const del = event.target.closest('[data-mc-qp-del]');
+      if (del) {
+        const nextQp = quickPrompts.filter(q => q.id !== del.dataset.mcQpDel);
+        if (!writeLocalList(userStorageKey(LS_QUICK_PROMPTS, activeStorageUid), nextQp)) {
+          toast('删除失败：无法写入浏览器本地存储，请重试。');
+          return;
+        }
+        quickPrompts = nextQp;
+        renderQuickStrip();
+        renderBody();
+      }
+    });
+    dlg.addEventListener('submit', event => {
+      const form = event.target.closest('[data-mc-qp-form]');
+      if (!form) return;
+      event.preventDefault();
+      const label = form.elements.label.value.trim().slice(0, 24);
+      const slug = slugifyCardName(form.elements.slug.value.trim() || label);
+      const content = form.elements.content.value.trim().slice(0, 4000);
+      if (!label || !content) return;
+      const nextQp = [...quickPrompts, { id: `qp-${Date.now()}`, slug, label, content }];
+      if (!writeLocalList(userStorageKey(LS_QUICK_PROMPTS, activeStorageUid), nextQp)) {
+        toast('保存快捷词条失败：浏览器本地存储不可用或空间已满，请重试。');
+        return;
+      }
+      quickPrompts = nextQp;
+      renderQuickStrip();
+      renderBody();
+      toast(`已保存快捷词条「${label}」`);
+    });
+    dlg.addEventListener('close', () => {
+      dlg.remove();
+      if (subDialog === dlg) subDialog = null;
+    }, { once: true });
+    hostEl.append(dlg);
+    subDialog = dlg;
+    dlg.showModal();
+  }
+
+  function openContextCardsManager() {
+    if (!hostEl) return;
+    closeSubDialog();
+    const dlg = document.createElement('dialog');
+    dlg.className = 'mc-lightbox mc-cards-dialog';
+    dlg.setAttribute('closedby', 'any');
+
+    const renderBody = () => {
+      dlg.innerHTML = `<div class="mini-form mc-admin-modal" style="padding:18px;">
+        <button type="button" class="icon-button close" data-mc-sub-close aria-label="关闭">${mcIcon('x')}</button>
+        <h2>创作记忆卡</h2>
+        <p class="generation-help">保存常用角色设定、画风偏好或项目背景，可勾选「本轮附带」或导入/导出标准 <code>SKILL.md</code>。</p>
+        ${renderLegacyNoticeHtml()}
+        <div class="mc-cards-list">${contextCards.map(c => {
+          const attached = attachedCardIds.has(c.id);
+          return `<div class="mc-card-item">
+            <div class="mc-card-item-head"><strong>${esc(c.title)}</strong><code>/${esc(c.slug)} · ${esc(c.category)}</code></div>
+            <p class="mc-card-item-body">${esc(c.content)}</p>
+            <div class="mc-card-item-actions">
+              <button type="button" class="button ${attached ? 'dark' : 'soft'}" data-mc-cc-attach="${esc(c.id)}">${attached ? '已附带（点击取消）' : '本轮附带'}</button>
+              <button type="button" class="button soft" data-mc-cc-fill="${esc(c.id)}">填入输入框</button>
+              <button type="button" class="button soft" data-mc-cc-export="${esc(c.id)}">复制 SKILL.md</button>
+              <button type="button" class="button soft" data-mc-cc-del="${esc(c.id)}">删除</button>
+            </div>
+          </div>`;
+        }).join('') || '<p class="generation-help">暂无记忆卡。</p>'}
+        </div>
+        <form class="mc-admin-section" data-mc-cc-form>
+          <h3>新建 / 导入 SKILL.md 记忆卡</h3>
+          <div class="mc-admin-row">
+            <label class="field">卡片标题<input name="title" maxlength="48" placeholder="例如：赛博主角设定（导入 SKILL.md 可留空）"></label>
+            <label class="field">分类<select name="category">
+              <option value="style">视觉风格</option>
+              <option value="character">角色设定</option>
+              <option value="project">项目背景</option>
+              <option value="profile">个人偏好</option>
+              <option value="custom">自定义</option>
+            </select></label>
+          </div>
+          <label class="field">卡片内容（支持直接粘贴带 <code>---</code> 的 SKILL.md 文档）<textarea name="content" rows="4" maxlength="4000" required placeholder="输入背景描述或粘贴 SKILL.md…"></textarea></label>
+          <div class="access-actions"><button type="submit" class="button dark">保存记忆卡</button></div>
+        </form>
+      </div>`;
+    };
+    renderBody();
+    dlg.addEventListener('click', event => {
+      if (event.target === dlg || event.target.closest('[data-mc-sub-close]')) {
+        dlg.close();
+        return;
+      }
+      const legBtn = event.target.closest('[data-mc-legacy-import],[data-mc-legacy-clear],[data-mc-legacy-ignore]');
+      if (legBtn && handleLegacyAction(legBtn, renderBody)) return;
+      const attBtn = event.target.closest('[data-mc-cc-attach]');
+      if (attBtn) {
+        const id = attBtn.dataset.mcCcAttach;
+        if (attachedCardIds.has(id)) attachedCardIds.delete(id);
+        else attachedCardIds.add(id);
+        draftVersion++;
+        renderAttachedCards();
+        renderQuickStrip();
+        renderBody();
+        return;
+      }
+      const fillBtn = event.target.closest('[data-mc-cc-fill]');
+      if (fillBtn) {
+        const card = contextCards.find(c => c.id === fillBtn.dataset.mcCcFill);
+        const ta = hostEl?.querySelector('[data-mc-input]');
+        if (card && ta) {
+          ta.value = card.content;
+          draftText = card.content;
+          draftVersion++;
+          closeSlashMenu();
+          ta.style.height = 'auto';
+          ta.style.height = `${Math.min(180, ta.scrollHeight)}px`;
+          dlg.close();
+          ta.focus();
+        }
+        return;
+      }
+      const expBtn = event.target.closest('[data-mc-cc-export]');
+      if (expBtn) {
+        const card = contextCards.find(c => c.id === expBtn.dataset.mcCcExport);
+        if (card) {
+          navigator.clipboard?.writeText(serializeSkillMarkdownLite(card)).then(() => toast('已复制为 SKILL.md 格式'), () => toast('复制失败'));
+        }
+        return;
+      }
+      const delBtn = event.target.closest('[data-mc-cc-del]');
+      if (delBtn) {
+        const id = delBtn.dataset.mcCcDel;
+        const nextCards = contextCards.filter(c => c.id !== id);
+        if (!writeLocalList(userStorageKey(LS_CONTEXT_CARDS, activeStorageUid), nextCards)) {
+          toast('删除记忆卡失败：无法写入浏览器本地存储，请重试。');
+          return;
+        }
+        if (attachedCardIds.delete(id)) draftVersion++;
+        contextCards = nextCards;
+        renderAttachedCards();
+        renderQuickStrip();
+        renderBody();
+      }
+    });
+    dlg.addEventListener('submit', event => {
+      const form = event.target.closest('[data-mc-cc-form]');
+      if (!form) return;
+      event.preventDefault();
+      const rawContent = form.elements.content.value;
+      const rawTitle = form.elements.title.value.trim();
+      const rawCategory = form.elements.category.value;
+      try {
+        const item = rawContent.trim().startsWith('---')
+          ? parseSkillMarkdownLite(rawContent, rawTitle || '导入记忆卡')
+          : {
+            title: (rawTitle || '未命名记忆卡').slice(0, 48),
+            slug: slugifyCardName(rawTitle || 'card'),
+            category: rawCategory || 'custom',
+            content: rawContent.trim().slice(0, 4000)
+          };
+        if (!item.content) throw new Error('记忆卡正文不能为空。');
+        const nextCards = [...contextCards, { id: `cc-${Date.now()}`, ...item }];
+        if (!writeLocalList(userStorageKey(LS_CONTEXT_CARDS, activeStorageUid), nextCards)) {
+          toast('保存记忆卡失败：浏览器本地存储不可用或空间已满，请重试。');
+          return;
+        }
+        contextCards = nextCards;
+        renderQuickStrip();
+        renderBody();
+        toast(`已保存记忆卡「${item.title}」`);
+      } catch (err) {
+        toast(err.message || '保存记忆卡失败。');
+      }
+    });
+    dlg.addEventListener('close', () => {
+      dlg.remove();
+      if (subDialog === dlg) subDialog = null;
+    }, { once: true });
+    hostEl.append(dlg);
+    subDialog = dlg;
+    dlg.showModal();
+  }
+
+  async function handleHandoff() {
+    if (!activeThread || !activeThread.messages?.length) return;
+    const source = activeThread;
+    const startThreadId = source.id;
+    const startEpoch = session().epoch;
+    const startUserId = session().user?.id || null;
+    const startDraftVersion = draftVersion;
+    const handoffText = buildHandoffText(source);
+    const title = `续聊：${String(source.title || '未命名对话').slice(0, 60)}`.slice(0, 70);
+    const created = await createNewThread({
+      switchTo: true,
+      title,
+      shouldSwitch: () =>
+        mounted &&
+        session().epoch === startEpoch &&
+        (session().user?.id || null) === startUserId &&
+        activeThread?.id === startThreadId &&
+        draftVersion === startDraftVersion
+    });
+    if (!created || !mounted) return;
+    if (session().epoch !== startEpoch || (session().user?.id || null) !== startUserId) return;
+    if (activeThread?.id !== created.id || draftVersion !== startDraftVersion) return;
+    const ta = hostEl?.querySelector('[data-mc-input]');
+    if (ta && !(ta.value || '').trim()) {
+      ta.value = handoffText;
+      draftText = handoffText;
+      draftVersion++;
+      closeSlashMenu();
+      ta.style.height = 'auto';
+      ta.style.height = `${Math.min(180, ta.scrollHeight)}px`;
+      ta.focus();
+      ta.setSelectionRange(handoffText.length, handoffText.length);
+      toast('已新建对话并填入上下文摘要，补充下一句后发送即可。');
     }
   }
 
@@ -845,7 +1715,11 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       if (isUnavailable) {
         bannerEl.hidden = false;
         bannerEl.className = 'mc-banner warn';
-        bannerEl.innerHTML = `<span>${esc(activeThread.unavailableReason || '该对话原绑定的 Muse 账号已不可用，无法继续在原上下文发送。')}</span><button type="button" class="button dark" data-mc-new-thread>新开对话继续</button>`;
+        const hasContext = Boolean(activeThread?.messages?.length);
+        bannerEl.innerHTML = `<span>${esc(activeThread.unavailableReason || '该对话原绑定的 Muse 账号已不可用，无法继续在原上下文发送。')}</span>` +
+          `<div style="display:flex;gap:8px;flex-shrink:0;">` +
+          (hasContext ? `<button type="button" class="button dark" data-mc-handoff>带上下文续聊</button>` : '') +
+          `<button type="button" class="button ${hasContext ? 'soft' : 'dark'}" data-mc-new-thread>新开空白对话</button></div>`;
       } else if (serviceBlocked) {
         bannerEl.hidden = false;
         bannerEl.className = 'mc-banner warn';
@@ -904,12 +1778,22 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           renderQuotaCard();
         }
         if (data.thread) {
-          activeThread = data.thread;
+          const wasRunning = activeThread.status === 'running';
+          const prevThreadId = activeThread?.id || null;
+      activeThread = data.thread;
+      if (prevThreadId !== activeThread?.id) {
+        attachedCardIds.clear();
+        renderAttachedCards();
+        renderQuickStrip();
+      }
           upsertThreadSummary(activeThread);
           renderThreadList();
           renderHeader();
           renderMessages({ preserveScroll: true });
           updateComposerControls();
+          if (wasRunning && activeThread.status !== 'running') {
+            notifyCompletionIfHidden(activeThread);
+          }
         }
       } catch {
         // Keep retrying during transient hiccups while active thread is running.
@@ -927,7 +1811,13 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     try {
       const data = await apiJson(`api/muse-chat/threads/${threadId}`);
       if (!mounted || seq !== mountSeq) return;
+      const prevThreadId = activeThread?.id || null;
       activeThread = data.thread;
+      if (prevThreadId !== activeThread?.id) {
+        attachedCardIds.clear();
+        renderAttachedCards();
+        renderQuickStrip();
+      }
       if (data.quota && statusData) statusData.quota = data.quota;
       upsertThreadSummary(activeThread);
       drawerOpen = false;
@@ -945,16 +1835,23 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     }
   }
 
-  async function createNewThread({ switchTo = true } = {}) {
+  async function createNewThread({ switchTo = true, title, clearCards = true, shouldSwitch = null } = {}) {
     if (switchTo) cancelReferenceDownloads();
     const seq = switchTo ? ++mountSeq : mountSeq;
     try {
-      const data = await apiJson('api/muse-chat/threads', { method: 'POST', body: {} });
+      const body = title ? { title } : {};
+      const data = await apiJson('api/muse-chat/threads', { method: 'POST', body });
       const created = data.thread;
       if (!mounted) return null;
       upsertThreadSummary(created);
-      if (switchTo && seq === mountSeq) {
+      const canSwitch = switchTo && seq === mountSeq && (!shouldSwitch || shouldSwitch());
+      if (canSwitch) {
         activeThread = created;
+        if (clearCards) {
+          attachedCardIds.clear();
+          renderAttachedCards();
+          renderQuickStrip();
+        }
         clearPoll();
         drawerOpen = false;
         hostEl?.querySelector('.mc-shell')?.classList.remove('drawer-open');
@@ -977,25 +1874,31 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   async function handleSend() {
     if (sending || !hostEl) return;
     const textarea = hostEl.querySelector('[data-mc-input]');
-    const text = textarea ? textarea.value : draftText;
-    if (!text.trim() && !pendingFiles.length) {
+    const rawText = textarea ? textarea.value : draftText;
+    if (!rawText.trim() && !pendingFiles.length) {
       toast('请输入消息内容或至少附带 1 个参考素材。');
       textarea?.focus();
       return;
     }
+    const activeCards = contextCards.filter(c => attachedCardIds.has(c.id));
+    const cardPrefix = activeCards.length
+      ? `[创作记忆卡]\n${activeCards.map(c => `【${c.title}】${c.content}`).join('\n')}\n\n`
+      : '';
+    const text = cardPrefix ? `${cardPrefix}${rawText}` : rawText;
     if (text.length > MAX_PROMPT_CHARS) {
-      toast(`消息文本不能超过 ${MAX_PROMPT_CHARS} 字符。`);
+      toast(`消息文本（含附带记忆卡）不能超过 ${MAX_PROMPT_CHARS} 字符。`);
       return;
     }
 
     sending = true;
+    const usedCardIds = activeCards.map(c => c.id);
     const filesSnapshot = pendingFiles.slice();
     let selection = mountSeq;
     updateComposerControls();
     try {
       let targetThread = activeThread;
       if (!targetThread) {
-        const creation = createNewThread({ switchTo: true });
+        const creation = createNewThread({ switchTo: true, clearCards: false });
         selection = mountSeq;
         targetThread = await creation;
         if (!targetThread) return;
@@ -1025,10 +1928,11 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       renderThreadList();
       if (activeThread?.id !== targetThread.id) return;
       if (selection === mountSeq) {
-        if (textarea?.value === text) {
+        if (textarea?.value === rawText) {
           draftText = '';
           textarea.value = '';
           textarea.style.height = 'auto';
+          closeSlashMenu();
         }
         pendingFiles = pendingFiles.filter(item => {
           if (!filesSnapshot.includes(item)) return true;
@@ -1036,6 +1940,9 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           return false;
         });
         renderPendingFiles();
+        for (const cid of usedCardIds) attachedCardIds.delete(cid);
+        renderAttachedCards();
+        renderQuickStrip();
       }
       if (resp.quota && statusData) statusData.quota = resp.quota;
       if (resp.thread?.version >= activeThread.version) activeThread = resp.thread;
@@ -1085,17 +1992,31 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         <div class="mc-sidebar-top">
           <button type="button" class="button dark mc-new-btn" data-mc-new-thread>${mcIcon('plus')}<span>新建对话</span></button>
           <div class="mc-quota-card" data-mc-quota></div>
+          <div class="mc-thread-search">
+            <input type="search" value="${esc(threadFilter)}" placeholder="搜索对话标题或账号…" aria-label="搜索对话" data-mc-thread-search>
+            <button type="button" class="mc-thread-search-clear" data-mc-thread-search-clear aria-label="清空搜索" ${threadFilter ? '' : 'hidden'}>${mcIcon('x')}</button>
+          </div>
         </div>
         <div class="mc-thread-list" data-mc-threads></div>
       </aside>
       <section class="mc-main" aria-label="Muse 对话窗口">
         <header class="mc-header" data-mc-header></header>
+        <div class="mc-msg-search" data-mc-msg-search ${msgSearchOpen ? '' : 'hidden'}>
+          <input type="search" value="${esc(msgSearchQuery)}" placeholder="搜索当前对话中的消息内容…" aria-label="搜索当前对话" data-mc-msg-search-input>
+          <span class="mc-msg-search-count" data-mc-msg-search-count></span>
+          <button type="button" class="button soft" data-mc-msg-search-prev>上一处</button>
+          <button type="button" class="button soft" data-mc-msg-search-next>下一处</button>
+          <button type="button" class="icon-button" data-mc-msg-search-close aria-label="关闭搜索">${mcIcon('x')}</button>
+        </div>
         <div class="mc-messages" data-mc-messages></div>
         <div class="mc-banner" data-mc-banner hidden></div>
         <div class="mc-composer">
+          <div class="mc-slash-menu" id="mc-slash-listbox" role="listbox" aria-label="快捷指令模板" data-mc-slash-menu hidden></div>
+          <div class="mc-quick-strip" data-mc-quick-strip></div>
+          <div class="mc-attached-cards" data-mc-attached-cards hidden></div>
           <div class="mc-pending-files" data-mc-pending hidden></div>
           <div class="mc-composer-box">
-            <textarea rows="2" maxlength="${MAX_PROMPT_CHARS}" placeholder="向 Muse 发送消息，也可以粘贴或拖入参考文件…（Enter 发送，Shift+Enter 换行）" data-mc-input></textarea>
+            <textarea rows="2" maxlength="${MAX_PROMPT_CHARS}" placeholder="向 Muse 发送消息，输入 / 唤起快捷模板，也可粘贴或拖入参考文件…（Enter 发送，Shift+Enter 换行）" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="mc-slash-listbox" data-mc-input></textarea>
             <div class="mc-composer-bar">
               <div class="mc-composer-left">
                 <input type="file" hidden multiple data-mc-file-input>
@@ -1116,16 +2037,71 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     const textarea = hostEl.querySelector('[data-mc-input]');
     const fileInput = hostEl.querySelector('[data-mc-file-input]');
     const composer = hostEl.querySelector('.mc-composer');
+    const threadSearchInput = hostEl.querySelector('[data-mc-thread-search]');
+    const threadSearchClear = hostEl.querySelector('[data-mc-thread-search-clear]');
+    const msgSearchInput = hostEl.querySelector('[data-mc-msg-search-input]');
 
     if (textarea && draftText) textarea.value = draftText;
 
+    threadSearchInput?.addEventListener('input', () => {
+      threadFilter = threadSearchInput.value;
+      if (threadSearchClear) threadSearchClear.hidden = !threadFilter;
+      renderThreadList();
+    });
+
+    msgSearchInput?.addEventListener('input', () => {
+      msgSearchQuery = msgSearchInput.value;
+      msgSearchIdx = -1;
+      applyMsgSearchState({ scrollToCurrent: true });
+    });
+    msgSearchInput?.addEventListener('keydown', event => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        if (!msgSearchHits.length) return;
+        msgSearchIdx = event.shiftKey
+          ? (msgSearchIdx - 1 + msgSearchHits.length) % msgSearchHits.length
+          : (msgSearchIdx + 1) % msgSearchHits.length;
+        applyMsgSearchState({ scrollToCurrent: true });
+      } else if (event.key === 'Escape') {
+        msgSearchOpen = false;
+        renderHeader();
+        applyMsgSearchState();
+      }
+    });
+
     textarea?.addEventListener('input', () => {
       draftText = textarea.value;
+      draftVersion++;
       textarea.style.height = 'auto';
       textarea.style.height = `${Math.min(180, textarea.scrollHeight)}px`;
+      updateSlashMenu();
     });
 
     textarea?.addEventListener('keydown', event => {
+      if (slashItems.length) {
+        if (event.key === 'ArrowDown') {
+          event.preventDefault();
+          slashActiveIdx = (slashActiveIdx + 1) % slashItems.length;
+          updateSlashMenu();
+          return;
+        }
+        if (event.key === 'ArrowUp') {
+          event.preventDefault();
+          slashActiveIdx = (slashActiveIdx - 1 + slashItems.length) % slashItems.length;
+          updateSlashMenu();
+          return;
+        }
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          closeSlashMenu();
+          return;
+        }
+        if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey && !event.isComposing) {
+          event.preventDefault();
+          applySlashChoice(slashActiveIdx);
+          return;
+        }
+      }
       if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
         void handleSend();
@@ -1176,6 +2152,124 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         shell.classList.toggle('drawer-open', drawerOpen);
         return;
       }
+      if (btn.matches('[data-mc-thread-search-clear]')) {
+        threadFilter = '';
+        if (threadSearchInput) threadSearchInput.value = '';
+        btn.hidden = true;
+        renderThreadList();
+        return;
+      }
+      if (btn.matches('[data-mc-msg-search-toggle]')) {
+        msgSearchOpen = !msgSearchOpen;
+        renderHeader();
+        applyMsgSearchState({ scrollToCurrent: msgSearchOpen });
+        if (msgSearchOpen) hostEl.querySelector('[data-mc-msg-search-input]')?.focus();
+        return;
+      }
+      if (btn.matches('[data-mc-msg-search-close]')) {
+        msgSearchOpen = false;
+        renderHeader();
+        applyMsgSearchState();
+        return;
+      }
+      if (btn.matches('[data-mc-msg-search-prev]')) {
+        if (!msgSearchHits.length) return;
+        msgSearchIdx = (msgSearchIdx - 1 + msgSearchHits.length) % msgSearchHits.length;
+        applyMsgSearchState({ scrollToCurrent: true });
+        return;
+      }
+      if (btn.matches('[data-mc-msg-search-next]')) {
+        if (!msgSearchHits.length) return;
+        msgSearchIdx = (msgSearchIdx + 1) % msgSearchHits.length;
+        applyMsgSearchState({ scrollToCurrent: true });
+        return;
+      }
+      if (btn.matches('[data-mc-notify-toggle]')) {
+        if (notifyEnabled) {
+          if (!writeLocalFlag(userStorageKey(LS_NOTIFY_ENABLED, activeStorageUid), false)) {
+            toast('保存通知偏好失败，请检查浏览器本地存储。');
+            return;
+          }
+          notifyEnabled = false;
+          renderHeader();
+          toast('已关闭后台完成通知');
+        } else if (typeof Notification === 'undefined') {
+          toast('当前浏览器不支持桌面通知，仍会在标签页标题提示。');
+        } else {
+          const perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission().catch(() => 'denied');
+          const nextNotify = perm === 'granted';
+          if (!writeLocalFlag(userStorageKey(LS_NOTIFY_ENABLED, activeStorageUid), nextNotify)) {
+            toast('保存通知偏好失败，请检查浏览器本地存储。');
+            return;
+          }
+          notifyEnabled = nextNotify;
+          renderHeader();
+          toast(notifyEnabled ? '已开启后台生成完成桌面通知' : '未获得浏览器通知权限，将仅在标签页标题提示');
+        }
+        return;
+      }
+      if (btn.matches('[data-mc-handoff]')) {
+        void handleHandoff();
+        return;
+      }
+      if (btn.matches('[data-mc-open-cards]')) {
+        openContextCardsManager();
+        return;
+      }
+      if (btn.matches('[data-mc-open-quick]')) {
+        openQuickPromptManager();
+        return;
+      }
+      if (btn.dataset.mcDetachCard) {
+        if (attachedCardIds.delete(btn.dataset.mcDetachCard)) draftVersion++;
+        renderAttachedCards();
+        renderQuickStrip();
+        return;
+      }
+      if (btn.dataset.mcSlashIdx !== undefined) {
+        applySlashChoice(Number(btn.dataset.mcSlashIdx));
+        return;
+      }
+      if (btn.dataset.mcQuickId && textarea) {
+        const item = quickPrompts.find(q => q.id === btn.dataset.mcQuickId);
+        if (!item) return;
+        textarea.value = item.content;
+        draftText = item.content;
+        draftVersion++;
+        closeSlashMenu();
+        textarea.style.height = 'auto';
+        taResize(textarea);
+        textarea.focus();
+        if (event.shiftKey) void handleSend();
+        return;
+      }
+      if (btn.dataset.mcCopyMsg) {
+        const m = activeThread?.messages?.find(item => item.id === btn.dataset.mcCopyMsg);
+        if (m?.text) {
+          navigator.clipboard?.writeText(m.text).then(() => toast('消息内容已复制'), () => toast('复制失败'));
+        }
+        return;
+      }
+      if (btn.dataset.mcReuseMsg && textarea) {
+        const msgs = activeThread?.messages || [];
+        const target = msgs.find(item => item.id === btn.dataset.mcReuseMsg);
+        let sourceText = '';
+        if (target?.role === 'user') sourceText = target.text || '';
+        else if (target?.turnId) {
+          const userTurn = msgs.find(item => item.role === 'user' && item.turnId === target.turnId);
+          sourceText = userTurn?.text || '';
+        }
+        if (sourceText) {
+          textarea.value = sourceText;
+          draftText = sourceText;
+          draftVersion++;
+          closeSlashMenu();
+          taResize(textarea);
+          textarea.focus();
+          toast('已填入输入框，可修改后重新发送');
+        }
+        return;
+      }
       if (btn.matches('[data-mc-new-thread]')) {
         void createNewThread({ switchTo: true });
         return;
@@ -1203,6 +2297,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       if (btn.matches('[data-mc-suggest]') && textarea) {
         textarea.value = btn.dataset.mcSuggest || '';
         draftText = textarea.value;
+        draftVersion++;
+        closeSlashMenu();
         textarea.focus();
         return;
       }
@@ -1251,6 +2347,11 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       }
     });
 
+    function taResize(ta) {
+      ta.style.height = 'auto';
+      ta.style.height = `${Math.min(180, ta.scrollHeight)}px`;
+    }
+
     shell?.addEventListener('submit', async event => {
       const form = event.target.closest('[data-mc-rename-form]');
       if (!form) return;
@@ -1277,6 +2378,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     renderThreadList();
     renderHeader();
     renderMessages({ preserveScroll: false });
+    renderQuickStrip();
+    renderAttachedCards();
     renderPendingFiles();
     updateComposerControls();
   }
@@ -1286,8 +2389,14 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     hostEl = host;
     mounted = true;
     clearPoll();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleVisibilityRestore);
+      document.addEventListener('visibilitychange', handleVisibilityRestore);
+      clearUnreadTitle();
+    }
     const seq = ++mountSeq;
     const { user, epoch } = session();
+    syncUserScopedState(user?.id || null);
 
     if (!user) {
       hostEl.innerHTML = `<div class="page-wrap"><div class="page-empty">${navIcon('message-square')}<h3>登录后使用 Muse 对话</h3><p>直接向 Muse 发送文字与参考文件，生成记录会自动保存在你的私有对话空间中。</p><button type="button" class="button dark" data-mc-login>登录 / 注册</button></div></div>`;
@@ -1333,16 +2442,22 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     mountSeq++;
     clearPoll();
     closeLightbox();
+    closeSubDialog();
+    clearUnreadTitle();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleVisibilityRestore);
+    }
     renamingThreadId = null;
   }
 
   function dispose() {
     unmount();
-    clearPendingFiles();
+    syncUserScopedState(null);
     statusData = null;
     threads = [];
     activeThread = null;
-    draftText = '';
+    renderedThreadId = null;
+    renderedMsgNodes.clear();
     hostEl = null;
   }
 
@@ -1480,6 +2595,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   }
 
   // ===== 管理员弹窗：服务与额度 =====
+  let quotaWriteSession;
   async function openSettings() {
     const dialog = document.querySelector('#generation-settings');
     const { user, epoch } = session();
@@ -1497,6 +2613,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       <form class="mc-admin-section" data-mc-cfg-form>
         <h3>服务开关与超时</h3>
         <label class="mc-switch"><input type="checkbox" name="enabled" disabled><span>向所有已登录用户启用「Muse 对话」入口</span></label>
+        <label class="mc-switch"><input type="checkbox" name="memoryIsolationGuard" disabled><span>新会话首轮注入隔离提示（避免公共号池跨用户引用记忆）</span></label>
+        <label class="mc-switch"><input type="checkbox" name="autoApproveSafeTools" disabled><span>自动批准可识别的低风险单次工具授权（默认关闭；未知或高风险操作停止等待）</span></label>
         <div class="mc-admin-row">
           <label class="field">单轮生成超时（秒，60–900）<input type="number" name="turnTimeoutSec" min="60" max="900" step="1" required disabled></label>
           <button type="submit" class="button dark" disabled>保存服务设置</button>
@@ -1520,9 +2638,10 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       <form class="mc-admin-section" data-mc-user-quota-form>
         <h3>单用户 Muse 额度覆盖</h3>
         <div class="mc-user-lookup">
-          <label class="field">用户 ID<input name="userId" placeholder="user-xxxxxxxx-xxxx-..." required pattern="user-[0-9a-f-]{36}"></label>
+          <label class="field">用户（邮箱、昵称或 ID）<input name="userId" placeholder="输入邮箱、昵称或 user-uuid" required></label>
           <button type="button" class="button soft" data-mc-user-lookup>查询</button>
         </div>
+        <div class="mc-user-candidates" data-mc-user-candidates hidden></div>
         <div class="access-fields">
           <label class="field">生图上限（张）<input type="number" name="imageDaily" min="0" max="9007199254740991" step="1" required></label>
           <label class="field">视频上限（个）<input type="number" name="videoDaily" min="0" max="9007199254740991" step="1" required></label>
@@ -1536,8 +2655,13 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     </div>`;
     dialog.showModal();
 
-    const alive = () => dialog.isConnected && dialog.open && session().epoch === epoch;
-    const q = sel => dialog.querySelector(sel);
+    const panel = dialog.firstElementChild;
+    const alive = () => panel.isConnected && dialog.open && dialog.contains(panel) && session().epoch === epoch;
+    const q = sel => panel.querySelector(sel);
+    if (quotaWriteSession?.epoch !== epoch || quotaWriteSession?.userId !== user.id) {
+      quotaWriteSession = { epoch, userId: user.id, pending: new Map() };
+    }
+    const pendingWritesByUid = quotaWriteSession.pending;
 
     try {
       const [cfgRes, quotaRes] = await Promise.all([
@@ -1551,8 +2675,14 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
 
       const cfgForm = q('[data-mc-cfg-form]');
       cfgForm.elements.enabled.checked = Boolean(cfgRes.config?.enabled);
+      cfgForm.elements.memoryIsolationGuard.checked = cfgRes.config?.memoryIsolationGuard !== false;
+      cfgForm.elements.autoApproveSafeTools.checked = Boolean(cfgRes.config?.autoApproveSafeTools);
       cfgForm.elements.turnTimeoutSec.value = cfgRes.config?.turnTimeoutSec ?? 480;
-      cfgForm.elements.enabled.disabled = cfgForm.elements.turnTimeoutSec.disabled = cfgForm.querySelector('[type="submit"]').disabled = false;
+      cfgForm.elements.enabled.disabled =
+        cfgForm.elements.memoryIsolationGuard.disabled =
+        cfgForm.elements.autoApproveSafeTools.disabled =
+        cfgForm.elements.turnTimeoutSec.disabled =
+        cfgForm.querySelector('[type="submit"]').disabled = false;
 
       const defaultsForm = q('[data-mc-quota-defaults-form]');
       const showQuotaDefaults = d => {
@@ -1577,6 +2707,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
             method: 'PUT',
             body: {
               enabled: cfgForm.elements.enabled.checked,
+              memoryIsolationGuard: cfgForm.elements.memoryIsolationGuard.checked,
+              autoApproveSafeTools: cfgForm.elements.autoApproveSafeTools.checked,
               turnTimeoutSec: cfgForm.elements.turnTimeoutSec.valueAsNumber
             }
           });
@@ -1623,26 +2755,177 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
 
       const userForm = q('[data-mc-user-quota-form]');
       const userStatus = q('[data-mc-user-quota-status]');
-      q('[data-mc-user-lookup]').addEventListener('click', async () => {
+      const candBox = q('[data-mc-user-candidates]');
+      const saveUserBtn = userForm.querySelector('[type="submit"]');
+      const resetUserBtn = q('[data-mc-user-reset]');
+      const USER_ID_RE = /^user-[0-9a-f-]{36}$/;
+      let quotaQuerySeq = 0;
+      let lookupInFlight = false;
+      let resolvedQuotaUid = '';
+      const candidateWrites = new WeakMap();
+
+      function isUidWriting(uid) {
+        return pendingWritesByUid.has(uid);
+      }
+
+      function acquireUidWrite(uid) {
+        let finish;
+        pendingWritesByUid.set(uid, new Promise(resolve => { finish = resolve; }));
+        return errorMessage => {
+          pendingWritesByUid.delete(uid);
+          finish(errorMessage);
+        };
+      }
+
+      function syncQuotaActionButtons() {
+        const curUid = userForm.elements.userId.value.trim();
+        const readyToSave = !lookupInFlight &&
+          Boolean(resolvedQuotaUid) &&
+          curUid === resolvedQuotaUid &&
+          !isUidWriting(resolvedQuotaUid);
+        if (saveUserBtn) saveUserBtn.disabled = !readyToSave;
+        if (resetUserBtn) resetUserBtn.disabled = !readyToSave;
+      }
+      syncQuotaActionButtons();
+
+      userForm.elements.userId.addEventListener('input', () => {
+        const curUid = userForm.elements.userId.value.trim();
+        if (resolvedQuotaUid && curUid === resolvedQuotaUid && !lookupInFlight) {
+          candBox.hidden = true;
+          candBox.innerHTML = '';
+          syncQuotaActionButtons();
+          return;
+        }
+        quotaQuerySeq++;
+        lookupInFlight = false;
+        if (curUid !== resolvedQuotaUid) {
+          resolvedQuotaUid = '';
+          userForm.elements.imageDaily.value = '';
+          userForm.elements.videoDaily.value = '';
+          userStatus.textContent = curUid ? '目标用户已变更，请先点击「查询」加载该用户当前额度。' : '';
+        }
+        candBox.hidden = true;
+        candBox.innerHTML = '';
+        syncQuotaActionButtons();
+      });
+
+      async function fetchQuotaForUid(uid, pickedUser = null, reqSeq = quotaQuerySeq, lookupWrite = null) {
+        const pending = pendingWritesByUid.get(uid);
+        const u = await apiJson(`api/admin/muse-chat/quota/${encodeURIComponent(uid)}`);
+        if (!alive() || reqSeq !== quotaQuerySeq) return;
+        userForm.elements.userId.value = uid;
+        resolvedQuotaUid = pending ? '' : uid;
+        candBox.hidden = true;
+        candBox.innerHTML = '';
+        userForm.elements.imageDaily.value = u.imageDaily;
+        userForm.elements.videoDaily.value = u.videoDaily;
+        syncQuotaActionButtons();
+        const who = pickedUser
+          ? `${pickedUser.nickname || pickedUser.email || uid}（${pickedUser.email || uid}）：`
+          : '';
+        const writeNotice = pending ? '（有写入请求尚未结束，完成后才可继续保存或重置）' : '';
+        userStatus.textContent = (u.exempt
+          ? `${who}管理员不限额度（今日已用生图 ${u.image?.used ?? 0} 张、视频 ${u.video?.used ?? 0} 个）。`
+          : `${who}${u.customLimits ? '自定义额度' : '跟随默认'}：今日生图已用 ${u.image?.used ?? 0}/${u.imageDaily}，视频已用 ${u.video?.used ?? 0}/${u.videoDaily}。`) + writeNotice;
+        if (pending || lookupWrite) {
+          // A reopened panel can see the pre-write snapshot. Only its own query may refresh it.
+          const writeError = await (pending || lookupWrite);
+          if (!alive() || reqSeq !== quotaQuerySeq) return;
+          if (pending) await fetchQuotaForUid(uid, pickedUser, reqSeq);
+          if (writeError && alive() && reqSeq === quotaQuerySeq && resolvedQuotaUid === uid) {
+            userStatus.textContent = `${writeError} ${userStatus.textContent}`;
+          }
+        }
+      }
+
+      async function lookupUserAndQuota() {
         if (!userForm.elements.userId.reportValidity()) return;
-        const uid = userForm.elements.userId.value.trim();
+        const reqSeq = ++quotaQuerySeq;
+        lookupInFlight = true;
+        resolvedQuotaUid = '';
+        userForm.elements.imageDaily.value = '';
+        userForm.elements.videoDaily.value = '';
+        syncQuotaActionButtons();
+        const query = userForm.elements.userId.value.trim();
+        candBox.hidden = true;
+        candBox.innerHTML = '';
         userStatus.textContent = '正在查询用户额度…';
         try {
-          const u = await apiJson(`api/admin/muse-chat/quota/${encodeURIComponent(uid)}`);
-          if (!alive()) return;
-          userForm.elements.imageDaily.value = u.imageDaily;
-          userForm.elements.videoDaily.value = u.videoDaily;
-          userStatus.textContent = u.exempt
-            ? `管理员不限额度（今日已用生图 ${u.image?.used ?? 0} 张、视频 ${u.video?.used ?? 0} 个）。`
-            : `${u.customLimits ? '自定义额度' : '跟随默认'}：今日生图已用 ${u.image?.used ?? 0}/${u.imageDaily}，视频已用 ${u.video?.used ?? 0}/${u.videoDaily}。`;
+          if (USER_ID_RE.test(query)) {
+            await fetchQuotaForUid(query, null, reqSeq);
+            return;
+          }
+          // A write may settle before the search resolves a nickname to a user ID.
+          const writesAtLookup = new Map(pendingWritesByUid);
+          const res = await apiJson(`api/admin/users?q=${encodeURIComponent(query)}&limit=8`);
+          if (!alive() || reqSeq !== quotaQuerySeq) return;
+          const users = Array.isArray(res?.users) ? res.users : [];
+          if (!users.length) {
+            userStatus.textContent = `未找到匹配“${query}”的用户，请尝试邮箱、昵称或完整 user-uuid。`;
+            return;
+          }
+          if (users.length === 1) {
+            await fetchQuotaForUid(users[0].id, users[0], reqSeq, writesAtLookup.get(users[0].id));
+            return;
+          }
+          candBox.innerHTML = users
+            .map(u => `<button type="button" class="mc-user-pick" data-pick-uid="${esc(u.id)}"><strong>${esc(u.nickname || '未命名')}</strong> <span>${esc(u.email || u.id)}</span> <code>${esc(u.id)}</code></button>`)
+            .join('');
+          for (const btn of candBox.querySelectorAll('[data-pick-uid]')) {
+            const write = writesAtLookup.get(btn.dataset.pickUid);
+            if (write) candidateWrites.set(btn, write);
+          }
+          candBox.hidden = false;
+          userStatus.textContent = `找到 ${users.length} 个匹配用户，请选择一位后自动加载额度：`;
         } catch (err) {
-          if (alive()) userStatus.textContent = err.message || '查询失败。';
+          if (alive() && reqSeq === quotaQuerySeq) userStatus.textContent = err.message || '查询失败。';
+        } finally {
+          if (alive() && reqSeq === quotaQuerySeq) {
+            lookupInFlight = false;
+            syncQuotaActionButtons();
+          }
         }
+      }
+
+      candBox.addEventListener('click', async event => {
+        const btn = event.target.closest('[data-pick-uid]');
+        if (!btn) return;
+        const uid = btn.dataset.pickUid || '';
+        if (!USER_ID_RE.test(uid)) return;
+        const reqSeq = ++quotaQuerySeq;
+        lookupInFlight = true;
+        resolvedQuotaUid = '';
+        userForm.elements.imageDaily.value = '';
+        userForm.elements.videoDaily.value = '';
+        syncQuotaActionButtons();
+        userStatus.textContent = '正在查询用户额度…';
+        try {
+          await fetchQuotaForUid(uid, null, reqSeq, candidateWrites.get(btn));
+        } catch (err) {
+          if (alive() && reqSeq === quotaQuerySeq) userStatus.textContent = err.message || '查询失败。';
+        } finally {
+          if (alive() && reqSeq === quotaQuerySeq) {
+            lookupInFlight = false;
+            syncQuotaActionButtons();
+          }
+        }
+      });
+
+      q('[data-mc-user-lookup]').addEventListener('click', () => {
+        void lookupUserAndQuota();
       });
 
       userForm.addEventListener('submit', async event => {
         event.preventDefault();
         const uid = userForm.elements.userId.value.trim();
+        if (lookupInFlight || isUidWriting(uid)) return;
+        if (!USER_ID_RE.test(uid) || uid !== resolvedQuotaUid) {
+          await lookupUserAndQuota();
+          return;
+        }
+        const release = acquireUidWrite(uid);
+        let writeError = '';
+        syncQuotaActionButtons();
         userStatus.textContent = '正在保存用户额度…';
         try {
           const u = await apiJson(`api/admin/muse-chat/quota/${encodeURIComponent(uid)}`, {
@@ -1653,26 +2936,54 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
             }
           });
           if (!alive()) return;
-          userStatus.textContent = `已保存 ${uid} 的 Muse 额度：生图 ${u.imageDaily} 张/天、视频 ${u.videoDaily} 个/天。`;
           if (uid === user.id && mounted) void refreshStatusOnly();
+          if (!lookupInFlight && userForm.elements.userId.value.trim() === uid) {
+            resolvedQuotaUid = uid;
+            userForm.elements.imageDaily.value = u.imageDaily;
+            userForm.elements.videoDaily.value = u.videoDaily;
+            userStatus.textContent = `已保存 ${uid} 的 Muse 额度：生图 ${u.imageDaily} 张/天、视频 ${u.videoDaily} 个/天。`;
+          }
         } catch (err) {
-          if (alive()) userStatus.textContent = err.message || '保存失败。';
+          writeError = err.message || '保存失败。';
+          if (alive() && !lookupInFlight && userForm.elements.userId.value.trim() === uid) {
+            userStatus.textContent = writeError;
+          }
+        } finally {
+          release(writeError);
+          if (alive()) syncQuotaActionButtons();
         }
       });
 
       q('[data-mc-user-reset]').addEventListener('click', async () => {
-        if (!userForm.elements.userId.reportValidity()) return;
         const uid = userForm.elements.userId.value.trim();
+        if (lookupInFlight || isUidWriting(uid)) return;
+        if (!userForm.elements.userId.reportValidity()) return;
+        if (!USER_ID_RE.test(uid) || uid !== resolvedQuotaUid) {
+          await lookupUserAndQuota();
+          return;
+        }
+        const release = acquireUidWrite(uid);
+        let writeError = '';
+        syncQuotaActionButtons();
         userStatus.textContent = '正在恢复全局默认…';
         try {
           const u = await apiJson(`api/admin/muse-chat/quota/${encodeURIComponent(uid)}`, { method: 'DELETE' });
           if (!alive()) return;
-          userForm.elements.imageDaily.value = u.imageDaily;
-          userForm.elements.videoDaily.value = u.videoDaily;
-          userStatus.textContent = `已将 ${uid} 恢复为跟随全局默认额度。`;
           if (uid === user.id && mounted) void refreshStatusOnly();
+          if (!lookupInFlight && userForm.elements.userId.value.trim() === uid) {
+            resolvedQuotaUid = uid;
+            userForm.elements.imageDaily.value = u.imageDaily;
+            userForm.elements.videoDaily.value = u.videoDaily;
+            userStatus.textContent = `已将 ${uid} 恢复为跟随全局默认额度。`;
+          }
         } catch (err) {
-          if (alive()) userStatus.textContent = err.message || '恢复失败。';
+          writeError = err.message || '恢复失败。';
+          if (alive() && !lookupInFlight && userForm.elements.userId.value.trim() === uid) {
+            userStatus.textContent = writeError;
+          }
+        } finally {
+          release(writeError);
+          if (alive()) syncQuotaActionButtons();
         }
       });
     } catch (err) {
@@ -1711,9 +3022,9 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         </div>
 
         <form class="mc-import-panel" data-mc-import-panel="single">
-          <p class="generation-help">兼容本地浏览器扩展复制出的 Cookie 行（需包含 <code>hatch_sess</code>）。</p>
+          <p class="generation-help">支持扩展「复制完整 JSON」、标准 Cookie JSON 数组、Netscape <code>cookies.txt</code> 或原生 <code>Cookie</code> 字符串（需含 <code>hatch_sess</code>，自动过滤无关域与过期项）。</p>
           <label class="field">账号标签（选填）<input name="label" maxlength="60" placeholder="例如：Muse-主号1"></label>
-          <label class="field">Cookie 字符串<textarea name="cookieText" rows="3" placeholder="hatch_sess=...; hatch_vml=..." required></textarea></label>
+          <label class="field">Cookie 数据<textarea name="cookieText" rows="3" placeholder="粘贴 Cookie JSON 数组 / cookies.txt / hatch_sess=..." required></textarea></label>
           <button type="submit" class="button dark">导入单条账号</button>
         </form>
 
@@ -1769,22 +3080,27 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
 
     function renderAccountQuota(acc) {
       const qInfo = acc.quota;
-      if (qInfo && typeof qInfo.weeklyUsedPct === 'number') {
-        const pct = Math.max(0, Math.min(100, Number(qInfo.weeklyUsedPct)));
-        const full = pct >= 100 || acc.quotaExhausted;
+      if (qInfo && (typeof qInfo.weeklyUsedPct === 'number' || qInfo.unlimited)) {
+        const pct = typeof qInfo.weeklyUsedPct === 'number' ? Math.max(0, Math.min(100, Number(qInfo.weeklyUsedPct))) : 0;
+        const full = !qInfo.unlimited && (pct >= 100 || acc.quotaExhausted);
         const metaParts = [];
         if (qInfo.weeklyReset) metaParts.push(`重置：${esc(qInfo.weeklyReset)}`);
+        else if (qInfo.weeklyResetAt) metaParts.push(`重置时间：${esc(formatEpochSec(qInfo.weeklyResetAt))}`);
         if (qInfo.checkedAt) metaParts.push(`检测于 ${esc(formatTime(qInfo.checkedAt * 1000))}`);
+        if (qInfo.source) metaParts.push(`来源：${esc(qInfo.source === 'http' ? 'HTTP 直连' : qInfo.source === 'turbopack' ? '页面数据' : qInfo.source)}`);
         const hasExtra = typeof qInfo.extraUsedPct === 'number' || Boolean(qInfo.extraLeft);
         const extraText = hasExtra
           ? `额外额度：已用 ${esc(qInfo.extraUsedPct ?? 0)}%${qInfo.extraLeft ? `（${esc(qInfo.extraLeft)}）` : ''}${qInfo.extraExpires === 'never' ? ' · 从不过期' : ''}`
           : '';
+        const quotaHeadline = qInfo.unlimited
+          ? (typeof qInfo.weeklyUsedPct === 'number' ? `无限额度（当前周用量 ${esc(pct)}%）` : '无限额度')
+          : `周额度已用 ${esc(pct)}%${acc.quotaExhausted ? '（已耗尽）' : ''}`;
         return `<div class="mc-account-quota">
           <div class="mc-account-quota-head">
             <span>${esc(qInfo.plan || '官网额度')}</span>
-            <strong>周额度已用 ${esc(pct)}%${acc.quotaExhausted ? '（已耗尽）' : ''}</strong>
+            <strong>${quotaHeadline}</strong>
           </div>
-          <div class="mc-account-quota-bar"><span class="${full ? 'is-full' : ''}" style="width:${pct}%"></span></div>
+          ${qInfo.unlimited && typeof qInfo.weeklyUsedPct !== 'number' ? '' : `<div class="mc-account-quota-bar"><span class="${full ? 'is-full' : ''}" style="width:${pct}%"></span></div>`}
           ${metaParts.length ? `<div class="mc-account-quota-meta">${metaParts.join(' · ')}</div>` : ''}
           ${extraText ? `<div class="mc-account-quota-extra">${extraText}</div>` : ''}
         </div>`;
@@ -1828,9 +3144,15 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
                   : '<span class="status-chip role">待检测</span>';
         const expText = `${formatEpochSec(acc.expiresAt)}${acc.expiresEstimated ? '（估算）' : ''}`;
         const showNote = acc.note && !(acc.quota && typeof acc.quota.weeklyUsedPct === 'number' && /^周额度已用\s+\d+(?:\.\d+)?%/.test(acc.note));
+        const detectedHint = acc.detectedName && acc.detectedName !== acc.label
+          ? ` <span class="mc-account-detected">(${esc(acc.detectedName)})</span>`
+          : '';
+        const gatewayCooldown = Number(acc.gatewayCooldownUntil || 0) > Math.floor(Date.now() / 1000)
+          ? `<span>网关降权至 ${esc(formatTime(acc.gatewayCooldownUntil * 1000))}</span>`
+          : '';
         return `<div class="mc-account-card" data-acc-id="${esc(acc.id)}">
           <div class="mc-account-head">
-            <div><strong>${esc(acc.label)}</strong> <code>${esc(acc.id)}</code></div>
+            <div><strong>${esc(acc.label)}</strong>${detectedHint} <code>${esc(acc.id)}</code></div>
             ${chip}
           </div>
           <div class="mc-account-meta">
@@ -1838,6 +3160,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
             <span>Cookie ${esc(acc.cookieCount)} 项</span>
             <span>预计过期：${esc(expText)}</span>
             ${acc.lastUsed ? `<span>最近使用：${esc(formatTime(acc.lastUsed * 1000))}</span>` : ''}
+            ${gatewayCooldown}
           </div>
           ${renderAccountQuota(acc)}
           ${showNote ? `<p class="mc-account-note">${esc(acc.note)}</p>` : ''}
