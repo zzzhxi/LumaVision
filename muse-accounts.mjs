@@ -8,8 +8,34 @@ const ESSENTIAL_COOKIES = ['hatch_sess'];
 const VML_TTL = 2 * 86400;
 const QUOTA_RUNTIME_COOLDOWN_SEC = 6 * 3600;
 const QUOTA_PROBED_COOLDOWN_SEC = 12 * 3600;
+const GATEWAY_COOLDOWN_SEC = 120;
+const DEFAULT_MUSE_SUB_ACTION_ID = '40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63';
+const AUTH_INVALIDATION_RE = /"type"\s*:\s*"checkpointRequired"|"error"\s*:\s*"Authentication required"|"invalidation"/i;
 const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36';
 const ACCOUNT_ID_RE = /^macc_[0-9a-f]{12}$/;
+
+export const MUSE_ALLOWED_COOKIE_DOMAINS = [
+  'muse.ai',
+  'metaaivm.com',
+  'meta.ai',
+  'meta.com',
+  'metaaiusercontent.com',
+  'ecto1usercontent.com',
+  'meta-agents-apps.workers.dev',
+  'facebook.com',
+  'fbsbx.com',
+  'fbcdn.net',
+  'fb.com',
+  'instagram.com',
+  'cdninstagram.com',
+  'appleid.apple.com',
+  'idmsa.apple.com'
+];
+
+const NOISE_COOKIE_SUBSTRINGS = [
+  '_ga', '_gid', '_fbp', '_fbc', 'amplitude', 'mixpanel', 'segment', 'intercom',
+  'sentry', 'datadog', 'analytics', 'telemetry', 'csrf', 'xsrf', 'locale', 'theme', 'wd', 'dpr'
+];
 
 function httpError(status, message, code) {
   const err = new HttpError(status, message);
@@ -35,6 +61,64 @@ export class MuseAccountUnavailableError extends HttpError {
 
 const isPositiveInt = value => Number.isSafeInteger(Number(value)) && Number(value) > 0;
 
+function hostMatchesDomain(host, domain) {
+  const cleanHost = String(host || '').trim().replace(/^\.+/, '').toLowerCase();
+  const cleanDomain = String(domain || '').trim().replace(/^\.+/, '').toLowerCase();
+  if (!cleanHost || !cleanDomain) return false;
+  return cleanHost === cleanDomain || cleanHost.endsWith(`.${cleanDomain}`);
+}
+
+export function isMuseAllowedCookieDomain(domain) {
+  return MUSE_ALLOWED_COOKIE_DOMAINS.some(allowed => hostMatchesDomain(domain, allowed));
+}
+
+function isNoiseCookieName(name) {
+  const lower = String(name || '').trim().toLowerCase();
+  return NOISE_COOKIE_SUBSTRINGS.some(sub => lower === sub || lower.includes(sub));
+}
+
+function isAuthCookieName(name) {
+  const lower = String(name || '').trim().toLowerCase();
+  if (lower === 'hatch_sess' || lower === 'hatch_vml' || lower === 'hatch_gw') return true;
+  const keywords = ['session', 'sess', 'token', 'auth', 'jwt', 'refresh', 'oauth', 'oidc', 'sso', 'login', 'credential', 'bearer'];
+  if (keywords.some(kw => lower.includes(kw))) return true;
+  return lower === 'sid' || lower === 'c_user' || lower === 'xs' || lower === 'datr' ||
+    lower.endsWith('.sid') || lower.endsWith('_sid') || lower.endsWith('-sid') ||
+    lower.startsWith('__secure-') || lower.startsWith('__host-');
+}
+
+export function summarizeCookieExpiry(cookiesExp, cookieMeta = null, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!cookiesExp || typeof cookiesExp !== 'object') return null;
+  const items = [];
+  for (const [name, rawExp] of Object.entries(cookiesExp)) {
+    if (isNoiseCookieName(name)) continue;
+    const exp = Number(rawExp);
+    if (!Number.isSafeInteger(exp) || exp <= nowSec) continue;
+    const meta = cookieMeta?.[name];
+    items.push({
+      name,
+      exp,
+      httpOnly: Boolean(meta?.httpOnly),
+      auth: isAuthCookieName(name)
+    });
+  }
+  if (!items.length) return null;
+  const maxBy = pred => {
+    let best = null;
+    for (const item of items) {
+      if (!pred(item)) continue;
+      best = best === null ? item.exp : Math.max(best, item.exp);
+    }
+    return best;
+  };
+  return (
+    maxBy(x => x.httpOnly && x.auth) ??
+    maxBy(x => x.auth) ??
+    maxBy(x => x.httpOnly) ??
+    maxBy(() => true)
+  );
+}
+
 function minExpiry(cookiesExp) {
   if (!cookiesExp || typeof cookiesExp !== 'object') return null;
   const essential = ESSENTIAL_COOKIES
@@ -47,11 +131,17 @@ function minExpiry(cookiesExp) {
   return all.length ? Math.min(...all) : null;
 }
 
-function accountExpiry(cookiesExp, baseTs) {
+function resolveAccountExpiry(cookiesExp, baseTs, cookieMeta = null, nowSec = Math.floor(Date.now() / 1000)) {
   const vml = cookiesExp?.hatch_vml;
-  if (isPositiveInt(vml)) return Number(vml);
-  if (isPositiveInt(baseTs)) return Number(baseTs) + VML_TTL;
-  return minExpiry(cookiesExp);
+  if (isPositiveInt(vml)) return { expiresAt: Number(vml), expiresEstimated: false };
+  const summarized = summarizeCookieExpiry(cookiesExp, cookieMeta, nowSec);
+  if (isPositiveInt(summarized)) return { expiresAt: summarized, expiresEstimated: false };
+  if (isPositiveInt(baseTs)) return { expiresAt: Number(baseTs) + VML_TTL, expiresEstimated: true };
+  return { expiresAt: minExpiry(cookiesExp), expiresEstimated: true };
+}
+
+function accountExpiry(cookiesExp, baseTs, cookieMeta = null, nowSec = Math.floor(Date.now() / 1000)) {
+  return resolveAccountExpiry(cookiesExp, baseTs, cookieMeta, nowSec).expiresAt;
 }
 
 function normalizeCookies(raw) {
@@ -75,6 +165,226 @@ function normalizeExpiries(raw) {
   return out;
 }
 
+function normalizeSameSite(raw) {
+  if (typeof raw !== 'string') return undefined;
+  const v = raw.trim().toLowerCase();
+  if (v === 'lax') return 'Lax';
+  if (v === 'strict') return 'Strict';
+  if (v === 'none' || v === 'no_restriction') return 'None';
+  return undefined;
+}
+
+function normalizeCookieMeta(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [name, entry] of Object.entries(raw)) {
+    if (!name || !entry || typeof entry !== 'object') continue;
+    const domain = typeof entry.domain === 'string' && entry.domain.trim() ? entry.domain.trim() : undefined;
+    if (domain && !isMuseAllowedCookieDomain(domain)) continue;
+    const path = typeof entry.path === 'string' && entry.path.startsWith('/') ? entry.path : '/';
+    const sameSite = normalizeSameSite(entry.sameSite);
+    const item = {
+      ...(domain ? { domain } : {}),
+      path,
+      secure: entry.secure !== false,
+      httpOnly: Boolean(entry.httpOnly),
+      hostOnly: Boolean(entry.hostOnly),
+      ...(sameSite ? { sameSite } : {})
+    };
+    if (isPositiveInt(entry.expires)) item.expires = Number(entry.expires);
+    out[String(name).trim()] = item;
+  }
+  return out;
+}
+
+function bareCookieDomain(d) {
+  return String(d || '').trim().replace(/^\.+/, '').toLowerCase();
+}
+
+function scoreFlatCandidate(entry) {
+  const domScore = !entry.domain ? 1 : (hostMatchesDomain(entry.domain, 'muse.ai') ? 2 : 0);
+  const pathScore = entry.path === '/' ? 1 : 0;
+  return domScore * 10 + pathScore;
+}
+
+function deriveLegacyFromEntries(entries) {
+  const cookies = {};
+  const expiries = {};
+  const meta = {};
+  const rankMap = new Map();
+  for (const item of entries || []) {
+    if (!item?.name || !item?.value) continue;
+    const rank = scoreFlatCandidate(item);
+    const prev = rankMap.get(item.name) ?? -1;
+    if (rank > prev) {
+      rankMap.set(item.name, rank);
+      cookies[item.name] = item.value;
+      if (item.expires !== undefined && item.expires !== null) expiries[item.name] = item.expires;
+      else delete expiries[item.name];
+      if (item.domain || item.httpOnly || item.sameSite || item.expires != null || item.path !== '/' || item.hostOnly) {
+        meta[item.name] = {
+          ...(item.domain ? { domain: item.domain } : {}),
+          path: item.path || '/',
+          secure: item.secure !== false,
+          httpOnly: Boolean(item.httpOnly),
+          hostOnly: Boolean(item.hostOnly),
+          ...(item.sameSite ? { sameSite: item.sameSite } : {}),
+          ...(item.expires != null ? { expires: item.expires } : {})
+        };
+      } else {
+        delete meta[item.name];
+      }
+    }
+  }
+  return { cookies, expiries, meta };
+}
+
+function normalizeCookieEntry(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  const name = typeof entry.name === 'string' ? entry.name.trim() : '';
+  const value = entry.value === undefined || entry.value === null ? '' : String(entry.value).trim();
+  if (!name || !value) return null;
+  let domain = typeof entry.domain === 'string' ? entry.domain.trim() : '';
+  if (domain && !isMuseAllowedCookieDomain(domain)) return null;
+  const hostOnly = Boolean(entry.hostOnly) || name.startsWith('__Host-');
+  if (domain && hostOnly) domain = domain.replace(/^\.+/, '');
+  const rawPath = typeof entry.path === 'string' && entry.path.startsWith('/') ? entry.path : '/';
+  const path = name.startsWith('__Host-') ? '/' : rawPath;
+  const secure = name.startsWith('__Host-') || name.startsWith('__Secure-') ? true : (entry.secure !== false);
+  const sameSite = normalizeSameSite(entry.sameSite);
+  const exp = normalizeEpochSec(entry.expires);
+  return {
+    name,
+    value,
+    ...(domain ? { domain } : {}),
+    path,
+    secure,
+    httpOnly: Boolean(entry.httpOnly),
+    hostOnly,
+    ...(sameSite ? { sameSite } : {}),
+    ...(exp !== null ? { expires: exp } : {})
+  };
+}
+
+function normalizeCookieEntries(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const clean = normalizeCookieEntry(item);
+    if (!clean) continue;
+    const key = `${(clean.domain || '').toLowerCase()}|${clean.path}|${clean.name}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+function entriesFromLegacy(cookies, cookieMeta, cookiesExp) {
+  const out = [];
+  for (const [name, value] of Object.entries(cookies || {})) {
+    if (!name || !value) continue;
+    const meta = cookieMeta?.[name];
+    const clean = normalizeCookieEntry({
+      name,
+      value,
+      domain: meta?.domain || '',
+      path: meta?.path || '/',
+      secure: meta?.secure !== false,
+      httpOnly: Boolean(meta?.httpOnly),
+      hostOnly: Boolean(meta?.hostOnly),
+      sameSite: meta?.sameSite,
+      expires: cookiesExp?.[name] ?? meta?.expires ?? null
+    });
+    if (clean) out.push(clean);
+  }
+  return out;
+}
+
+function matchCookiePath(reqPath, cookiePath) {
+  const cp = cookiePath || '/';
+  if (reqPath === cp) return true;
+  if (!reqPath.startsWith(cp)) return false;
+  return cp.endsWith('/') || reqPath[cp.length] === '/';
+}
+
+export function selectCookiesForUrl(source, targetUrl, { nowSec = Math.floor(Date.now() / 1000) } = {}) {
+  let parsed;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    return [];
+  }
+  const reqHost = parsed.hostname.toLowerCase();
+  const reqPath = parsed.pathname || '/';
+  const isHttps = parsed.protocol === 'https:';
+
+  let rawEntries;
+  if (Array.isArray(source?.cookie_entries) && source.cookie_entries.length) {
+    rawEntries = source.cookie_entries;
+  } else if (source?.cookies && typeof source.cookies === 'object') {
+    rawEntries = entriesFromLegacy(source.cookies, source.cookie_meta, source.cookies_exp);
+  } else if (source && typeof source === 'object' && !Array.isArray(source)) {
+    rawEntries = entriesFromLegacy(source, null, null);
+  } else {
+    rawEntries = [];
+  }
+
+  const matched = [];
+  for (const entry of rawEntries) {
+    if (!entry?.name || !entry?.value) continue;
+    if (entry.expires !== undefined && entry.expires !== null) {
+      const exp = Number(entry.expires);
+      if (Number.isFinite(exp) && exp <= nowSec) continue;
+    }
+    if (entry.secure && !isHttps) continue;
+    if (entry.domain) {
+      const cleanDom = String(entry.domain).trim().replace(/^\.+/, '').toLowerCase();
+      if (entry.hostOnly) {
+        if (reqHost !== cleanDom) continue;
+      } else if (reqHost !== cleanDom && !reqHost.endsWith(`.${cleanDom}`)) {
+        continue;
+      }
+    } else if (reqHost !== 'muse.ai' && !reqHost.endsWith('.muse.ai')) {
+      continue;
+    }
+    const cPath = entry.path || '/';
+    if (!matchCookiePath(reqPath, cPath)) continue;
+    matched.push(entry);
+  }
+  matched.sort((a, b) => (b.path || '/').length - (a.path || '/').length);
+  return matched;
+}
+
+function normalizeEpochSec(raw) {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0 || raw > 1e14) return null;
+    return raw > 1e11 ? Math.floor(raw / 1000) : Math.floor(raw);
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (!Number.isFinite(n) || n <= 0 || n > 1e14) return null;
+      return n > 1e11 ? Math.floor(n / 1000) : Math.floor(n);
+    }
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed) && parsed > 0 && parsed <= 1e14) {
+      return Math.floor(parsed / 1000);
+    }
+  }
+  return null;
+}
+
+function normalizePastEpochSec(raw, nowSec = null) {
+  const sec = normalizeEpochSec(raw);
+  if (!isPositiveInt(sec)) return null;
+  if (isPositiveInt(nowSec) && sec > nowSec + 300) return null;
+  return sec;
+}
+
 function parsePctValue(raw) {
   if (raw === undefined || raw === null || raw === '') return null;
   const val = Number(raw);
@@ -82,42 +392,92 @@ function parsePctValue(raw) {
   return Number.isInteger(val) ? Math.trunc(val) : val;
 }
 
-export function normalizeQuota(raw) {
+export function normalizeQuota(raw, nowSec = null) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const weeklyUsedPct = parsePctValue(raw.weeklyUsedPct ?? raw.weekly_used_pct);
+  const unlimited = Boolean(raw.unlimited);
+  let weeklyUsedPct = parsePctValue(raw.weeklyUsedPct ?? raw.weekly_used_pct);
+  if (weeklyUsedPct === null && unlimited) weeklyUsedPct = 0;
   if (weeklyUsedPct === null) return null;
   const extraUsedPct = parsePctValue(raw.extraUsedPct ?? raw.extra_used_pct);
   const rawChecked = raw.checkedAt ?? raw.checked_at;
-  const checkedAt = isPositiveInt(rawChecked) ? Number(rawChecked) : null;
+  const checkedAt = normalizePastEpochSec(rawChecked, nowSec);
   const plan = typeof raw.plan === 'string' && raw.plan.trim() ? raw.plan.trim().slice(0, 80) : null;
   const rawReset = raw.weeklyReset ?? raw.weekly_reset;
   const weeklyReset = typeof rawReset === 'string' && rawReset.trim() ? rawReset.trim().slice(0, 80) : null;
+  const weeklyResetAt = normalizeEpochSec(raw.weeklyResetAt ?? raw.weekly_reset_at);
   const rawExtraLeft = raw.extraLeft ?? raw.extra_left;
   const extraLeft = typeof rawExtraLeft === 'string' && rawExtraLeft.trim() ? rawExtraLeft.trim().slice(0, 80) : null;
   const rawExtraExp = raw.extraExpires ?? raw.extra_expires;
   const extraExpires = typeof rawExtraExp === 'string' && rawExtraExp.trim() ? rawExtraExp.trim().slice(0, 40) : null;
-  const exhausted = weeklyUsedPct >= 100 && !(extraUsedPct !== null && extraUsedPct < 100);
+  const source = typeof raw.source === 'string' && ['http', 'turbopack', 'page'].includes(raw.source) ? raw.source : null;
+  const exhausted = !unlimited && weeklyUsedPct >= 100 && !(extraUsedPct !== null && extraUsedPct < 100);
   return {
     plan,
     weeklyUsedPct,
     weeklyReset,
+    ...(weeklyResetAt ? { weeklyResetAt } : {}),
     extraUsedPct,
     extraLeft,
     extraExpires,
+    ...(unlimited ? { unlimited: true } : {}),
+    ...(source ? { source } : {}),
     exhausted,
     checkedAt
   };
 }
 
+export function evaluateAccountQuota(acc) {
+  const q = acc?.quota;
+  if (q?.unlimited) {
+    return { depleted: false, tier: 0, effectiveUsedPct: typeof q.weeklyUsedPct === 'number' ? q.weeklyUsedPct : 0 };
+  }
+  if (!q || typeof q.weeklyUsedPct !== 'number') {
+    return { depleted: false, tier: 3, effectiveUsedPct: 50 };
+  }
+  if (q.exhausted) {
+    return { depleted: true, tier: 9, effectiveUsedPct: 100 };
+  }
+  const hasExtra = typeof q.extraUsedPct === 'number';
+  if (q.weeklyUsedPct < 85) {
+    return { depleted: false, tier: 1, effectiveUsedPct: q.weeklyUsedPct };
+  }
+  if (q.weeklyUsedPct >= 100 && hasExtra && q.extraUsedPct < 85) {
+    return { depleted: false, tier: 2, effectiveUsedPct: q.extraUsedPct };
+  }
+  if (hasExtra && q.weeklyUsedPct >= 100) {
+    return { depleted: false, tier: 4, effectiveUsedPct: q.extraUsedPct };
+  }
+  return { depleted: false, tier: 4, effectiveUsedPct: q.weeklyUsedPct };
+}
+
+function isTrustedResetAt(resetAt, refSec) {
+  return isPositiveInt(resetAt) && resetAt > refSec - 86400 && resetAt <= refSec + 14 * 86400;
+}
+
 function getQuotaCooldownUntil(acc, nowSec) {
   let until = 0;
-  if (isPositiveInt(acc.quota_exhausted_at)) {
-    const end = Number(acc.quota_exhausted_at) + QUOTA_RUNTIME_COOLDOWN_SEC;
-    if (end > nowSec) until = Math.max(until, end);
+  const resetAt = Number(acc.quota?.weeklyResetAt || 0);
+  if (acc.quota?.exhausted) {
+    const anchorSec = normalizePastEpochSec(acc.quota.checkedAt, nowSec);
+    const refSec = anchorSec || nowSec;
+    if (isTrustedResetAt(resetAt, refSec) ||
+        (acc.quota.checkedAtEstimated && resetAt > 0 && resetAt <= refSec)) {
+      const resetDeadline = resetAt + 60;
+      if (resetDeadline > nowSec) until = Math.max(until, resetDeadline);
+    } else if (anchorSec > 0) {
+      const end = anchorSec + QUOTA_PROBED_COOLDOWN_SEC;
+      if (end > nowSec) until = Math.max(until, end);
+    }
   }
-  if (acc.quota?.exhausted && isPositiveInt(acc.quota.checkedAt)) {
-    const end = Number(acc.quota.checkedAt) + QUOTA_PROBED_COOLDOWN_SEC;
-    if (end > nowSec) until = Math.max(until, end);
+  const exhaustedAt = normalizePastEpochSec(acc.quota_exhausted_at, nowSec);
+  if (exhaustedAt) {
+    if (isTrustedResetAt(resetAt, exhaustedAt) && resetAt > exhaustedAt) {
+      const resetDeadline = resetAt + 60;
+      if (resetDeadline > nowSec) until = Math.max(until, resetDeadline);
+    } else {
+      const end = exhaustedAt + QUOTA_RUNTIME_COOLDOWN_SEC;
+      if (end > nowSec) until = Math.max(until, end);
+    }
   }
   return until > 0 ? until : null;
 }
@@ -126,32 +486,301 @@ function isAccountQuotaExhausted(acc, nowSec) {
   return getQuotaCooldownUntil(acc, nowSec) !== null;
 }
 
-export function parseCookieText(text) {
-  const input = typeof text === 'string' ? text.trim() : '';
-  if (!input) return {};
-  if (input.startsWith('{')) {
+const BAD_EMAIL_RE = /^(?:support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin|postmaster|notifications)@/i;
+const PROVIDER_EMAIL_RE = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|meta\.com|facebook\.com)$/i;
+const EMAIL_SCAN_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+
+function pushValidEmails(raw, out) {
+  if (!raw || typeof raw !== 'string' || !raw.includes('@')) return;
+  const matches = raw.match(EMAIL_SCAN_RE);
+  if (!matches) return;
+  for (const m of matches) {
+    const clean = m.toLowerCase();
+    if (!BAD_EMAIL_RE.test(clean) && !clean.endsWith('@example.com') && !clean.endsWith('@sentry.io') && !out.includes(clean)) {
+      out.push(clean);
+    }
+  }
+}
+
+export function extractEmailHintFromCookies(cookies) {
+  const candidates = [];
+  for (const val of Object.values(cookies || {})) {
+    const raw = String(val || '');
+    pushValidEmails(raw, candidates);
+    let decoded = raw;
     try {
-      const parsed = JSON.parse(input);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return normalizeCookies(parsed);
-      }
+      decoded = decodeURIComponent(raw);
+      if (decoded !== raw) pushValidEmails(decoded, candidates);
     } catch {
-      // Fall through to key=value header parsing.
+      // Ignore malformed URI escapes.
+    }
+    const parts = decoded.split('.');
+    const b64Candidates = parts.length >= 3 ? [parts[1], parts[2]] : [decoded];
+    for (const seg of b64Candidates) {
+      if (!seg || seg.length < 12 || seg.length > 8192) continue;
+      try {
+        const norm = seg.replace(/-/g, '+').replace(/_/g, '/');
+        const padded = norm + '='.repeat((4 - (norm.length % 4)) % 4);
+        const text = Buffer.from(padded, 'base64').toString('utf8');
+        if (text.includes('@')) pushValidEmails(text, candidates);
+      } catch {
+        // Ignore non-base64 segments.
+      }
     }
   }
-  const out = {};
-  for (const part of input.split(/[;\r\n]+/)) {
-    const trimmed = part.trim();
-    if (!trimmed) continue;
-    const eq = trimmed.indexOf('=');
-    if (eq <= 0) continue;
-    const key = trimmed.slice(0, eq).trim();
-    const val = trimmed.slice(eq + 1).trim();
-    if (key && val && !['path', 'domain', 'expires', 'max-age', 'samesite'].includes(key.toLowerCase())) {
-      out[key] = val;
+  return candidates.find(e => !PROVIDER_EMAIL_RE.test(e)) || candidates[0] || null;
+}
+
+export function parseCookieInput(text, { nowSec = Math.floor(Date.now() / 1000) } = {}) {
+  const input = typeof text === 'string' ? text.trim() : '';
+  const empty = { format: 'header', cookies: {}, expiries: {}, meta: {}, entries: [], emailHint: null, skippedOutOfScope: 0, skippedExpired: 0 };
+  if (!input) return empty;
+
+  let format = 'header';
+  const rawEntries = [];
+
+  if (input.startsWith('[') || input.startsWith('{')) {
+    let parsed = null;
+    try {
+      parsed = JSON.parse(input);
+    } catch {
+      parsed = null;
+    }
+    if (Array.isArray(parsed) || (parsed && typeof parsed === 'object' && Array.isArray(parsed.cookies))) {
+      format = 'json';
+      const list = Array.isArray(parsed) ? parsed : parsed.cookies;
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        const name = typeof item.name === 'string' ? item.name.trim() : '';
+        const value = item.value === undefined || item.value === null ? '' : String(item.value).trim();
+        if (!name || !value) continue;
+        let domain = typeof item.domain === 'string' ? item.domain.trim() : '';
+        if (!domain && typeof item.url === 'string') {
+          try { domain = new URL(item.url).hostname; } catch { domain = ''; }
+        }
+        const path = typeof item.path === 'string' && item.path.startsWith('/') ? item.path : '/';
+        const expires = normalizeEpochSec(item.expirationDate ?? item.expires ?? item.expiry);
+        const hostOnly = Boolean(item.hostOnly) || name.startsWith('__Host-');
+        rawEntries.push({
+          name,
+          value,
+          domain: domain ? (hostOnly ? domain.replace(/^\.+/, '') : domain) : '',
+          path: name.startsWith('__Host-') ? '/' : path,
+          secure: Boolean(item.secure) || name.startsWith('__Host-') || name.startsWith('__Secure-'),
+          httpOnly: Boolean(item.httpOnly),
+          sameSite: normalizeSameSite(item.sameSite),
+          hostOnly,
+          expires
+        });
+      }
+    } else if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      format = 'json_map';
+      for (const [k, v] of Object.entries(normalizeCookies(parsed))) {
+        rawEntries.push({ name: k, value: v, domain: '', path: '/', secure: true, httpOnly: false, hostOnly: k.startsWith('__Host-'), expires: null });
+      }
     }
   }
-  return out;
+
+  if (!rawEntries.length && input.includes('\t') && input.split(/\r?\n/).some(line => {
+    const clean = line.replace(/^#HttpOnly_/i, '').trim();
+    return clean && !clean.startsWith('#') && clean.split('\t').length >= 7;
+  })) {
+    format = 'netscape';
+    for (const rawLine of input.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const isHttpOnly = /^#HttpOnly_/i.test(line);
+      if (line.startsWith('#') && !isHttpOnly) continue;
+      const body = isHttpOnly ? line.replace(/^#HttpOnly_/i, '') : line;
+      const parts = body.split('\t');
+      if (parts.length < 7) continue;
+      const [domainRaw, includeSubRaw, pathRaw, secureRaw, expRaw, nameRaw, ...valRest] = parts;
+      const name = nameRaw.trim();
+      const value = valRest.join('\t').trim();
+      if (!name || !value) continue;
+      const includeSub = includeSubRaw.trim().toUpperCase() === 'TRUE';
+      let domain = domainRaw.trim();
+      const hostOnly = name.startsWith('__Host-') || (!includeSub && !domain.startsWith('.'));
+      if (hostOnly) domain = domain.replace(/^\.+/, '');
+      const expires = normalizeEpochSec(expRaw);
+      rawEntries.push({
+        name,
+        value,
+        domain,
+        path: name.startsWith('__Host-') ? '/' : (pathRaw.trim() || '/'),
+        secure: secureRaw.trim().toUpperCase() === 'TRUE' || name.startsWith('__Host-') || name.startsWith('__Secure-'),
+        httpOnly: isHttpOnly,
+        sameSite: 'Lax',
+        hostOnly,
+        expires
+      });
+    }
+  }
+
+  if (!rawEntries.length && format === 'header') {
+    const cleaned = input.replace(/^cookie\s*:\s*/i, '');
+    for (const part of cleaned.split(/[;\r\n]+/)) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq <= 0) continue;
+      const key = trimmed.slice(0, eq).trim();
+      const val = trimmed.slice(eq + 1).trim();
+      if (key && val && !['path', 'domain', 'expires', 'max-age', 'samesite'].includes(key.toLowerCase())) {
+        rawEntries.push({ name: key, value: val, domain: '', path: '/', secure: true, httpOnly: false, hostOnly: key.startsWith('__Host-'), expires: null });
+      }
+    }
+  }
+
+  const entries = [];
+  let skippedOutOfScope = 0;
+  let skippedExpired = 0;
+  const seenKey = new Set();
+
+  for (const item of rawEntries) {
+    if (item.domain && !isMuseAllowedCookieDomain(item.domain)) {
+      skippedOutOfScope++;
+      continue;
+    }
+    if (item.expires !== null && item.expires <= nowSec) {
+      skippedExpired++;
+      continue;
+    }
+    const dedupKey = `${item.domain.toLowerCase()}|${Boolean(item.hostOnly)}|${item.path}|${item.name}`;
+    if (seenKey.has(dedupKey)) continue;
+    seenKey.add(dedupKey);
+    const entryObj = {
+      name: item.name,
+      value: item.value,
+      ...(item.domain ? { domain: item.domain } : {}),
+      path: item.path || '/',
+      secure: item.secure !== false,
+      httpOnly: Boolean(item.httpOnly),
+      hostOnly: Boolean(item.hostOnly),
+      ...(item.sameSite ? { sameSite: item.sameSite } : {}),
+      ...(item.expires !== null ? { expires: item.expires } : {})
+    };
+    entries.push(entryObj);
+  }
+
+  const { cookies, expiries, meta } = deriveLegacyFromEntries(entries);
+
+  return {
+    format,
+    cookies,
+    expiries,
+    meta,
+    entries,
+    emailHint: extractEmailHintFromCookies(cookies),
+    skippedOutOfScope,
+    skippedExpired
+  };
+}
+
+export function parseCookieText(text) {
+  return parseCookieInput(text).cookies;
+}
+
+export function mapMuseSubscriptionObject(obj, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!obj || typeof obj !== 'object') return null;
+  const sub = obj.subscription && typeof obj.subscription === 'object' ? obj.subscription : obj;
+  const usage = sub.usage && typeof sub.usage === 'object' ? sub.usage : null;
+  if (!usage) return null;
+
+  const stateStr = String(usage.state || '').trim().toUpperCase();
+  const quotaStatus = String(usage.quotaStatus || usage.quota_status || '').trim().toUpperCase();
+  const unlimited = stateStr === 'UNLIMITED';
+  let weeklyUsedPct = parsePctValue(usage.percentUsed ?? usage.percent_used);
+  if (weeklyUsedPct === null && unlimited) weeklyUsedPct = 0;
+  if (weeklyUsedPct === null && quotaStatus === 'DEPLETED') weeklyUsedPct = 100;
+  if (weeklyUsedPct === null) return null;
+
+  const weeklyResetAt = normalizeEpochSec(usage.resetsAt ?? usage.resets_at);
+  const rawFooter = sub.statusSubtitle || sub.usageRowFooter || usage.statusSubtitle || '';
+  let weeklyReset = typeof rawFooter === 'string' && rawFooter.trim() ? rawFooter.trim().slice(0, 80) : null;
+  if (!weeklyReset && weeklyResetAt) {
+    weeklyReset = new Date(weeklyResetAt * 1000).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
+  }
+
+  const tierName = sub.tier && typeof sub.tier === 'object' ? sub.tier.name : null;
+  const subType = sub.subscriptionType || sub.subscription_type;
+  const plan = typeof tierName === 'string' && tierName.trim()
+    ? tierName.trim()
+    : (typeof sub.usageRowLabel === 'string' && sub.usageRowLabel.trim()
+      ? sub.usageRowLabel.trim()
+      : (typeof subType === 'string' && subType.trim() ? subType.trim() : null));
+
+  let extraUsedPct = null;
+  const topupBal = Number(sub.topupBalance ?? sub.topup_balance ?? usage.topupBalance ?? usage.topup_balance);
+  const topupTot = Number(sub.topupTotal ?? sub.topup_total ?? usage.topupTotal ?? usage.topup_total);
+  if (Number.isFinite(topupTot) && topupTot > 0 && Number.isFinite(topupBal) && topupBal >= 0) {
+    extraUsedPct = Math.max(0, Math.min(100, Math.round(((topupTot - topupBal) / topupTot) * 100)));
+  }
+  const extraLeftRaw = sub.topupRowValueLabel ?? usage.topupRowValueLabel ??
+    (Number.isFinite(topupBal) && topupBal >= 0 ? String(topupBal) : null);
+  const extraLeft = extraLeftRaw !== null && extraLeftRaw !== undefined && String(extraLeftRaw).trim()
+    ? String(extraLeftRaw).trim().slice(0, 80)
+    : null;
+
+  return normalizeQuota({
+    plan,
+    weeklyUsedPct,
+    weeklyReset,
+    weeklyResetAt,
+    extraUsedPct,
+    extraLeft,
+    unlimited,
+    source: 'http',
+    checkedAt: nowSec
+  });
+}
+
+function findMuseSubInValue(val, depth, nowSec) {
+  if (!val || depth > 12) return null;
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      const found = findMuseSubInValue(item, depth + 1, nowSec);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (typeof val === 'object') {
+    const direct = mapMuseSubscriptionObject(val, nowSec);
+    if (direct) return direct;
+    for (const child of Object.values(val)) {
+      const found = findMuseSubInValue(child, depth + 1, nowSec);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+export function parseMuseSubscriptionRsc(body, nowSec = Math.floor(Date.now() / 1000)) {
+  const text = typeof body === 'string' ? body : '';
+  if (!text.trim()) return null;
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    const start = trimmed.search(/[\[{]/);
+    if (start < 0) continue;
+    try {
+      const parsed = JSON.parse(trimmed.slice(start));
+      const found = findMuseSubInValue(parsed, 0, nowSec);
+      if (found) return found;
+    } catch {
+      // Ignore non-JSON RSC flight lines.
+    }
+  }
+  return null;
+}
+
+function extractMuseSubActionIdFromScript(js) {
+  if (typeof js !== 'string') return null;
+  const idx = js.indexOf('fetchSubscriptionAction');
+  if (idx < 0) return null;
+  const slice = js.slice(Math.max(0, idx - 220), idx);
+  const refIdx = Math.max(0, slice.lastIndexOf('createServerReference'));
+  const m = /"([0-9a-f]{32,64})"/i.exec(slice.slice(refIdx));
+  return m ? m[1] : null;
 }
 
 export function parseBatchCookieText(text) {
@@ -177,12 +806,33 @@ export function parseBatchCookieText(text) {
   return entries;
 }
 
-function parseSetCookieHeaders(headers) {
+function defaultCookiePathForUrl(requestUrl) {
+  if (!requestUrl) return '/';
+  try {
+    const { pathname } = new URL(requestUrl, 'https://muse.ai/');
+    if (!pathname || !pathname.startsWith('/') || pathname === '/') return '/';
+    const slash = pathname.lastIndexOf('/');
+    return slash > 0 ? pathname.slice(0, slash) : '/';
+  } catch {
+    return '/';
+  }
+}
+
+function parseSetCookieHeaders(headers, nowSecOrOpts = Math.floor(Date.now() / 1000), requestUrlArg = '') {
+  const isOpts = nowSecOrOpts && typeof nowSecOrOpts === 'object';
+  const nowSec = isOpts
+    ? (Number.isFinite(Number(nowSecOrOpts.nowSec)) ? Math.floor(Number(nowSecOrOpts.nowSec)) : Math.floor(Date.now() / 1000))
+    : (Number.isFinite(Number(nowSecOrOpts)) ? Math.floor(Number(nowSecOrOpts)) : Math.floor(Date.now() / 1000));
+  const requestUrl = isOpts ? String(nowSecOrOpts.requestUrl || '') : String(requestUrlArg || '');
+  const defaultPath = defaultCookiePathForUrl(requestUrl);
   const rawList = typeof headers?.getSetCookie === 'function'
     ? headers.getSetCookie()
     : [];
   const cookies = {};
   const expiries = {};
+  let entries = [];
+  let revoked = [];
+  const ops = [];
   for (const line of rawList) {
     if (typeof line !== 'string') continue;
     const parts = line.split(';').map(item => item.trim()).filter(Boolean);
@@ -191,23 +841,150 @@ function parseSetCookieHeaders(headers) {
     if (eq <= 0) continue;
     const name = parts[0].slice(0, eq).trim();
     const value = parts[0].slice(eq + 1).trim();
-    if (!name || !value) continue;
-    cookies[name] = value;
+    if (!name) continue;
+    let domain = 'muse.ai';
+    let hostOnly = true;
+    let path = defaultPath;
+    let httpOnly = false;
+    let secure = true;
+    let sameSite;
+    let maxAgeSec = null;
+    let hasMaxAge = false;
+    let expiresSec = null;
+    let hasExpires = false;
+    let outOfScopeDomain = false;
     for (const attr of parts.slice(1)) {
       const idx = attr.indexOf('=');
-      if (idx <= 0) continue;
+      if (idx <= 0) {
+        const flag = attr.toLowerCase();
+        if (flag === 'httponly') httpOnly = true;
+        else if (flag === 'secure') secure = true;
+        continue;
+      }
       const k = attr.slice(0, idx).trim().toLowerCase();
       const v = attr.slice(idx + 1).trim();
       if (k === 'max-age') {
-        const sec = Number(v);
-        if (Number.isFinite(sec) && sec > 0) expiries[name] = Math.floor(Date.now() / 1000) + Math.floor(sec);
-      } else if (k === 'expires' && !expiries[name]) {
+        if (/^-?\d+$/.test(v)) {
+          maxAgeSec = Number(v);
+          hasMaxAge = true;
+        }
+      } else if (k === 'expires') {
         const ms = Date.parse(v);
-        if (Number.isFinite(ms) && ms > 0) expiries[name] = Math.floor(ms / 1000);
+        if (Number.isFinite(ms)) {
+          expiresSec = Math.floor(ms / 1000);
+          hasExpires = true;
+        }
+      } else if (k === 'domain' && v) {
+        if (isMuseAllowedCookieDomain(v)) {
+          domain = v.startsWith('.') ? v : `.${v}`;
+          hostOnly = false;
+        } else {
+          outOfScopeDomain = true;
+        }
+      } else if (k === 'path' && v.startsWith('/')) {
+        path = v;
+      } else if (k === 'samesite') {
+        sameSite = normalizeSameSite(v);
+      }
+    }
+    if (outOfScopeDomain) continue;
+    let exp = null;
+    let expiredRevoked = false;
+    if (hasMaxAge) {
+      if (maxAgeSec <= 0) expiredRevoked = true;
+      else exp = nowSec + Math.floor(maxAgeSec);
+    } else if (hasExpires) {
+      if (expiresSec <= nowSec) expiredRevoked = true;
+      else exp = expiresSec;
+    }
+    if (!value || expiredRevoked) {
+      const target = { name, domain, path, hostOnly };
+      entries = entries.filter(e => !sameCookieTarget(e, target));
+      revoked = revoked.filter(r => !sameCookieTarget(r, target));
+      revoked.push(target);
+      ops.push({ type: 'revoke', ...target });
+      delete cookies[name];
+      delete expiries[name];
+      continue;
+    }
+    const entry = {
+      name,
+      value,
+      domain,
+      path,
+      secure,
+      httpOnly,
+      hostOnly,
+      ...(sameSite ? { sameSite } : {}),
+      ...(exp !== null ? { expires: exp } : {})
+    };
+    revoked = revoked.filter(r => !sameCookieTarget(entry, r));
+    entries = mergeRotatedEntries(entries, [entry], []);
+    ops.push({ type: 'set', entry });
+    cookies[name] = value;
+    if (exp !== null) expiries[name] = exp;
+  }
+  return { cookies, expiries, entries, revoked, ops };
+}
+
+function sameCookieTarget(entry, target) {
+  if (entry.name !== target.name) return false;
+  if ((entry.path || '/') !== (target.path || '/')) return false;
+  const eDom = bareCookieDomain(entry.domain);
+  const tDom = bareCookieDomain(target.domain);
+  if (!eDom && tDom === 'muse.ai') return true;
+  if (eDom === tDom && !eDom) return true;
+  if (eDom === tDom) {
+    // Same bare domain & path: allow Domain=.muse.ai rotation to replace prior hostOnly/unspecified legacy entry, or exact match
+    if (Boolean(entry.hostOnly) === Boolean(target.hostOnly)) return true;
+    if (eDom === 'muse.ai') return true;
+  }
+  return false;
+}
+
+function mergeRotatedEntries(baseEntries, rotatedEntries, revokedEntries = []) {
+  let next = Array.isArray(baseEntries) ? baseEntries.map(e => ({ ...e })) : [];
+  for (const rev of revokedEntries || []) {
+    if (!rev?.name) continue;
+    next = next.filter(e => !sameCookieTarget(e, rev));
+  }
+  for (const rot of rotatedEntries || []) {
+    if (!rot?.name || !rot?.value) continue;
+    const clean = normalizeCookieEntry(rot);
+    if (!clean) continue;
+    const idx = next.findIndex(e => sameCookieTarget(e, clean));
+    if (idx >= 0) {
+      next = next.filter((e, i) => i === idx || !sameCookieTarget(e, clean));
+      const newIdx = next.findIndex(e => sameCookieTarget(e, clean));
+      next[newIdx] = clean;
+    } else {
+      next.push(clean);
+    }
+  }
+  return next;
+}
+
+function applyCookieOps(baseEntries, ops = []) {
+  let next = Array.isArray(baseEntries) ? baseEntries.map(e => ({ ...e })) : [];
+  for (const op of ops || []) {
+    if (!op || typeof op !== 'object') continue;
+    if (op.type === 'revoke') {
+      if (!op.name) continue;
+      next = next.filter(e => !sameCookieTarget(e, op));
+    } else if (op.type === 'set' && op.entry?.name && op.entry?.value) {
+      const clean = normalizeCookieEntry(op.entry);
+      if (!clean) continue;
+      const idx = next.findIndex(e => sameCookieTarget(e, clean));
+      if (idx >= 0) {
+        next = next.filter((e, i) => i === idx || !sameCookieTarget(e, clean));
+        const newIdx = next.findIndex(e => sameCookieTarget(e, clean));
+        next[newIdx] = clean;
+      } else {
+        next.push(clean);
       }
     }
   }
-  return { cookies, expiries };
+  return next;
 }
 
 function sessDigest(cookies) {
@@ -227,7 +1004,10 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
   const museDir = join(storageRoot, 'muse');
   const filePath = join(museDir, 'accounts.json');
   const busy = new Set();
+  const inFlightImportDigests = new Set();
   const lastHttpRenew = new Map();
+  const gatewayCooldownUntil = new Map();
+  let cachedSubActionId = DEFAULT_MUSE_SUB_ACTION_ID;
   let state = { version: 1, accounts: [] };
   let writeQueue = Promise.resolve();
 
@@ -268,32 +1048,93 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
     if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.accounts)) {
       throw new Error('Muse 账号池文件格式不正确。');
     }
+    const nowSec = Math.floor(now() / 1000);
+    let migratedLegacyQuota = false;
     state = {
       version: 1,
       accounts: parsed.accounts.map(acc => {
+        const cookies = normalizeCookies(acc.cookies);
         const ce = normalizeExpiries(acc.cookies_exp);
+        const cm = normalizeCookieMeta(acc.cookie_meta);
+        const entries = Array.isArray(acc.cookie_entries) && acc.cookie_entries.length
+          ? normalizeCookieEntries(acc.cookie_entries)
+          : entriesFromLegacy(cookies, cm, ce);
+        const createdAt = normalizePastEpochSec(acc.created_at, nowSec);
+        const expiryAnchor = normalizePastEpochSec(acc.expiry_anchor, nowSec);
+        const checkedAt = normalizePastEpochSec(acc.checked_at, nowSec);
+        const exhaustedAt = normalizePastEpochSec(acc.quota_exhausted_at, nowSec);
+        const syncedAt = normalizePastEpochSec(acc.synced_at, nowSec);
+        const lastKeepalive = normalizePastEpochSec(acc.last_keepalive, nowSec);
+        const rawLastUsed = Number(acc.last_used);
+        const lastUsed = Number.isFinite(rawLastUsed) && rawLastUsed > 0 && rawLastUsed <= 1e14
+          ? (rawLastUsed > 1e11 ? rawLastUsed / 1000 : rawLastUsed)
+          : null;
+        if (
+          (acc.checked_at != null && checkedAt !== acc.checked_at) ||
+          (acc.quota_exhausted_at != null && exhaustedAt !== acc.quota_exhausted_at) ||
+          (acc.quota?.checkedAt != null && normalizePastEpochSec(acc.quota.checkedAt, nowSec) !== acc.quota.checkedAt)
+        ) {
+          migratedLegacyQuota = true;
+        }
+        const resolved = resolveAccountExpiry(ce, expiryAnchor || createdAt, cm, nowSec);
+        const normalizedQuota = normalizeQuota(acc.quota, nowSec);
+        // Only exhaustion needs a fallback cooldown anchor on reload.
+        if (normalizedQuota?.exhausted && acc.quota.checkedAtEstimated === true) {
+          normalizedQuota.checkedAtEstimated = true;
+          // Older imports copied the runtime event into the sample timestamp.
+          // Repair only conflicting estimates with a still-current reset date.
+          const reset = normalizedQuota.weeklyResetAt;
+          if (exhaustedAt && normalizedQuota.checkedAt === exhaustedAt &&
+              reset + 60 > nowSec && isTrustedResetAt(reset, nowSec) && !isTrustedResetAt(reset, exhaustedAt)) {
+            normalizedQuota.checkedAt = nowSec;
+            migratedLegacyQuota = true;
+          }
+        }
+        if (normalizedQuota?.exhausted && !normalizedQuota.checkedAt) {
+          normalizedQuota.checkedAt = checkedAt ?? nowSec;
+          if (!checkedAt) normalizedQuota.checkedAtEstimated = true;
+          migratedLegacyQuota = true;
+        }
         return {
           ...acc,
           id: normalizeId(acc.id),
-          cookies: normalizeCookies(acc.cookies),
+          cookie_rev: Number.isSafeInteger(Number(acc.cookie_rev)) && Number(acc.cookie_rev) >= 0 ? Number(acc.cookie_rev) : 0,
+          cookies,
           cookies_exp: ce,
-          expires_at: isPositiveInt(ce.hatch_vml)
-            ? Number(ce.hatch_vml)
-            : accountExpiry(ce, acc.expiry_anchor || acc.created_at),
-          quota: normalizeQuota(acc.quota),
-          quota_exhausted_at: isPositiveInt(acc.quota_exhausted_at) ? Number(acc.quota_exhausted_at) : null
+          cookie_meta: cm,
+          cookie_entries: entries,
+          created_at: createdAt,
+          expiry_anchor: expiryAnchor,
+          checked_at: checkedAt,
+          synced_at: syncedAt,
+          last_keepalive: lastKeepalive,
+          last_used: lastUsed,
+          expires_at: resolved.expiresAt,
+          detected_name: typeof acc.detected_name === 'string' && acc.detected_name.trim() ? acc.detected_name.trim().slice(0, 60) : null,
+          quota: normalizedQuota,
+          quota_exhausted_at: exhaustedAt
         };
       })
     };
+    if (migratedLegacyQuota) {
+      await saveState(state).catch(error => {
+        console.warn('Muse 账号额度时间迁移未能写入，当前进程继续使用已修正的记录。', error.code || error.name);
+      });
+    }
   })();
 
   function publicAccount(acc) {
     const nowSec = Math.floor(now() / 1000);
     const ce = acc.cookies_exp || {};
-    const expiresAt = isPositiveInt(ce.hatch_vml) ? Number(ce.hatch_vml) : (acc.expires_at ?? null);
+    const cm = acc.cookie_meta || null;
+    const resolved = resolveAccountExpiry(ce, null, cm, nowSec);
+    const expiresAt = resolved.expiresAt ?? (acc.expires_at ?? null);
+    const expiresEstimated = resolved.expiresAt !== null ? resolved.expiresEstimated : !isPositiveInt(ce.hatch_vml);
+    const gwUntil = Number(gatewayCooldownUntil.get(acc.id) || 0);
     return {
       id: acc.id,
       label: acc.label || acc.id,
+      detectedName: acc.detected_name || null,
       enabled: acc.enabled !== false,
       createdAt: acc.created_at ?? null,
       lastUsed: acc.last_used ?? null,
@@ -304,14 +1145,15 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
       syncedAt: acc.synced_at ?? null,
       checkedAt: acc.checked_at ?? null,
       expiresAt,
-      expiresEstimated: !isPositiveInt(ce.hatch_vml),
+      expiresEstimated,
       cookieCount: Object.keys(acc.cookies || {}).length,
       essentialOk: ESSENTIAL_COOKIES.every(name => Boolean(acc.cookies?.[name])),
       busy: busy.has(acc.id),
       quota: acc.quota ? { ...acc.quota } : null,
       quotaExhausted: isAccountQuotaExhausted(acc, nowSec),
       quotaExhaustedAt: acc.quota_exhausted_at ?? null,
-      quotaCooldownUntil: getQuotaCooldownUntil(acc, nowSec)
+      quotaCooldownUntil: getQuotaCooldownUntil(acc, nowSec),
+      gatewayCooldownUntil: gwUntil > nowSec ? gwUntil : null
     };
   }
 
@@ -339,26 +1181,182 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
     return acc;
   }
 
-  function mergeAccountData(existing, { label, cookies, cookiesExp, enabled, resetAnchor = false }) {
+  function mergeSameSessionQuota(existing, { incomingQuota, incomingCheckedAt, incomingQuotaExhaustedAt }, nowSec) {
+    const previous = existing.quota;
+    const incoming = incomingQuota ? { ...incomingQuota } : null;
+    // Keep a bounded, private record of already applied undated imports. A replay
+    // is not evidence of a new cycle after a measured recovery or expiry.
+    const estimates = { ...existing.quota_estimates };
+    function rememberEstimate(sample) {
+      if (!sample?.checkedAtEstimated) return;
+      if (isTrustedResetAt(sample.weeklyResetAt, sample.checkedAt)) {
+        estimates.resetAt = Math.max(estimates.resetAt || 0, sample.weeklyResetAt);
+      } else if (!sample.weeklyResetAt || sample.weeklyResetAt > sample.checkedAt) {
+        // A long-expired reset never used the undated fallback.
+        estimates.undated = true;
+      }
+    }
+    rememberEstimate(previous);
+    if (incoming?.exhausted && !incoming.checkedAt) {
+      incoming.checkedAt = nowSec;
+      incoming.checkedAtEstimated = true;
+    }
+
+    const previousTime = previous?.checkedAt || 0;
+    const incomingTime = incoming?.checkedAt || 0;
+    let useIncoming = incoming && (!previous || incomingTime > previousTime ||
+      (incoming.exhausted && !previous.exhausted && incomingTime === previousTime));
+    if (previous && incoming?.exhausted && (previous.checkedAtEstimated || incoming.checkedAtEstimated)) {
+      // Import time anchors a fallback timeout. It cannot order real observations.
+      const previousUntil = getQuotaCooldownUntil({ quota: previous }, nowSec);
+      const incomingUntil = getQuotaCooldownUntil({ quota: incoming }, nowSec);
+      const reset = incoming.weeklyResetAt;
+      const dated = isTrustedResetAt(reset, incomingTime);
+      const previousDated = isTrustedResetAt(previous.weeklyResetAt, previousTime);
+      if (incoming.checkedAtEstimated && (dated ? reset <= estimates.resetAt : estimates.undated)) {
+        useIncoming = false;
+      } else if (!previousUntil || !incomingUntil) {
+        useIncoming = Boolean(incomingUntil);
+      } else if (dated && previous.checkedAtEstimated && !previousDated) {
+        useIncoming = true;
+      } else if (previousDated && incoming.checkedAtEstimated && !dated) {
+        useIncoming = false;
+      } else {
+        useIncoming = incomingUntil > previousUntil ||
+          (incomingUntil === previousUntil && !incoming.checkedAtEstimated);
+      }
+    }
+    const quota = useIncoming ? incoming : previous ?? null;
+    rememberEstimate(quota);
+
+    // A runtime exhaustion is independent of the usage sample, even in the same import.
+    const eventTime = Math.max(existing.quota_exhausted_at || 0, incomingQuotaExhaustedAt || 0);
+    const recovered = quota && !quota.exhausted && quota.checkedAt > eventTime;
+    const exhaustedAt = recovered ? null : eventTime || null;
+    return {
+      quota,
+      quota_estimates: estimates,
+      quota_exhausted_at: exhaustedAt,
+      checked_at: Math.max(existing.checked_at || 0, incomingCheckedAt || 0) || null,
+      keepExhaustedNote: isAccountQuotaExhausted(existing, nowSec) &&
+        ((!useIncoming && previous?.exhausted) || (exhaustedAt && exhaustedAt === existing.quota_exhausted_at))
+    };
+  }
+
+  function mergeAccountData(existing, {
+    label, cookies, cookiesExp, cookieMeta, cookieEntries, detectedName, enabled,
+    incomingQuota = null, incomingCheckedAt = null, incomingQuotaExhaustedAt = null,
+    resetAnchor = false
+  }) {
     const nowSec = Math.floor(now() / 1000);
-    const mergedCookies = { ...existing.cookies, ...normalizeCookies(cookies) };
-    const mergedExp = { ...existing.cookies_exp, ...normalizeExpiries(cookiesExp) };
+    const hasCookieChange = cookieEntries !== undefined || cookies !== undefined || cookiesExp !== undefined || cookieMeta !== undefined;
+    let nextEntries;
+    let mergedCookies;
+    let mergedExp;
+    let mergedMeta;
+    if (!hasCookieChange) {
+      nextEntries = Array.isArray(existing.cookie_entries) && existing.cookie_entries.length
+        ? existing.cookie_entries.map(e => ({ ...e }))
+        : entriesFromLegacy(existing.cookies, existing.cookie_meta, existing.cookies_exp);
+      mergedCookies = { ...(existing.cookies || {}) };
+      mergedExp = { ...(existing.cookies_exp || {}) };
+      mergedMeta = { ...(existing.cookie_meta || {}) };
+    } else if (Array.isArray(cookieEntries) && cookieEntries.length) {
+      nextEntries = normalizeCookieEntries(cookieEntries);
+      const derived = deriveLegacyFromEntries(nextEntries);
+      mergedCookies = derived.cookies;
+      mergedExp = { ...derived.expiries, ...normalizeExpiries(cookiesExp) };
+      mergedMeta = derived.meta;
+    } else {
+      mergedCookies = { ...existing.cookies, ...normalizeCookies(cookies) };
+      mergedExp = { ...existing.cookies_exp, ...normalizeExpiries(cookiesExp) };
+      mergedMeta = { ...(existing.cookie_meta || {}), ...normalizeCookieMeta(cookieMeta) };
+      nextEntries = mergeRotatedEntries(
+        Array.isArray(existing.cookie_entries) && existing.cookie_entries.length
+          ? existing.cookie_entries
+          : entriesFromLegacy(existing.cookies, existing.cookie_meta, existing.cookies_exp),
+        entriesFromLegacy(cookies || {}, cookieMeta || existing.cookie_meta, cookiesExp || existing.cookies_exp)
+      );
+    }
     let anchor = existing.expiry_anchor ?? null;
-    if (isPositiveInt(mergedExp.hatch_vml)) anchor = null;
+    const realExp = isPositiveInt(mergedExp.hatch_vml) || isPositiveInt(summarizeCookieExpiry(mergedExp, mergedMeta, nowSec));
+    if (realExp) anchor = null;
     else if (resetAnchor || !anchor) anchor = nowSec;
+    if (resetAnchor) gatewayCooldownUntil.delete(existing.id);
+    const resolvedDetected = existing.detected_name || (typeof detectedName === 'string' && detectedName.trim() ? detectedName.trim().slice(0, 60) : null);
+
+    const prevDigest = existing.cookies?.hatch_sess ? sessDigest(existing.cookies) : '';
+    const nextDigest = mergedCookies?.hatch_sess ? sessDigest(mergedCookies) : '';
+    const sessionChanged = Boolean(prevDigest && nextDigest && prevDigest !== nextDigest);
+
+    let nextQuota;
+    let nextQuotaExhaustedAt;
+    let nextEstimates = existing.quota_estimates;
+    let nextCheckedAt;
+    let nextNote;
+    if (resetAnchor) {
+      const mergedQ = mergeSameSessionQuota(sessionChanged ? {} : existing, {
+        incomingQuota,
+        incomingCheckedAt,
+        incomingQuotaExhaustedAt
+      }, nowSec);
+      nextQuota = mergedQ.quota;
+      nextEstimates = mergedQ.quota_estimates;
+      nextQuotaExhaustedAt = mergedQ.quota_exhausted_at;
+      nextCheckedAt = mergedQ.checked_at;
+      nextNote = mergedQ.keepExhaustedNote
+        ? (existing.note || '官网额度已用尽')
+        : ((nextQuota?.exhausted || nextQuotaExhaustedAt) ? '官网额度已用尽' : '');
+    } else {
+      nextQuota = existing.quota ?? null;
+      nextQuotaExhaustedAt = existing.quota_exhausted_at ?? null;
+      nextCheckedAt = existing.checked_at ?? null;
+      nextNote = existing.note;
+    }
+
     return {
       ...existing,
+      cookie_rev: hasCookieChange ? Number(existing.cookie_rev || 0) + 1 : Number(existing.cookie_rev || 0),
       label: label !== undefined ? (String(label).trim().slice(0, 60) || existing.label) : existing.label,
+      detected_name: resolvedDetected,
       enabled: enabled !== undefined ? Boolean(enabled) : existing.enabled,
       cookies: mergedCookies,
       cookies_exp: mergedExp,
+      cookie_meta: mergedMeta,
+      cookie_entries: nextEntries,
       expiry_anchor: anchor,
-      expires_at: accountExpiry(mergedExp, anchor || existing.created_at),
+      expires_at: accountExpiry(mergedExp, anchor || existing.created_at, mergedMeta, nowSec),
+      checked_at: nextCheckedAt,
       ok: resetAnchor ? null : existing.ok,
-      note: resetAnchor ? '' : existing.note,
-      quota: resetAnchor ? null : (existing.quota ?? null),
-      quota_exhausted_at: resetAnchor ? null : (existing.quota_exhausted_at ?? null)
+      note: nextNote,
+      quota: nextQuota,
+      quota_estimates: nextEstimates,
+      quota_exhausted_at: nextQuotaExhaustedAt
     };
+  }
+
+  function buildMuseHeaders(cookieSource, targetUrl, extra = {}) {
+    const nowSec = Math.floor(now() / 1000);
+    const selected = selectCookiesForUrl(cookieSource, targetUrl, { nowSec });
+    return {
+      'User-Agent': USER_AGENT,
+      Origin: 'https://muse.ai',
+      Referer: 'https://muse.ai/thread/new',
+      'Sec-Fetch-Site': 'same-origin',
+      'Sec-Fetch-Mode': 'cors',
+      'Sec-Fetch-Dest': 'empty',
+      Cookie: selected.map(e => `${e.name}=${e.value}`).join('; '),
+      ...extra
+    };
+  }
+
+  async function readBoundedText(res, limit = 4096) {
+    try {
+      const txt = await res.text();
+      return typeof txt === 'string' ? txt.slice(0, limit) : '';
+    } catch {
+      return '';
+    }
   }
 
   async function renewSessionHttp(acc, { wakeVm = true, force = false } = {}) {
@@ -374,21 +1372,17 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
 
     let curCookies = { ...(acc.cookies || {}) };
     let curExp = { ...(acc.cookies_exp || {}) };
-    const buildHeaders = () => ({
-      'User-Agent': USER_AGENT,
-      Origin: 'https://muse.ai',
-      Referer: 'https://muse.ai/thread/new',
-      'Sec-Fetch-Site': 'same-origin',
-      'Sec-Fetch-Mode': 'cors',
-      'Sec-Fetch-Dest': 'empty',
-      Cookie: Object.entries(curCookies).filter(([, v]) => v).map(([k, v]) => `${k}=${v}`).join('; ')
-    });
+    let curEntries = Array.isArray(acc.cookie_entries) && acc.cookie_entries.length
+      ? acc.cookie_entries.map(e => ({ ...e }))
+      : entriesFromLegacy(curCookies, acc.cookie_meta, curExp);
+    const cookieView = () => ({ cookies: curCookies, cookies_exp: curExp, cookie_meta: acc.cookie_meta, cookie_entries: curEntries });
+    const buildHeaders = targetUrl => buildMuseHeaders(cookieView(), targetUrl);
 
     let res;
     try {
       res = await fetchImpl('https://muse.ai/api/session', {
         method: 'GET',
-        headers: buildHeaders(),
+        headers: buildHeaders('https://muse.ai/api/session'),
         redirect: 'manual',
         signal: AbortSignal.timeout(15_000)
       });
@@ -398,17 +1392,20 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
       throw httpError(502, note, 'muse_network_error');
     }
 
-    const rotated1 = parseSetCookieHeaders(res.headers);
-    const hadRotation1 = Object.keys(rotated1.cookies).some(k => curCookies[k] !== rotated1.cookies[k]);
-    curCookies = { ...curCookies, ...rotated1.cookies };
-    curExp = { ...curExp, ...rotated1.expiries };
+    const rotated1 = parseSetCookieHeaders(res.headers, { nowSec, requestUrl: 'https://muse.ai/api/session' });
+    const hadRotation1 = rotated1.ops.length > 0;
+    curEntries = applyCookieOps(curEntries, rotated1.ops);
+    const synced1 = deriveLegacyFromEntries(curEntries);
+    curCookies = synced1.cookies;
+    curExp = synced1.expiries;
 
+    const expectedRev = acc.cookie_rev ?? 0;
     if (res.status === 401 || (res.status >= 300 && res.status < 400 && /login|signin|auth/i.test(res.headers.get('location') || ''))) {
       await res.body?.cancel?.().catch(() => {});
       const msg = '会话认证失败 (/api/session HTTP 401)，请重新导入 Cookie。';
       await updateFields(acc.id, {
-        cookies: curCookies,
-        cookies_exp: curExp,
+        cookie_entries: curEntries,
+        expected_cookie_rev: expectedRev,
         ok: false,
         note: msg,
         checked_at: nowSec
@@ -417,12 +1414,24 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
     }
 
     if (res.status !== 200) {
-      await res.body?.cancel?.().catch(() => {});
+      const bodySnippet = res.status === 403 ? await readBoundedText(res, 4096) : '';
+      if (res.status !== 403) await res.body?.cancel?.().catch(() => {});
+      if (res.status === 403 && AUTH_INVALIDATION_RE.test(bodySnippet)) {
+        const msg = '会话需重新验证 (/api/session HTTP 403 checkpointRequired)，请重新导入 Cookie。';
+        await updateFields(acc.id, {
+          cookie_entries: curEntries,
+          expected_cookie_rev: expectedRev,
+          ok: false,
+          note: msg,
+          checked_at: nowSec
+        });
+        throw new MuseAuthError(msg);
+      }
       const hint = res.status === 403
         ? '/api/session HTTP 403：访问受限，未判定 Cookie 失效。'
         : `/api/session HTTP ${res.status}：上游未确认，保留原状态。`;
       await updateFields(acc.id, {
-        ...(hadRotation1 ? { cookies: curCookies, cookies_exp: curExp } : {}),
+        ...(hadRotation1 ? { cookie_entries: curEntries, expected_cookie_rev: expectedRev } : {}),
         note: hint,
         checked_at: nowSec
       });
@@ -435,7 +1444,7 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
     } catch {
       const msg = '/api/session HTTP 200 返回非 JSON，未确认会话状态。';
       await updateFields(acc.id, {
-        ...(hadRotation1 ? { cookies: curCookies, cookies_exp: curExp } : {}),
+        ...(hadRotation1 ? { cookie_entries: curEntries, expected_cookie_rev: expectedRev } : {}),
         note: msg,
         checked_at: nowSec
       });
@@ -447,7 +1456,7 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
     if (!sj || typeof sj !== 'object' || sj.status !== 'assigned') {
       const note = `工作区未分配 (status=${sj?.status ?? 'unknown'})${hadRotation1 ? '，已保存轮换 Cookie' : ''}`;
       await updateFields(acc.id, {
-        ...(Object.keys(rotated1.cookies).length ? { cookies: curCookies, cookies_exp: curExp } : {}),
+        ...(hadRotation1 ? { cookie_entries: curEntries, expected_cookie_rev: expectedRev } : {}),
         note,
         checked_at: nowSec
       });
@@ -461,25 +1470,29 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
       try {
         const wakeRes = await fetchImpl('https://muse.ai/api/hatch/vm/wake', {
           method: 'POST',
-          headers: { ...buildHeaders(), 'Content-Type': 'application/json' },
+          headers: { ...buildHeaders('https://muse.ai/api/hatch/vm/wake'), 'Content-Type': 'application/json' },
           body: JSON.stringify({ vm_id: vmId, retry_count: 0, connect_attempt_id: randomUUID() }),
           redirect: 'manual',
           signal: AbortSignal.timeout(10_000)
         });
-        const rotWake = parseSetCookieHeaders(wakeRes.headers);
-        curCookies = { ...curCookies, ...rotWake.cookies };
-        curExp = { ...curExp, ...rotWake.expiries };
+        const rotWake = parseSetCookieHeaders(wakeRes.headers, { nowSec, requestUrl: 'https://muse.ai/api/hatch/vm/wake' });
+        curEntries = applyCookieOps(curEntries, rotWake.ops);
+        const syncedWake = deriveLegacyFromEntries(curEntries);
+        curCookies = syncedWake.cookies;
+        curExp = syncedWake.expiries;
         await wakeRes.body?.cancel?.().catch(() => {});
         if (wakeRes.status === 200) {
           const verifyRes = await fetchImpl('https://muse.ai/api/session', {
             method: 'GET',
-            headers: buildHeaders(),
+            headers: buildHeaders('https://muse.ai/api/session'),
             redirect: 'manual',
             signal: AbortSignal.timeout(12_000)
           });
-          const rotVerify = parseSetCookieHeaders(verifyRes.headers);
-          curCookies = { ...curCookies, ...rotVerify.cookies };
-          curExp = { ...curExp, ...rotVerify.expiries };
+          const rotVerify = parseSetCookieHeaders(verifyRes.headers, { nowSec, requestUrl: 'https://muse.ai/api/session' });
+          curEntries = applyCookieOps(curEntries, rotVerify.ops);
+          const syncedVerify = deriveLegacyFromEntries(curEntries);
+          curCookies = syncedVerify.cookies;
+          curExp = syncedVerify.expiries;
           if (verifyRes.status === 200) {
             const vj = await verifyRes.json().catch(() => null);
             if (vj?.status === 'assigned') {
@@ -495,10 +1508,11 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
       }
     }
 
+    gatewayCooldownUntil.delete(acc.id);
     const note = `会话正常 (VM: ${vmState || 'RUNNING'})`;
     await updateFields(acc.id, {
-      cookies: curCookies,
-      cookies_exp: curExp,
+      cookie_entries: curEntries,
+      expected_cookie_rev: expectedRev,
       ok: true,
       synced_at: nowSec,
       last_keepalive: nowSec,
@@ -508,24 +1522,230 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
     return { ok: true, assigned: true, wakeOk, vmState, note, account: publicAccount(findAccount(acc.id)) };
   }
 
-  function updateFields(aid, patch) {
-    return serial(async () => {
-      const idx = state.accounts.findIndex(item => item.id === aid);
-      if (idx < 0) return null;
-      const prev = state.accounts[idx];
-      const nextAcc = { ...prev, ...patch };
-      if (patch.cookies_exp) {
-        const ce = normalizeExpiries(patch.cookies_exp);
-        nextAcc.cookies_exp = ce;
-        if (isPositiveInt(ce.hatch_vml)) nextAcc.expiry_anchor = null;
-        else if (!nextAcc.expiry_anchor) nextAcc.expiry_anchor = Math.floor(now() / 1000);
-        nextAcc.expires_at = accountExpiry(ce, nextAcc.expiry_anchor || nextAcc.created_at);
+  async function discoverSubActionIdHttp(cookieSource, { onResponseHeaders } = {}) {
+    const resolveSource = () => (typeof cookieSource === 'function' ? cookieSource() : cookieSource);
+    try {
+      const homeRes = await fetchImpl('https://muse.ai/', {
+        method: 'GET',
+        headers: buildMuseHeaders(resolveSource(), 'https://muse.ai/', { Accept: 'text/html,*/*' }),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(10_000)
+      });
+      onResponseHeaders?.(homeRes.headers, 'https://muse.ai/');
+      if (homeRes.status !== 200) {
+        await homeRes.body?.cancel?.().catch(() => {});
+        return null;
       }
-      const nextAccounts = state.accounts.slice();
-      nextAccounts[idx] = nextAcc;
-      await saveState({ version: 1, accounts: nextAccounts });
-      return nextAcc;
-    });
+      const html = await homeRes.text();
+      const paths = [];
+      const re = /["'](\/_next\/static\/[^"']+\.js)["']/g;
+      let m;
+      while ((m = re.exec(html)) !== null) {
+        if (!paths.includes(m[1])) {
+          paths.push(m[1]);
+          if (paths.length >= 12) break;
+        }
+      }
+      for (const path of paths) {
+        const scriptUrl = `https://muse.ai${path}`;
+        const jsRes = await fetchImpl(scriptUrl, {
+          method: 'GET',
+          headers: buildMuseHeaders(resolveSource(), scriptUrl, { Accept: '*/*' }),
+          redirect: 'manual',
+          signal: AbortSignal.timeout(10_000)
+        }).catch(() => null);
+        if (jsRes) onResponseHeaders?.(jsRes.headers, scriptUrl);
+        if (!jsRes || jsRes.status !== 200) {
+          await jsRes?.body?.cancel?.().catch(() => {});
+          continue;
+        }
+        const js = await jsRes.text();
+        const foundId = extractMuseSubActionIdFromScript(js);
+        if (foundId) return foundId;
+      }
+    } catch {
+      // Ignore discovery failures; caller falls back to browser probe.
+    }
+    return null;
+  }
+
+  async function fetchQuotaHttp(acc) {
+    const nowSec = Math.floor(now() / 1000);
+    let curCookies = { ...(acc.cookies || {}) };
+    let curExp = { ...(acc.cookies_exp || {}) };
+    let curEntries = Array.isArray(acc.cookie_entries) && acc.cookie_entries.length
+      ? acc.cookie_entries.map(e => ({ ...e }))
+      : entriesFromLegacy(curCookies, acc.cookie_meta, curExp);
+    const cookieView = () => ({ cookies: curCookies, cookies_exp: curExp, cookie_meta: acc.cookie_meta, cookie_entries: curEntries });
+    let rotatedAny = false;
+    let deltaEntries = [];
+    let deltaRevoked = [];
+    const deltaOps = [];
+
+    const applyResponseHeaders = (headers, requestUrl) => {
+      const rot = parseSetCookieHeaders(headers, { nowSec, requestUrl });
+      if (rot.ops.length) {
+        rotatedAny = true;
+        deltaOps.push(...rot.ops);
+        deltaEntries = applyCookieOps(deltaEntries, rot.ops);
+        deltaRevoked.push(...rot.revoked);
+        curEntries = applyCookieOps(curEntries, rot.ops);
+        const synced = deriveLegacyFromEntries(curEntries);
+        curCookies = synced.cookies;
+        curExp = synced.expiries;
+      }
+      return rot;
+    };
+
+    const callAction = async actionId => {
+      const res = await fetchImpl('https://muse.ai/', {
+        method: 'POST',
+        headers: buildMuseHeaders(cookieView(), 'https://muse.ai/', {
+          Accept: 'text/x-component',
+          'Content-Type': 'text/plain;charset=UTF-8',
+          'next-action': actionId
+        }),
+        body: '[{"includeAgreement":true}]',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(12_000)
+      });
+      applyResponseHeaders(res.headers, 'https://muse.ai/');
+      if (res.status === 401 || (res.status >= 300 && res.status < 400 && /login|signin|auth/i.test(res.headers.get('location') || ''))) {
+        await res.body?.cancel?.().catch(() => {});
+        throw new MuseAuthError('会话认证失败 (HTTP 401)，请重新导入 Cookie。');
+      }
+      const bodyText = await readBoundedText(res, 262_144);
+      if (res.status === 403 && AUTH_INVALIDATION_RE.test(bodySnippetOrText(bodyText))) {
+        throw new MuseAuthError('会话需重新验证 (HTTP 403 checkpointRequired)，请重新导入 Cookie。');
+      }
+      if (res.status !== 200) return null;
+      return parseMuseSubscriptionRsc(bodyText, nowSec);
+    };
+
+    function bodySnippetOrText(text) {
+      return typeof text === 'string' ? text.slice(0, 4096) : '';
+    }
+
+    try {
+      let quota = await callAction(cachedSubActionId);
+      if (!quota) {
+        const discovered = await discoverSubActionIdHttp(cookieView, {
+          onResponseHeaders: (headers, url) => applyResponseHeaders(headers, url)
+        });
+        if (discovered && discovered !== cachedSubActionId) {
+          cachedSubActionId = discovered;
+          quota = await callAction(cachedSubActionId);
+        } else if (discovered) {
+          quota = await callAction(discovered);
+        }
+      }
+      const rotationFields = {
+        rotatedCookies: rotatedAny ? curCookies : null,
+        rotatedExpiries: rotatedAny ? curExp : null,
+        rotatedEntries: rotatedAny && deltaEntries.length ? deltaEntries : null,
+        revokedEntries: rotatedAny && deltaRevoked.length ? deltaRevoked : null,
+        rotatedOps: rotatedAny && deltaOps.length ? deltaOps : null
+      };
+      if (quota) {
+        return {
+          ok: true,
+          quota,
+          ...rotationFields
+        };
+      }
+      return {
+        ok: false,
+        fallback: true,
+        ...rotationFields
+      };
+    } catch (err) {
+      if (err instanceof MuseAuthError) {
+        await updateFields(acc.id, {
+          ...(rotatedAny ? { cookie_entries: curEntries, expected_cookie_rev: acc.cookie_rev ?? 0 } : {}),
+          ok: false,
+          note: err.message,
+          checked_at: nowSec
+        });
+        throw err;
+      }
+      return {
+        ok: false,
+        fallback: true,
+        error: err?.message || String(err),
+        rotatedCookies: rotatedAny ? curCookies : null,
+        rotatedExpiries: rotatedAny ? curExp : null,
+        rotatedEntries: rotatedAny && deltaEntries.length ? deltaEntries : null,
+        revokedEntries: rotatedAny && deltaRevoked.length ? deltaRevoked : null,
+        rotatedOps: rotatedAny && deltaOps.length ? deltaOps : null
+      };
+    }
+  }
+
+  async function updateFieldsLocked(aid, rawPatch) {
+    const idx = state.accounts.findIndex(item => item.id === aid);
+    if (idx < 0) return null;
+    const prev = state.accounts[idx];
+    const patch = { ...rawPatch };
+    const expectedCookieRev = patch.expected_cookie_rev;
+    delete patch.expected_cookie_rev;
+    if (expectedCookieRev !== undefined && Number(prev.cookie_rev || 0) !== Number(expectedCookieRev)) {
+      delete patch.cookie_entries;
+      delete patch.cookies;
+      delete patch.cookies_exp;
+      delete patch.cookie_meta;
+    }
+    const nextAcc = { ...prev, ...patch };
+    if (patch.cookie_entries) {
+      const ceEntries = normalizeCookieEntries(patch.cookie_entries);
+      const derived = deriveLegacyFromEntries(ceEntries);
+      nextAcc.cookie_entries = ceEntries;
+      nextAcc.cookies = derived.cookies;
+      nextAcc.cookies_exp = derived.expiries;
+      nextAcc.cookie_meta = derived.meta;
+      const nowSec = Math.floor(now() / 1000);
+      const realExp = isPositiveInt(derived.expiries.hatch_vml) || isPositiveInt(summarizeCookieExpiry(derived.expiries, derived.meta, nowSec));
+      if (realExp) nextAcc.expiry_anchor = null;
+      else if (!nextAcc.expiry_anchor) nextAcc.expiry_anchor = nowSec;
+      nextAcc.expires_at = accountExpiry(derived.expiries, nextAcc.expiry_anchor || nextAcc.created_at, derived.meta, nowSec);
+    } else if (patch.cookies || patch.cookies_exp || patch.cookie_meta) {
+      const ce = normalizeExpiries(patch.cookies_exp || prev.cookies_exp);
+      const cm = normalizeCookieMeta(patch.cookie_meta || prev.cookie_meta);
+      const prevEntries = Array.isArray(prev.cookie_entries) && prev.cookie_entries.length
+        ? prev.cookie_entries
+        : entriesFromLegacy(prev.cookies, cm, ce);
+      const deltaEntries = Object.entries(patch.cookies || {}).filter(([, v]) => v).map(([name, value]) => {
+        const existingRoot = prevEntries.find(e => e.name === name && (e.path || '/') === '/' && (!e.domain || bareCookieDomain(e.domain) === 'muse.ai'));
+        return {
+          name,
+          value,
+          domain: existingRoot?.domain || 'muse.ai',
+          path: '/',
+          secure: existingRoot ? existingRoot.secure !== false : true,
+          httpOnly: Boolean(existingRoot?.httpOnly),
+          hostOnly: existingRoot ? Boolean(existingRoot.hostOnly) : true,
+          ...(existingRoot?.sameSite ? { sameSite: existingRoot.sameSite } : {}),
+          ...(ce[name] ? { expires: ce[name] } : (existingRoot?.expires ? { expires: existingRoot.expires } : {}))
+        };
+      });
+      nextAcc.cookie_entries = mergeRotatedEntries(prevEntries, deltaEntries);
+      const derived = deriveLegacyFromEntries(nextAcc.cookie_entries);
+      nextAcc.cookies = derived.cookies;
+      nextAcc.cookies_exp = { ...ce, ...derived.expiries };
+      nextAcc.cookie_meta = derived.meta;
+      const nowSec = Math.floor(now() / 1000);
+      const realExp = isPositiveInt(nextAcc.cookies_exp.hatch_vml) || isPositiveInt(summarizeCookieExpiry(nextAcc.cookies_exp, nextAcc.cookie_meta, nowSec));
+      if (realExp) nextAcc.expiry_anchor = null;
+      else if (!nextAcc.expiry_anchor) nextAcc.expiry_anchor = nowSec;
+      nextAcc.expires_at = accountExpiry(nextAcc.cookies_exp, nextAcc.expiry_anchor || nextAcc.created_at, nextAcc.cookie_meta, nowSec);
+    }
+    const nextAccounts = state.accounts.slice();
+    nextAccounts[idx] = nextAcc;
+    await saveState({ version: 1, accounts: nextAccounts });
+    return nextAcc;
+  }
+
+  function updateFields(aid, patch) {
+    return serial(() => updateFieldsLocked(aid, patch));
   }
 
   async function claimAccount(account) {
@@ -542,6 +1762,69 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
   function getRawSnapshot(aid) {
     const acc = findAccount(aid);
     return structuredClone(acc);
+  }
+
+  function buildCookieRotationPatch(acc, { rotatedCookies = null, rotatedExpiries = null, rotatedEntries = null, revokedEntries = null, rotatedOps = null, rotatedCookiesSnapshotKind = null, expectedCookieRev = undefined } = {}) {
+    const patch = {};
+    if (rotatedCookiesSnapshotKind === 'failed') return patch;
+    if (expectedCookieRev !== undefined && Number(acc.cookie_rev || 0) !== Number(expectedCookieRev)) {
+      return patch;
+    }
+    const baseEntries = Array.isArray(acc.cookie_entries) && acc.cookie_entries.length
+      ? acc.cookie_entries
+      : entriesFromLegacy(acc.cookies, acc.cookie_meta, acc.cookies_exp);
+    if (Array.isArray(rotatedOps) && rotatedOps.length) {
+      patch.cookie_entries = applyCookieOps(baseEntries, rotatedOps);
+    } else if (rotatedCookiesSnapshotKind === 'complete' && Array.isArray(rotatedEntries)) {
+      patch.cookie_entries = normalizeCookieEntries(rotatedEntries);
+    } else if ((Array.isArray(rotatedEntries) && rotatedEntries.length) || (Array.isArray(revokedEntries) && revokedEntries.length)) {
+      patch.cookie_entries = mergeRotatedEntries(baseEntries, rotatedEntries || [], revokedEntries || []);
+    } else {
+      if (rotatedCookies && Object.keys(rotatedCookies).length) {
+        patch.cookies = { ...acc.cookies, ...normalizeCookies(rotatedCookies) };
+      }
+      if (rotatedExpiries && Object.keys(rotatedExpiries).length) {
+        patch.cookies_exp = { ...acc.cookies_exp, ...normalizeExpiries(rotatedExpiries) };
+      }
+    }
+    return patch;
+  }
+
+  function applyRecordResult(aid, { ok, note, rotatedCookies, rotatedExpiries, rotatedEntries, revokedEntries, rotatedOps, rotatedCookiesSnapshotKind, expectedCookieRev, synced, clearQuotaExhausted, detectedName, normalizedQuota }) {
+    return serial(async () => {
+      const acc = state.accounts.find(a => a.id === aid);
+      if (!acc) return null;
+      const nowSec = Math.floor(now() / 1000);
+      const patch = { checked_at: nowSec };
+      if (normalizedQuota) {
+        const nextQuota = { ...normalizedQuota };
+        if (!nextQuota.checkedAt) nextQuota.checkedAt = nowSec;
+        patch.quota = nextQuota;
+        const hasFutureReset = isPositiveInt(nextQuota.weeklyResetAt) &&
+          nextQuota.weeklyResetAt > nowSec &&
+          nextQuota.weeklyResetAt <= nowSec + 14 * 86400;
+        patch.quota_exhausted_at = (nextQuota.exhausted && !hasFutureReset) ? nowSec : null;
+      }
+      if (ok !== undefined) {
+        patch.ok = ok;
+        if (ok === true) gatewayCooldownUntil.delete(aid);
+      }
+      if (note !== undefined) patch.note = String(note).slice(0, 300);
+      if (synced) patch.synced_at = nowSec;
+      if (typeof detectedName === 'string' && detectedName.trim()) {
+        patch.detected_name = detectedName.trim().slice(0, 60);
+      }
+      if (clearQuotaExhausted) {
+        patch.quota_exhausted_at = null;
+        if (acc.quota?.exhausted) {
+          patch.quota = { ...acc.quota, exhausted: false };
+        }
+      }
+      Object.assign(patch, buildCookieRotationPatch(acc, {
+        rotatedCookies, rotatedExpiries, rotatedEntries, revokedEntries, rotatedOps, rotatedCookiesSnapshotKind, expectedCookieRev
+      }));
+      return updateFieldsLocked(aid, patch);
+    });
   }
 
   return {
@@ -562,125 +1845,224 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
       return getRawSnapshot(aid);
     },
     async importAccounts(input) {
-      return serial(async () => {
-        if (!input || typeof input !== 'object' || Array.isArray(input)) {
-          throw httpError(400, '导入参数格式不正确。');
-        }
-        const mode = input.mode || (input.batchText ? 'batch' : Array.isArray(input.accounts) ? 'muse2api_json' : 'single');
-        const candidates = [];
-        let skipped = 0;
+      await ready;
+      if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        throw httpError(400, '导入参数格式不正确。');
+      }
+      const mode = input.mode || (input.batchText ? 'batch' : Array.isArray(input.accounts) ? 'muse2api_json' : 'single');
+      const candidates = [];
+      let skipped = 0;
+      const nowSec = Math.floor(now() / 1000);
 
-        if (mode === 'single') {
-          const cookies = input.cookies && typeof input.cookies === 'object'
-            ? normalizeCookies(input.cookies)
-            : parseCookieText(input.cookieText);
-          if (!cookies.hatch_sess) throw httpError(400, '缺少必要的登录会话 Cookie（hatch_sess）。');
-          candidates.push({
-            label: typeof input.label === 'string' ? input.label.trim().slice(0, 60) : '',
-            cookies,
-            cookies_exp: normalizeExpiries(input.expires),
-            enabled: input.enabled !== false
-          });
-        } else if (mode === 'batch') {
-          const parsed = parseBatchCookieText(input.batchText);
-          if (!parsed.length) throw httpError(400, '未解析到有效的 Cookie 条目。');
-          for (const item of parsed) {
-            if (!item.cookies.hatch_sess) {
-              skipped++;
-              continue;
-            }
-            candidates.push({ label: item.label, cookies: item.cookies, cookies_exp: {}, enabled: true });
-          }
-        } else if (mode === 'muse2api_json') {
-          const rawList = Array.isArray(input.accounts)
-            ? input.accounts
-            : Array.isArray(input.payload) ? input.payload : input.payload?.accounts;
-          if (!Array.isArray(rawList) || !rawList.length) {
-            throw httpError(400, '请提供有效的 muse2api accounts.json 数组。');
-          }
-          for (const item of rawList) {
-            if (!item || typeof item !== 'object') {
-              skipped++;
-              continue;
-            }
-            const cookies = normalizeCookies(item.cookies);
-            if (!cookies.hatch_sess) {
-              skipped++;
-              continue;
-            }
-            candidates.push({
-              preferredId: item.id,
-              label: typeof item.label === 'string' ? item.label.trim().slice(0, 60) : '',
-              cookies,
-              cookies_exp: normalizeExpiries(item.cookies_exp),
-              enabled: item.enabled !== false,
-              expiry_anchor: isPositiveInt(item.expiry_anchor) ? Number(item.expiry_anchor) : null,
-              created_at: isPositiveInt(item.created_at) ? Number(item.created_at) : null,
-              quota: normalizeQuota(item.quota),
-              quota_exhausted_at: isPositiveInt(item.quota_exhausted_at) ? Number(item.quota_exhausted_at) : null
-            });
-          }
+      if (mode === 'single') {
+        let cookies = {};
+        let expiries = normalizeExpiries(input.expires);
+        let meta = {};
+        let entries = [];
+        let emailHint = null;
+        if (input.cookies && typeof input.cookies === 'object') {
+          cookies = normalizeCookies(input.cookies);
+          entries = entriesFromLegacy(cookies, null, expiries);
+          emailHint = extractEmailHintFromCookies(cookies);
         } else {
-          throw httpError(400, '不支持的导入模式。');
+          const parsed = parseCookieInput(input.cookieText, { nowSec });
+          cookies = parsed.cookies;
+          expiries = { ...parsed.expiries, ...expiries };
+          meta = parsed.meta;
+          entries = parsed.entries;
+          emailHint = parsed.emailHint;
         }
+        if (!cookies.hatch_sess) throw httpError(400, '缺少必要的登录会话 Cookie（hatch_sess）。');
+        const manualLabel = typeof input.label === 'string' ? input.label.trim().slice(0, 60) : '';
+        candidates.push({
+          label: manualLabel,
+          detected_name: emailHint ? emailHint.slice(0, 60) : null,
+          cookies,
+          cookies_exp: expiries,
+          cookie_meta: meta,
+          cookie_entries: entries,
+          enabled: input.enabled !== false
+        });
+      } else if (mode === 'batch') {
+        const parsed = parseBatchCookieText(input.batchText);
+        if (!parsed.length) throw httpError(400, '未解析到有效的 Cookie 条目。');
+        for (const item of parsed) {
+          if (!item.cookies.hatch_sess) {
+            skipped++;
+            continue;
+          }
+          candidates.push({
+            label: item.label,
+            detected_name: null,
+            cookies: item.cookies,
+            cookies_exp: {},
+            cookie_meta: {},
+            cookie_entries: entriesFromLegacy(item.cookies, null, null),
+            enabled: true
+          });
+        }
+      } else if (mode === 'muse2api_json') {
+        const rawList = Array.isArray(input.accounts)
+          ? input.accounts
+          : Array.isArray(input.payload) ? input.payload : input.payload?.accounts;
+        if (!Array.isArray(rawList) || !rawList.length) {
+          throw httpError(400, '请提供有效的 muse2api accounts.json 数组。');
+        }
+        for (const item of rawList) {
+          if (!item || typeof item !== 'object') {
+            skipped++;
+            continue;
+          }
+          const cookies = normalizeCookies(item.cookies);
+          if (!cookies.hatch_sess) {
+            skipped++;
+            continue;
+          }
+          const exp = normalizeExpiries(item.cookies_exp);
+          const meta = normalizeCookieMeta(item.cookie_meta);
+          const checkedAt = normalizePastEpochSec(item.checked_at, nowSec);
+          const quota = normalizeQuota(item.quota, nowSec);
+          if (quota?.exhausted && item.quota.checkedAtEstimated === true) quota.checkedAtEstimated = true;
+          // Freeze the fallback on import only. An invalid supplied time cannot prove recovery.
+          if (quota && item.quota.checkedAt == null && item.quota.checked_at == null) quota.checkedAt = checkedAt;
+          candidates.push({
+            preferredId: item.id,
+            label: typeof item.label === 'string' ? item.label.trim().slice(0, 60) : '',
+            detected_name: typeof item.detected_name === 'string' ? item.detected_name.trim().slice(0, 60) : null,
+            cookies,
+            cookies_exp: exp,
+            cookie_meta: meta,
+            cookie_entries: Array.isArray(item.cookie_entries) && item.cookie_entries.length
+              ? normalizeCookieEntries(item.cookie_entries)
+              : entriesFromLegacy(cookies, meta, exp),
+            enabled: item.enabled !== false,
+            expiry_anchor: normalizePastEpochSec(item.expiry_anchor, nowSec),
+            created_at: normalizePastEpochSec(item.created_at, nowSec),
+            checked_at: checkedAt,
+            quota,
+            quota_exhausted_at: normalizePastEpochSec(item.quota_exhausted_at, nowSec)
+          });
+        }
+      } else {
+        throw httpError(400, '不支持的导入模式。');
+      }
 
-        if (!candidates.length) throw httpError(400, '没有包含 hatch_sess 的有效账号可导入。');
+      if (!candidates.length) throw httpError(400, '没有包含 hatch_sess 的有效账号可导入。');
 
-        const nextAccounts = state.accounts.map(a => ({ ...a }));
-        const nowSec = Math.floor(now() / 1000);
-        let added = 0;
-        let updated = 0;
+      const batchDigests = Array.from(new Set(candidates.map(item => sessDigest(item.cookies))));
+      for (const digest of batchDigests) {
+        if (inFlightImportDigests.has(digest)) {
+          throw httpError(409, '该账号正在执行对话或检测，请稍后再试。', 'account_busy');
+        }
+        const busyHit = state.accounts.find(acc => sessDigest(acc.cookies) === digest && busy.has(acc.id));
+        if (busyHit) {
+          throw httpError(409, '该账号正在执行对话或检测，请稍后再试。', 'account_busy');
+        }
+      }
 
-        for (const item of candidates) {
-          const digest = sessDigest(item.cookies);
-          const existingIdx = nextAccounts.findIndex(acc => sessDigest(acc.cookies) === digest);
-          if (existingIdx >= 0) {
-            nextAccounts[existingIdx] = mergeAccountData(nextAccounts[existingIdx], {
-              label: item.label || undefined,
-              cookies: item.cookies,
-              cookiesExp: item.cookies_exp,
-              enabled: item.enabled,
-              resetAnchor: true
-            });
-            updated++;
-          } else {
-            let id = normalizeId(item.preferredId);
-            while (nextAccounts.some(acc => acc.id === id)) id = normalizeId(null);
-            const ce = item.cookies_exp || {};
-            const created = item.created_at || nowSec;
-            const anchor = isPositiveInt(ce.hatch_vml) ? null : (item.expiry_anchor || created);
-            nextAccounts.push({
-              id,
-              label: item.label || id,
-              cookies: item.cookies,
-              cookies_exp: ce,
-              expiry_anchor: anchor,
-              expires_at: accountExpiry(ce, anchor || created),
-              enabled: item.enabled !== false,
-              created_at: created,
-              last_used: null,
-              last_keepalive: null,
-              use_count: 0,
-              ok: null,
-              note: '',
-              synced_at: null,
-              checked_at: null,
-              quota: item.quota || null,
-              quota_exhausted_at: item.quota_exhausted_at || null
-            });
-            added++;
+      const claimedDigests = [];
+      const claimedIds = new Set();
+      let counts;
+      try {
+        for (const digest of batchDigests) {
+          inFlightImportDigests.add(digest);
+          claimedDigests.push(digest);
+          for (const acc of state.accounts) {
+            if (sessDigest(acc.cookies) === digest && !busy.has(acc.id)) {
+              busy.add(acc.id);
+              claimedIds.add(acc.id);
+            }
           }
         }
 
-        await saveState({ version: 1, accounts: nextAccounts });
-        return {
-          added,
-          updated,
-          skipped,
-          accounts: nextAccounts.map(publicAccount),
-          stats: statsSnapshot()
-        };
-      });
+        counts = await serial(async () => {
+          const serialNowSec = Math.floor(now() / 1000);
+          const nextAccounts = state.accounts.map(a => ({ ...a }));
+          for (const digest of batchDigests) {
+            for (const acc of nextAccounts) {
+              if (sessDigest(acc.cookies) !== digest) continue;
+              if (busy.has(acc.id) && !claimedIds.has(acc.id)) {
+                throw httpError(409, '该账号正在执行对话或检测，请稍后再试。', 'account_busy');
+              }
+              if (!busy.has(acc.id)) {
+                busy.add(acc.id);
+                claimedIds.add(acc.id);
+              }
+            }
+          }
+          let added = 0;
+          let updated = 0;
+
+          for (const item of candidates) {
+            const digest = sessDigest(item.cookies);
+            const existingIdx = nextAccounts.findIndex(acc => sessDigest(acc.cookies) === digest);
+            if (existingIdx >= 0) {
+              nextAccounts[existingIdx] = mergeAccountData(nextAccounts[existingIdx], {
+                label: item.label || undefined,
+                detectedName: item.detected_name || undefined,
+                cookies: item.cookies,
+                cookiesExp: item.cookies_exp,
+                cookieMeta: item.cookie_meta,
+                cookieEntries: item.cookie_entries,
+                enabled: item.enabled,
+                incomingQuota: item.quota ?? null,
+                incomingCheckedAt: item.checked_at ?? null,
+                incomingQuotaExhaustedAt: item.quota_exhausted_at ?? null,
+                resetAnchor: true
+              });
+              updated++;
+            } else {
+              let id = normalizeId(item.preferredId);
+              while (nextAccounts.some(acc => acc.id === id)) id = normalizeId(null);
+              const ce = item.cookies_exp || {};
+              const cm = item.cookie_meta || {};
+              const entries = Array.isArray(item.cookie_entries) && item.cookie_entries.length
+                ? item.cookie_entries
+                : entriesFromLegacy(item.cookies, cm, ce);
+              const created = item.created_at || serialNowSec;
+              const realExp = isPositiveInt(ce.hatch_vml) || isPositiveInt(summarizeCookieExpiry(ce, cm, serialNowSec));
+              const anchor = realExp ? null : (item.expiry_anchor || created);
+              const initial = mergeSameSessionQuota({}, {
+                incomingQuota: item.quota,
+                incomingCheckedAt: item.checked_at,
+                incomingQuotaExhaustedAt: item.quota_exhausted_at
+              }, serialNowSec);
+              nextAccounts.push({
+                id,
+                cookie_rev: 0,
+                label: item.label || id,
+                detected_name: item.detected_name || null,
+                cookies: item.cookies,
+                cookies_exp: ce,
+                cookie_meta: cm,
+                cookie_entries: entries,
+                expiry_anchor: anchor,
+                expires_at: accountExpiry(ce, anchor || created, cm, serialNowSec),
+                enabled: item.enabled !== false,
+                created_at: created,
+                last_used: null,
+                last_keepalive: null,
+                use_count: 0,
+                ok: null,
+                note: (initial.quota?.exhausted || initial.quota_exhausted_at) ? '官网额度已用尽' : '',
+                synced_at: null,
+                checked_at: initial.checked_at,
+                quota: initial.quota,
+                quota_estimates: initial.quota_estimates,
+                quota_exhausted_at: initial.quota_exhausted_at
+              });
+              added++;
+            }
+          }
+
+          await saveState({ version: 1, accounts: nextAccounts });
+          return { added, updated, skipped };
+        });
+      } finally {
+        for (const id of claimedIds) busy.delete(id);
+        for (const d of claimedDigests) inFlightImportDigests.delete(d);
+      }
+      return { ...counts, accounts: state.accounts.map(publicAccount), stats: statsSnapshot() };
     },
     async updateAccount(aid, input) {
       if (!input || typeof input !== 'object' || Array.isArray(input)) {
@@ -690,11 +2072,29 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
         const idx = state.accounts.findIndex(item => item.id === aid);
         if (idx < 0) throw httpError(404, 'Muse 账号不存在。');
         const prev = state.accounts[idx];
+        const nowSec = Math.floor(now() / 1000);
         let cookiesPatch;
+        let expPatch = input.expires;
+        let metaPatch;
+        let entriesPatch;
+        let detectedPatch;
         let resetAnchor = false;
         if (input.cookieText !== undefined) {
-          cookiesPatch = parseCookieText(input.cookieText);
+          const parsed = parseCookieInput(input.cookieText, { nowSec });
+          cookiesPatch = parsed.cookies;
           if (!cookiesPatch.hatch_sess) throw httpError(400, '新 Cookie 缺少必要的 hatch_sess。');
+          if (Object.keys(parsed.expiries).length) {
+            expPatch = { ...parsed.expiries, ...normalizeExpiries(input.expires) };
+          }
+          if (Object.keys(parsed.meta).length) {
+            metaPatch = parsed.meta;
+          }
+          if (parsed.entries.length) {
+            entriesPatch = parsed.entries;
+          }
+          if (parsed.emailHint) {
+            detectedPatch = parsed.emailHint;
+          }
           resetAnchor = true;
         }
         if (input.label !== undefined && (typeof input.label !== 'string' || !input.label.trim() || input.label.trim().length > 60)) {
@@ -705,8 +2105,11 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
         }
         const updatedAcc = mergeAccountData(prev, {
           label: input.label,
+          detectedName: detectedPatch,
           cookies: cookiesPatch,
-          cookiesExp: input.expires,
+          cookiesExp: expPatch,
+          cookieMeta: metaPatch,
+          cookieEntries: entriesPatch,
           enabled: input.enabled,
           resetAnchor
         });
@@ -720,6 +2123,7 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
       return this.withAccountLease(aid, () => serial(async () => {
         const idx = state.accounts.findIndex(item => item.id === aid);
         if (idx < 0) throw httpError(404, 'Muse 账号不存在。');
+        gatewayCooldownUntil.delete(aid);
         const nextAccounts = state.accounts.filter(item => item.id !== aid);
         await saveState({ version: 1, accounts: nextAccounts });
         return { deleted: aid };
@@ -793,15 +2197,37 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
         }
         candidates = freeWithQuota.slice();
       }
-      candidates.sort((a, b) => ((a.last_used || 0) - (b.last_used || 0)) || ((a.use_count || 0) - (b.use_count || 0)));
+      // Multi-account pools deprioritize recently gateway-cooled accounts while keeping single-account/bound dispatch available.
+      candidates.sort((a, b) => {
+        const gwA = Number(gatewayCooldownUntil.get(a.id) || 0) > nowSec ? 1 : 0;
+        const gwB = Number(gatewayCooldownUntil.get(b.id) || 0) > nowSec ? 1 : 0;
+        if (gwA !== gwB) return gwA - gwB;
+        const qa = evaluateAccountQuota(a);
+        const qb = evaluateAccountQuota(b);
+        if (qa.tier !== qb.tier) return qa.tier - qb.tier;
+        const luDiff = (a.last_used || 0) - (b.last_used || 0);
+        if (luDiff !== 0) return luDiff;
+        const ucDiff = (a.use_count || 0) - (b.use_count || 0);
+        if (ucDiff !== 0) return ucDiff;
+        if (qa.tier === 4 && qb.tier === 4) return qa.effectiveUsedPct - qb.effectiveUsedPct;
+        return 0;
+      });
       return claimAccount(candidates[0]);
     },
     release(aid) {
       if (aid) busy.delete(aid);
     },
+    markGatewayCooldown(aid, sec = GATEWAY_COOLDOWN_SEC) {
+      if (!aid || !Number.isFinite(sec) || sec <= 0) return;
+      gatewayCooldownUntil.set(aid, Math.floor(now() / 1000) + Math.trunc(sec));
+    },
     async renewSession(aid, opts = {}) {
       await ready;
       return renewSessionHttp(getRawSnapshot(aid), opts);
+    },
+    async fetchQuotaHttp(aid) {
+      await ready;
+      return fetchQuotaHttp(getRawSnapshot(aid));
     },
     async keepaliveOne(aid) {
       return this.withAccountLease(aid, acc => renewSessionHttp(acc, { wakeVm: true, force: true }));
@@ -826,62 +2252,28 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, now = Date.
       }
       return { results, stats: statsSnapshot() };
     },
-    async recordOutcome(aid, { ok, note = '', rotatedCookies = null, rotatedExpiries = null, synced = false, clearQuotaExhausted = false }) {
-      await ready;
-      const acc = state.accounts.find(a => a.id === aid);
-      if (!acc) return null;
-      const nowSec = Math.floor(now() / 1000);
-      const patch = { checked_at: nowSec };
-      if (ok !== undefined) patch.ok = ok;
-      if (note !== undefined) patch.note = String(note).slice(0, 300);
-      if (synced) patch.synced_at = nowSec;
-      if (clearQuotaExhausted) {
-        patch.quota_exhausted_at = null;
-        if (acc.quota?.exhausted) {
-          patch.quota = { ...acc.quota, exhausted: false };
-        }
-      }
-      if (rotatedCookies && Object.keys(rotatedCookies).length) {
-        patch.cookies = { ...acc.cookies, ...normalizeCookies(rotatedCookies) };
-      }
-      if (rotatedExpiries && Object.keys(rotatedExpiries).length) {
-        patch.cookies_exp = { ...acc.cookies_exp, ...normalizeExpiries(rotatedExpiries) };
-      }
-      return updateFields(aid, patch);
-    },
-    async markQuotaExhausted(aid, { note = '官网额度已用尽' } = {}) {
-      await ready;
-      const acc = state.accounts.find(a => a.id === aid);
-      if (!acc) return null;
-      const nowSec = Math.floor(now() / 1000);
-      return updateFields(aid, {
-        quota_exhausted_at: nowSec,
-        checked_at: nowSec,
-        note: String(note || '官网额度已用尽').slice(0, 300)
+    async recordOutcome(aid, { ok, note = '', rotatedCookies = null, rotatedExpiries = null, rotatedEntries = null, revokedEntries = null, rotatedOps = null, rotatedCookiesSnapshotKind = null, expectedCookieRev = undefined, synced = false, clearQuotaExhausted = false, detectedName } = {}) {
+      return applyRecordResult(aid, {
+        ok, note, rotatedCookies, rotatedExpiries, rotatedEntries, revokedEntries, rotatedOps, rotatedCookiesSnapshotKind, expectedCookieRev, synced, clearQuotaExhausted, detectedName, normalizedQuota: null
       });
     },
-    async recordQuota(aid, quotaInput, { ok, note, rotatedCookies = null, rotatedExpiries = null, synced = false } = {}) {
-      await ready;
-      const acc = state.accounts.find(a => a.id === aid);
-      if (!acc) return null;
+    async markQuotaExhausted(aid, { note = '官网额度已用尽' } = {}) {
+      return serial(async () => {
+        const acc = state.accounts.find(a => a.id === aid);
+        if (!acc) return null;
+        const nowSec = Math.floor(now() / 1000);
+        return updateFieldsLocked(aid, {
+          quota_exhausted_at: nowSec,
+          checked_at: nowSec,
+          note: String(note || '官网额度已用尽').slice(0, 300)
+        });
+      });
+    },
+    async recordQuota(aid, quotaInput, { ok, note, rotatedCookies = null, rotatedExpiries = null, rotatedEntries = null, revokedEntries = null, rotatedOps = null, rotatedCookiesSnapshotKind = null, expectedCookieRev = undefined, synced = false, detectedName } = {}) {
       const nowSec = Math.floor(now() / 1000);
-      const normalized = normalizeQuota(quotaInput);
-      const patch = { checked_at: nowSec };
-      if (normalized) {
-        if (!normalized.checkedAt) normalized.checkedAt = nowSec;
-        patch.quota = normalized;
-        patch.quota_exhausted_at = normalized.exhausted ? nowSec : null;
-      }
-      if (ok !== undefined) patch.ok = ok;
-      if (note !== undefined) patch.note = String(note).slice(0, 300);
-      if (synced) patch.synced_at = nowSec;
-      if (rotatedCookies && Object.keys(rotatedCookies).length) {
-        patch.cookies = { ...acc.cookies, ...normalizeCookies(rotatedCookies) };
-      }
-      if (rotatedExpiries && Object.keys(rotatedExpiries).length) {
-        patch.cookies_exp = { ...acc.cookies_exp, ...normalizeExpiries(rotatedExpiries) };
-      }
-      return updateFields(aid, patch);
+      return applyRecordResult(aid, {
+        ok, note, rotatedCookies, rotatedExpiries, rotatedEntries, revokedEntries, rotatedOps, rotatedCookiesSnapshotKind, expectedCookieRev, synced, clearQuotaExhausted: false, detectedName, normalizedQuota: normalizeQuota(quotaInput, nowSec)
+      });
     },
     async hasUsableAccount() {
       await ready;
