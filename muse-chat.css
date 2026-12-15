@@ -288,7 +288,57 @@
 .mc-slash-opt span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#5d677e;font-size:11px;flex:1}
 
 .mc-head-btn.is-active{background:#e7ebfc;color:#35449b}
-.mc-cards-dialog{width:min(700px,calc(100vw - 24px))}
+.mc-cards-dialog{width:min(820px,calc(100vw - 24px));overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere}
+.mc-cards-dialog .mc-admin-modal{padding:0 20px 20px;max-width:none;gap:14px}
+.mc-cards-dialog h2,.mc-cards-dialog h3,.mc-cards-dialog p{margin:0}
+.mc-cards-dialog h3{font-size:14px}
+.mc-cards-dialog .generation-help{font-size:12px;line-height:1.55;color:#536079}
+.mc-cards-dialog :is(section,[data-mc-skill-source]){display:flex;flex-direction:column;gap:10px;min-width:0}
+.mc-cards-dialog [hidden]{display:none}
+.mc-cards-dialog .field,.mc-cards-dialog :is(input,select,textarea){min-width:0;max-width:100%}
+.mc-cards-dialog :is([data-mc-compat-cards],[data-mc-skill-preview]){border-top:1px solid #e6e9f2;padding-top:14px}
+.mc-cards-dialog [data-mc-skill-refresh]{align-self:flex-end}
+.mc-skill-header{position:sticky;top:0;z-index:2;display:flex;align-items:center;justify-content:space-between;gap:12px;background:#fff;padding:14px 0 10px;border-bottom:1px solid #e6e9f2}
+.mc-skill-header h2{font-size:19px}
+.mc-cards-dialog :is(section,input,select,textarea,button){scroll-margin-top:72px}
+.mc-skill-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.mc-skill-tabs{display:flex;gap:3px;padding:3px;background:#ebeff7;border-radius:12px}
+.mc-skill-tabs button{flex:1;border-radius:9px;min-height:34px;padding:6px 4px;font-size:12px;font-weight:600;color:#505c73}
+.mc-skill-tabs button[aria-pressed=true]{background:#fff;color:#293c83;box-shadow:0 1px 4px #1c243a18}
+.mc-skill-dropzone{display:flex;flex-direction:column;align-items:center;gap:6px;padding:16px 10px;border:1px dashed #adb9d5;border-radius:12px;background:#fff;color:#52617e;font-size:12px;text-align:center;cursor:pointer}
+.mc-skill-dropzone:hover,.mc-skill-dropzone:focus-within{background:#f3f6ff;border-color:#536dd4}
+.mc-skill-dropzone strong{font-size:14px;color:#293c83}
+.mc-skill-dropzone input{font:inherit;cursor:pointer}
+.mc-skill-dropzone [data-mc-file-selection]:empty{display:none}
+.mc-skill-publish{display:flex;align-items:center;gap:6px;font-size:12px;color:#3d4a60}
+.mc-skill-warning{color:#ac331f;font-size:12px}
+.mc-skill-notice{position:sticky;bottom:6px;align-self:center;max-width:100%;padding:8px 14px;background:#222a3a;color:#fff;border-radius:12px;font-size:13px}
+.mc-skill-badges,.mc-msg-skills{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;color:#59657c}
+.mc-scope-tag,.mc-msg-skill-badge{padding:3px 7px;border-radius:7px;font-size:11px}
+.mc-scope-tag.is-global,.mc-msg-skill-badge{background:#e7edff;color:#324aa3}
+.mc-scope-tag.is-personal{background:#e6f4ec;color:#226543}
+.mc-msg-skill-badge{max-width:100%;overflow-wrap:anywhere}
+.mc-msg-skill-badge:hover{text-decoration:underline}
+.mc-msg-skills:not(:last-child){margin-bottom:6px}
+.mc-skill-preview{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:12px;font-size:12px}
+.mc-skill-tree,.mc-skill-preview pre{padding:10px;border-radius:10px;background:#f5f7fb;max-height:320px;overflow:auto;overscroll-behavior:contain}
+.mc-skill-preview pre{margin:6px 0 0;white-space:pre-wrap;line-height:1.55;tab-size:2}
+.mc-skill-tree summary{color:#263261;cursor:pointer;font-weight:600;padding:4px}
+.mc-skill-tree details>*:not(summary){margin-left:9px}
+.mc-skill-tree button{display:block;text-align:left;padding:5px;border-radius:6px;font-size:12px;overflow-wrap:anywhere}
+.mc-skill-tree button:hover:not(:disabled){background:#e7edff;color:#324aa3}
+.mc-card-chip{max-width:100%;overflow-wrap:anywhere}
+.mc-card-chip :is(button,small){flex-shrink:0}
+.mc-slash-opt :is(code,strong){max-width:42%;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+@media(max-width:680px){
+  .mc-cards-dialog .mc-admin-modal{padding:0 12px 12px}
+  .mc-cards-dialog .mc-admin-section{padding:12px}
+  .mc-cards-dialog .mc-admin-row .field{flex-basis:100%}
+  .mc-skill-preview,.mc-skill-fields{grid-template-columns:minmax(0,1fr)}
+  .mc-skill-tree{max-height:165px}
+  .mc-skill-preview pre{max-height:240px}
+  .mc-skill-tabs button{min-height:40px}
+}
 .mc-cards-list{display:flex;flex-direction:column;gap:8px;max-height:280px;overflow-y:auto}
 .mc-card-item{border:1px solid #e2e6f2;border-radius:10px;padding:10px 12px;background:#fff;display:flex;flex-direction:column;gap:6px}
 .mc-card-item-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}

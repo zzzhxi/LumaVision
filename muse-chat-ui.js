@@ -14,6 +14,13 @@ const MAX_FILES = 10;
 const MAX_FILE_BYTES = 40 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 const MAX_PROMPT_CHARS = 64_000;
+const MAX_SKILLS = 3;
+const CATEGORY_LABELS = {
+  style: '视觉风格', character: '角色设定', project: '项目背景',
+  profile: '个人偏好', workflow: '工作流', custom: '自定义'
+};
+const SKILLS_PATH = 'api/muse-chat/skills';
+const ADMIN_SKILLS_PATH = 'api/admin/muse-chat/skills';
 const POLL_MS = 600;
 
 const STAGE_LABELS = {
@@ -124,7 +131,7 @@ function parseSkillMarkdownLite(raw, fallbackTitle = '未命名记忆卡') {
     }
   }
   const title = (fm.name || body.match(/^#\s+(.+)$/m)?.[1] || fallbackTitle).trim().slice(0, 48);
-  const category = ['profile', 'style', 'character', 'project', 'custom'].includes((fm.category || '').toLowerCase())
+  const category = Object.keys(CATEGORY_LABELS).includes((fm.category || '').toLowerCase())
     ? fm.category.toLowerCase() : 'custom';
   const slug = slugifyCardName(fm.slug || title);
   const content = body.slice(0, 4000);
@@ -143,7 +150,8 @@ function buildHandoffText(thread) {
   for (const msg of thread?.messages || []) {
     if (msg.role === 'user') {
       const attNote = msg.attachments?.length ? ` [附带 ${msg.attachments.length} 个参考素材]` : '';
-      const txt = `${String(msg.text || '').trim()}${attNote}`.trim();
+      const skillNote = msg.skills?.length ? ` [调用技能：${msg.skills.map(s => s.title).join('、')}]` : '';
+      const txt = `${String(msg.text || '').trim()}${attNote}${skillNote}`.trim();
       if (txt) entries.push(`用户：${txt}`);
     } else if (msg.role === 'assistant' && msg.stage === 'completed') {
       const imgs = (msg.attachments || []).filter(a => a.type === 'image').length;
@@ -431,12 +439,20 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   let quickPrompts = DEFAULT_QUICK_PROMPTS.map(item => ({ ...item }));
   let contextCards = DEFAULT_CONTEXT_CARDS.map(item => ({ ...item }));
   const attachedCardIds = new Set();
+  const attachedSkillIds = new Set();
+  let serverSkills = [];
+  let serverSkillsLoaded = false;
+  let skillsLoadSeq = 0;
   let slashItems = [];
   let slashActiveIdx = 0;
   let notifyEnabled = false;
 
   function resetPersonalRuntimeState() {
     attachedCardIds.clear();
+    attachedSkillIds.clear();
+    serverSkills = [];
+    serverSkillsLoaded = false;
+    skillsLoadSeq++;
     threadFilter = '';
     msgSearchOpen = false;
     msgSearchQuery = '';
@@ -663,9 +679,19 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     }
   }
 
+  // A login change in another tab replaces the cookie without advancing this
+  // tab's epoch. Let the server reject the request before reading or writing.
+  function accountHeaders(user) {
+    return user?.id ? { 'X-Muse-User-Id': user.id } : {};
+  }
+
   async function apiJson(path, options = {}) {
-    const epoch = session().epoch;
-    const headers = options.body !== undefined ? { 'Content-Type': 'application/json', ...(options.headers || {}) } : (options.headers || {});
+    const { epoch, user } = session();
+    const headers = {
+      ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...options.headers,
+      ...accountHeaders(user)
+    };
     const res = await fetch(apiUrl(path), {
       cache: 'no-store',
       ...options,
@@ -687,11 +713,12 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     return data;
   }
 
-  async function apiForm(path, formData) {
-    const epoch = session().epoch;
+  async function apiForm(path, formData, method = 'POST') {
+    const { epoch, user } = session();
     const res = await fetch(apiUrl(path), {
-      method: 'POST',
+      method,
       cache: 'no-store',
+      headers: accountHeaders(user),
       body: formData
     });
     const data = await res.json().catch(() => ({}));
@@ -808,14 +835,85 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     return '';
   }
 
+  function refreshSkillControls() {
+    renderAttachedCards();
+    renderQuickStrip();
+    updateComposerControls();
+  }
+
+  function activeSkills(ids = attachedSkillIds) {
+    return serverSkills.filter(skill => ids.has(skill.id) && skill.enabled !== false);
+  }
+
+  // Skill availability belongs to the account, not to a thread selection.
+  async function loadServerSkills() {
+    const epoch = session().epoch;
+    const seq = ++skillsLoadSeq;
+    const current = () => mounted && seq === skillsLoadSeq && session().epoch === epoch;
+    try {
+      const data = await apiJson(SKILLS_PATH);
+      if (!current()) return;
+      serverSkills = Array.isArray(data.skills) ? data.skills : [];
+      serverSkillsLoaded = true;
+      const available = new Set(activeSkills().map(s => s.id));
+      for (const id of attachedSkillIds) {
+        if (!available.has(id)) {
+          attachedSkillIds.delete(id);
+          draftVersion++;
+        }
+      }
+      refreshSkillControls();
+      if (hostEl?.querySelector('[data-mc-input]') === document.activeElement) updateSlashMenu();
+    } catch (error) {
+      if (!current()) return;
+      toast(error.message || '技能库加载失败，请稍后刷新。');
+    }
+    subDialog?.dispatchEvent(new Event('skillsrefresh'));
+  }
+
+  function attachmentTotals(skills = activeSkills()) {
+    const bundles = skills.filter(s => s.hasBundle);
+    return {
+      count: pendingFiles.length + bundles.length,
+      bytes: pendingFiles.reduce((n, p) => n + p.file.size, 0) + bundles.reduce((n, s) => n + s.bundleSize, 0)
+    };
+  }
+
+  function canAttachSkills(skills) {
+    const { count, bytes } = attachmentTotals(skills);
+    if (skills.length > MAX_SKILLS) toast(`每轮最多附带 ${MAX_SKILLS} 个技能。`);
+    else if (count > MAX_FILES || bytes > MAX_TOTAL_BYTES) toast('参考素材和技能包合计最多 10 个附件、100 MB。');
+    else return true;
+    return false;
+  }
+
+  function attachSkill(id) {
+    if (attachedSkillIds.has(id)) {
+      toast('该技能已在本轮附带中');
+      return true;
+    }
+    const skill = serverSkills.find(s => s.id === id && s.enabled !== false);
+    if (!skill || !canAttachSkills([...activeSkills(), skill])) return false;
+    attachedSkillIds.add(id);
+    draftVersion++;
+    refreshSkillControls();
+    return true;
+  }
+
+  function detachSkill(id) {
+    if (attachedSkillIds.delete(id)) draftVersion++;
+    refreshSkillControls();
+  }
+
   function addFilesToPending(fileList) {
     const incoming = Array.from(fileList || []).filter(Boolean);
     if (!incoming.length) return 0;
     const before = pendingFiles.length;
-    let totalBytes = pendingFiles.reduce((s, item) => s + item.file.size, 0);
+    const { count, bytes } = attachmentTotals();
+    let totalBytes = bytes;
     for (const file of incoming) {
-      if (pendingFiles.length >= MAX_FILES) {
-        toast(`单轮最多附带 ${MAX_FILES} 个参考素材。`);
+      if (count + pendingFiles.length - before >= MAX_FILES) {
+        toast(`参考素材和技能包合计最多 ${MAX_FILES} 个附件。`);
         break;
       }
       if (file.size <= 0) {
@@ -827,7 +925,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         continue;
       }
       if (totalBytes + file.size > MAX_TOTAL_BYTES) {
-        toast('参考素材总大小不能超过 100 MB。');
+        toast('参考素材和技能包总大小不能超过 100 MB。');
         break;
       }
       totalBytes += file.size;
@@ -1071,7 +1169,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   function messageFingerprint(msg, canReuse) {
     const atts = (msg.attachments || []).map(a => `${a.id}:${a.savedGenerationId || ''}:${a.type || ''}`).join(',');
     const u = msg.usage ? `${msg.usage.images || 0},${msg.usage.videos || 0},${msg.usage.hiddenImages || 0},${msg.usage.hiddenVideos || 0}` : '';
-    return `${msg.role}|${msg.stage || ''}|${msg.updatedAt || msg.createdAt || ''}|${msg.text || ''}|${msg.error || ''}|${u}|${atts}|${canReuse ? 1 : 0}`;
+    return `${msg.role}|${msg.stage || ''}|${msg.updatedAt || msg.createdAt || ''}|${msg.text || ''}|${msg.error || ''}|${u}|${atts}|${JSON.stringify(msg.skills || [])}|${canReuse ? 1 : 0}`;
   }
 
   function buildMessageNode(msg, canReuse) {
@@ -1083,6 +1181,20 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     bubble.className = 'mc-bubble';
 
     if (msg.role === 'user') {
+      if (msg.skills?.length) {
+        const badges = document.createElement('div');
+        badges.className = 'mc-msg-skills';
+        for (const skill of msg.skills) {
+          const badge = document.createElement('button');
+          badge.type = 'button';
+          badge.className = 'mc-msg-skill-badge';
+          badge.textContent = skill.title;
+          badge.title = `查看技能 /${skill.slug}`;
+          badge.addEventListener('click', () => openContextCardsManager({ previewId: skill.id }));
+          badges.append(badge);
+        }
+        bubble.append(badges);
+      }
       if (msg.text) {
         const textEl = document.createElement('div');
         textEl.className = 'mc-user-text';
@@ -1204,7 +1316,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     msgSearchHits = [];
     if (q) {
       for (const msg of msgs) {
-        const hay = `${msg.text || ''}\n${msg.error || ''}\n${(msg.attachments || []).map(a => a.name || '').join(' ')}`.toLowerCase();
+        const hay = `${msg.text || ''}\n${msg.error || ''}\n${(msg.attachments || []).map(a => a.name || '').join(' ')}\n${(msg.skills || []).map(s => `${s.title} /${s.slug}`).join(' ')}`.toLowerCase();
         if (hay.includes(q) && msg.id) msgSearchHits.push(msg.id);
       }
     }
@@ -1259,12 +1371,13 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     }
 
     const activeIds = new Set();
+    const skillTurns = new Set(msgs.filter(m => m.role === 'user' && m.skills?.length && m.turnId).map(m => m.turnId));
     msgs.forEach((msg, idx) => {
       const id = msg.id || `idx-${idx}`;
       activeIds.add(id);
       const isLastUser = msg.role === 'user' && (idx === msgs.length - 1 || idx === msgs.length - 2);
       const isFailedReply = msg.role === 'assistant' && ['failed', 'cancelled'].includes(msg.stage);
-      const canReuse = Boolean(isLastUser || isFailedReply);
+      const canReuse = Boolean(isLastUser || isFailedReply || msg.skills?.length || skillTurns.has(msg.turnId));
       const fp = messageFingerprint(msg, canReuse);
       const existing = renderedMsgNodes.get(id);
       if (existing && existing.fp === fp && existing.el.isConnected) {
@@ -1357,7 +1470,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     const pills = quickPrompts.map(item =>
       `<button type="button" class="mc-quick-pill" data-mc-quick-id="${esc(item.id)}" title="单击填入，Shift+单击直接发送">${esc(item.label)}</button>`
     ).join('');
-    const cardBtn = `<button type="button" class="mc-quick-pill is-card" data-mc-open-cards>${mcIcon('layers')} 记忆卡${attachedCardIds.size ? ` (${attachedCardIds.size})` : ''}</button>`;
+    const totalAttached = attachedCardIds.size + attachedSkillIds.size;
+    const cardBtn = `<button type="button" class="mc-quick-pill is-card" data-mc-open-cards>${mcIcon('layers')} 技能${totalAttached ? ` (${totalAttached})` : ''}</button>`;
     const manageBtn = '<button type="button" class="mc-quick-pill is-manage" data-mc-open-quick>+ 管理</button>';
     strip.innerHTML = `${cardBtn}${pills}${manageBtn}`;
   }
@@ -1367,13 +1481,17 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     const el = hostEl.querySelector('[data-mc-attached-cards]');
     if (!el) return;
     const active = contextCards.filter(c => attachedCardIds.has(c.id));
-    if (!active.length) {
+    const skills = activeSkills();
+    if (!active.length && !skills.length) {
       el.hidden = true;
       el.replaceChildren();
       return;
     }
     el.hidden = false;
-    el.innerHTML = active.map(c =>
+    el.innerHTML = skills.map(s => `<span class="mc-card-chip">
+      <span>${s.scope === 'global' ? '全站' : '我的'} · ${esc(s.title)}</span>${s.hasBundle ? `<small>ZIP·${s.fileCount}文件</small>` : ''}
+      <button type="button" data-mc-detach-skill="${esc(s.id)}" aria-label="取消附带 ${esc(s.title)}">${mcIcon('x')}</button></span>`).join('') +
+      active.map(c =>
       `<span class="mc-card-chip"><span>${esc(c.title)}</span><button type="button" data-mc-detach-card="${esc(c.id)}" aria-label="取消附带 ${esc(c.title)}">${mcIcon('x')}</button></span>`
     ).join('');
   }
@@ -1405,6 +1523,10 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     }
     const kw = val.slice(1).trim().toLowerCase();
     const candidates = [
+      ...serverSkills.filter(s => s.enabled !== false).map(s => ({
+        kind: 'skill', id: s.id, slug: s.slug, title: `${s.scope === 'global' ? '全站' : '我的'}技能 · ${s.title}`,
+        summary: `${s.fileCount} 个文件 · ${s.description || CATEGORY_LABELS[s.category]}`
+      })),
       ...quickPrompts.map(q => ({ kind: 'quick', slug: q.slug || q.label, title: q.label, content: q.content })),
       ...contextCards.map(c => ({ kind: 'card', id: c.id, slug: c.slug || c.title, title: `记忆卡 · ${c.title}`, content: c.content }))
     ].filter(item => !kw || item.slug.toLowerCase().includes(kw) || item.title.toLowerCase().includes(kw));
@@ -1413,6 +1535,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       closeSlashMenu();
       return;
     }
+    // Keep exact commands reachable even if many slugs share the same prefix.
+    if (kw) candidates.sort((a, b) => Number(b.slug.toLowerCase() === kw) - Number(a.slug.toLowerCase() === kw));
     slashItems = candidates.slice(0, 8);
     if (slashActiveIdx >= slashItems.length) slashActiveIdx = 0;
     menu.hidden = false;
@@ -1420,7 +1544,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     menu.innerHTML = slashItems.map((item, idx) => {
       const optId = `mc-slash-opt-${idx}`;
       const active = idx === slashActiveIdx;
-      return `<button type="button" id="${optId}" role="option" aria-selected="${active}" class="mc-slash-opt${active ? ' is-active' : ''}" data-mc-slash-idx="${idx}"><code>/${esc(item.slug)}</code><strong>${esc(item.title)}</strong><span>${esc(item.content.slice(0, 60))}</span></button>`;
+      return `<button type="button" id="${optId}" role="option" aria-selected="${active}" class="mc-slash-opt${active ? ' is-active' : ''}" data-mc-slash-idx="${idx}"><code>/${esc(item.slug)}</code><strong>${esc(item.title)}</strong><span>${esc((item.kind === 'skill' ? item.summary : item.content).slice(0, 60))}</span></button>`;
     }).join('');
     ta.setAttribute('aria-activedescendant', `mc-slash-opt-${slashActiveIdx}`);
     menu.querySelector('.mc-slash-opt.is-active')?.scrollIntoView({ block: 'nearest' });
@@ -1430,8 +1554,9 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     const item = slashItems[idx];
     const ta = hostEl?.querySelector('[data-mc-input]');
     if (!item || !ta) return false;
-    ta.value = item.content;
-    draftText = item.content;
+    if (item.kind === 'skill' && !attachSkill(item.id)) return false;
+    ta.value = item.kind === 'skill' ? '' : item.content;
+    draftText = ta.value;
     draftVersion++;
     ta.style.height = 'auto';
     ta.style.height = `${Math.min(180, ta.scrollHeight)}px`;
@@ -1518,18 +1643,408 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     dlg.showModal();
   }
 
-  function openContextCardsManager() {
+  function ignoreSkillPath(path) {
+    return path.split(/[\\/]/).some(name =>
+      /^(?:__MACOSX|\.git|node_modules|__pycache__|\.DS_Store|Thumbs\.db|\.Spotlight-V100|\.Trashes)$/i.test(name) || name.startsWith('._'));
+  }
+
+  async function readDroppedFolder(entry, files) {
+    const path = entry.fullPath.replace(/^\/+/, '');
+    if (ignoreSkillPath(path)) return;
+    if (entry.isFile) {
+      const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+      files.push({ file, path });
+      if (files.length > 100) throw new Error('技能包最多包含 100 个文件。');
+      return;
+    }
+    const reader = entry.createReader();
+    while (true) {
+      const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+      if (!batch.length) break;
+      for (const child of batch) await readDroppedFolder(child, files);
+    }
+  }
+
+  function openContextCardsManager({ previewId } = {}) {
     if (!hostEl) return;
     closeSubDialog();
     const dlg = document.createElement('dialog');
     dlg.className = 'mc-lightbox mc-cards-dialog';
     dlg.setAttribute('closedby', 'any');
+    dlg.setAttribute('aria-labelledby', 'mc-skills-title');
+    const { user, epoch } = session();
+    const isAdmin = user?.role === 'admin';
+    const current = () => mounted && session().epoch === epoch && subDialog === dlg && dlg.open;
+    const writePath = skill => `${skill.scope === 'global' ? ADMIN_SKILLS_PATH : SKILLS_PATH}/${skill.id}`;
+    const categories = selected => Object.entries(CATEGORY_LABELS).map(([id, label]) =>
+      `<option value="${id}"${selected === id ? ' selected' : ''}>${label}</option>`).join('');
+    dlg.innerHTML = `<div class="mini-form mc-admin-modal">
+      <header class="mc-skill-header">
+        <h2 id="mc-skills-title">技能库</h2>
+        <button type="button" class="icon-button" data-mc-sub-close data-mc-skill-close aria-label="关闭">${mcIcon('x')}</button>
+      </header>
+      <p class="generation-help">输入 / 选择技能，每轮最多 3 个。发送时会将说明和技能包交给 Muse，请勿上传密钥等敏感信息。</p>
+      <p class="generation-help">导入时只保留 SKILL.md 头部的 name、slug、category 和 description，下载的副本也不含其他扩展字段。请保留原包。</p>
+      <section data-mc-skill-upload></section>
+      <section data-mc-skills-section></section>
+      <section data-mc-skill-preview hidden></section>
+      <section data-mc-compat-cards></section>
+      <output class="mc-skill-notice" hidden></output>
+    </div>`;
+    const upload = dlg.querySelector('[data-mc-skill-upload]');
+    const listing = dlg.querySelector('[data-mc-skills-section]');
+    const preview = dlg.querySelector('[data-mc-skill-preview]');
+    const compat = dlg.querySelector('[data-mc-compat-cards]');
+    const notice = dlg.querySelector('.mc-skill-notice');
+    let editing = null;
+    let mode = 'zip';
+    let selectedFiles = [];
+    const sourceDrafts = new Map();
+    let previewSeq = 0;
+    let selectionSeq = 0;
+    let busy = false;
 
-    const renderBody = () => {
-      dlg.innerHTML = `<div class="mini-form mc-admin-modal" style="padding:18px;">
-        <button type="button" class="icon-button close" data-mc-sub-close aria-label="关闭">${mcIcon('x')}</button>
-        <h2>创作记忆卡</h2>
-        <p class="generation-help">保存常用角色设定、画风偏好或项目背景，可勾选「本轮附带」或导入/导出标准 <code>SKILL.md</code>。</p>
+    function report(message) {
+      notice.textContent = message;
+      notice.hidden = !message;
+    }
+
+    function metadataFields(skill) {
+      return `<div class="mc-skill-fields">
+        <label class="field">标题<input name="title" maxlength="48" value="${esc(skill?.title || '')}" placeholder="从 SKILL.md 读取"></label>
+        <label class="field">快捷指令<input name="slug" maxlength="28" value="${esc(skill?.slug || '')}" placeholder="如 storyboard"></label>
+        <label class="field">分类<select name="category">${skill ? '' : '<option value="">自动识别</option>'}${categories(skill?.category)}</select></label>
+        <label class="field">简介<input name="description" maxlength="240" value="${esc(skill?.description || '')}" placeholder="用途或适用场景"></label>
+      </div>`;
+    }
+
+    function renderSkillUploadPanel(skill = null) {
+      editing = skill;
+      sourceDrafts.clear();
+      upload.innerHTML = `${skill ? `<form class="mc-admin-section" data-mc-skill-meta>
+        <div class="mc-card-item-head"><h3>编辑「${esc(skill.title)}」</h3><button type="button" class="button soft" data-mc-skill-exit>退出编辑</button></div>
+        ${metadataFields(skill)}
+        <div class="mc-card-item-actions"><button type="submit" class="button dark">保存元数据</button><span class="generation-help">保留正文和原有文件</span></div>
+      </form>` : ''}
+      <form class="mc-admin-section" data-mc-skill-form>
+        <h3>${skill ? '替换内容' : '添加技能'}</h3>
+        <div class="mc-skill-tabs" role="group" aria-label="技能来源">
+          <button type="button" data-mc-skill-tab="zip">上传 ZIP 包</button>
+          <button type="button" data-mc-skill-tab="folder">上传文件夹</button>
+          <button type="button" data-mc-skill-tab="text">${skill ? '覆盖为纯文本' : '新建纯文本'}</button>
+        </div>
+        <div data-mc-skill-source></div>
+        ${!skill && isAdmin ? '<label class="mc-skill-publish"><input type="checkbox" name="global">发布为全站共享技能（所有用户可查看和下载）</label>' : ''}
+        <div class="mc-card-item-actions"><button type="submit" class="button dark">${skill ? '替换内容' : '保存技能'}</button></div>
+      </form>`;
+      selectSource('zip');
+    }
+
+    function selectSource(nextMode) {
+      const source = upload.querySelector('[data-mc-skill-source]');
+      if (source.childElementCount) {
+        if (mode === nextMode) return;
+        // Keep inactive controls out of validation and FormData without losing unsaved input.
+        sourceDrafts.set(mode, { nodes: [...source.children], files: selectedFiles });
+      }
+      mode = nextMode;
+      const draft = sourceDrafts.get(mode);
+      selectedFiles = draft?.files || [];
+      selectionSeq++;
+      for (const tab of upload.querySelectorAll('[data-mc-skill-tab]')) {
+        tab.setAttribute('aria-pressed', String(tab.dataset.mcSkillTab === mode));
+      }
+      if (draft) {
+        source.replaceChildren(...draft.nodes);
+        sourceDrafts.delete(mode);
+      } else if (mode === 'text') {
+        source.innerHTML = `${editing?.hasBundle ? '<strong class="mc-skill-warning">保存纯文本将清除原有脚本与参考文件</strong>' : ''}
+          ${editing ? '' : metadataFields()}
+          <label class="field">SKILL.md<textarea name="skillMd" rows="5" maxlength="32000" required placeholder="粘贴技能说明，可包含 YAML 头部">${esc(editing?.skillMd || '')}</textarea></label>`;
+      } else {
+        source.innerHTML = `<label class="mc-skill-dropzone">
+          <strong>选择或拖入${mode === 'zip' ? ' ZIP 包' : '技能文件夹'}</strong>
+          <span>需包含 SKILL.md · 最多 100 个文件 · 压缩后不超过 20 MB</span>
+          <input type="file" name="files" ${mode === 'zip' ? 'accept=".zip"' : 'webkitdirectory multiple'}>
+          <span data-mc-file-selection aria-live="polite"></span>
+        </label>`;
+      }
+    }
+
+    function setFiles(files) {
+      selectedFiles = [];
+      const label = upload.querySelector('[data-mc-file-selection]');
+      label.textContent = '';
+      if (mode === 'zip' && (files.length !== 1 || !/\.zip$/i.test(files[0].file.name))) throw new Error('请选择一个 ZIP 包。');
+      if (!files.length || files.length > 100) throw new Error('请选择包含 1 至 100 个有效文件的技能文件夹。');
+      const total = files.reduce((n, f) => n + f.file.size, 0);
+      if (files.some(f => f.file.size > 20 * 1024 * 1024) || total > 40 * 1024 * 1024) throw new Error('单文件最多 20 MB，技能文件总计最多 40 MB。');
+      selectedFiles = files;
+      label.textContent = `${mode === 'zip' ? files[0].file.name : files.length + ' 个文件'} · ${formatBytes(total)}`;
+      report('');
+    }
+
+    upload.addEventListener('change', event => {
+      if (busy || event.target.name !== 'files' || !event.target.files?.length) return;
+      selectionSeq++;
+      try {
+        setFiles(Array.from(event.target.files, file => ({ file, path: file.webkitRelativePath || file.name }))
+          .filter(item => mode === 'zip' || !ignoreSkillPath(item.path)));
+      } catch (err) { report(err.message); }
+    });
+    upload.addEventListener('dragover', event => event.preventDefault());
+    upload.addEventListener('drop', async event => {
+      event.preventDefault();
+      const input = upload.querySelector('[name="files"]');
+      if (!input || busy) return;
+      const seq = ++selectionSeq;
+      input.value = '';
+      selectedFiles = [];
+      upload.querySelector('[data-mc-file-selection]').textContent = '';
+      try {
+        if (mode === 'zip') {
+          setFiles(Array.from(event.dataTransfer.files, file => ({ file })));
+        } else {
+          const items = event.dataTransfer.items;
+          const entry = items.length === 1 && items[0].webkitGetAsEntry?.();
+          if (!entry?.isDirectory) throw new Error('请拖入一个文件夹，或点击选择文件夹。');
+          const files = [];
+          await readDroppedFolder(entry, files);
+          if (current() && seq === selectionSeq) setFiles(files);
+        }
+      } catch (err) { if (current() && seq === selectionSeq) report(err.message); }
+    });
+
+    async function saveSkill(form) {
+      const metaOnly = form.hasAttribute('data-mc-skill-meta');
+      const fd = new FormData(form);
+      const method = editing ? 'PATCH' : 'POST';
+      const path = editing ? writePath(editing) : fd.has('global') ? ADMIN_SKILLS_PATH : SKILLS_PATH;
+      if (metaOnly || mode === 'text') {
+        const body = { mode: metaOnly ? 'metadata' : 'text', expectedRevision: editing?.revision };
+        for (const name of ['title', 'slug', 'category', 'description']) {
+          const value = fd.get(name)?.trim();
+          if (value || metaOnly) body[name] = value;
+        }
+        if (!metaOnly) body.skillMd = fd.get('skillMd');
+        await apiJson(path, { method, body });
+      } else {
+        if (!selectedFiles.length) throw new Error('请先选择要上传的技能包。');
+        const data = new FormData();
+        const metadata = { mode, expectedRevision: editing?.revision };
+        if (mode === 'folder') metadata.filePaths = selectedFiles.map(item => item.path);
+        data.append('metadata', JSON.stringify(metadata));
+        selectedFiles.forEach(({ file }, i) => data.append('files', file, mode === 'zip' ? 'skill.zip' : `f-${i}.bin`));
+        await apiForm(path, data, method);
+      }
+      if (current()) {
+        clearPreview();
+        renderSkillUploadPanel();
+        report('已保存技能。');
+      }
+      if (mounted && session().epoch === epoch) await loadServerSkills();
+    }
+
+    function renderServerSkillsSection() {
+      const groups = [['personal', '我的技能'], ['global', '全站共享技能']];
+      listing.innerHTML = groups.map(([scope, title]) => {
+        const global = scope === 'global';
+        const group = serverSkills.filter(s => s.scope === scope);
+        return `<h3>${title} <span class="mc-scope-tag is-${scope}">${group.length}</span></h3>
+          <div class="mc-cards-list">${group.map(s => {
+            const id = esc(s.id);
+            const attached = attachedSkillIds.has(s.id);
+            return `<article class="mc-card-item">
+              <div class="mc-card-item-head"><strong>${esc(s.title)}</strong><code>/${esc(s.slug)}</code></div>
+              ${s.description ? `<p class="mc-card-item-body">${esc(s.description)}</p>` : ''}
+              <div class="mc-skill-badges">
+                <span class="mc-scope-tag is-${scope}">${global ? '全站' : '我的'}</span>
+                ${!s.enabled ? '<strong class="mc-skill-warning">已停用</strong>' : ''}
+                ${CATEGORY_LABELS[s.category]} · ${s.hasBundle ? `ZIP · ${s.fileCount} 文件 · ${s.scriptCount} 脚本 · ${s.referenceCount} 参考` : '纯文本'} · ${formatBytes(s.bundleSize || s.totalBytes)}
+              </div>
+              <div class="mc-card-item-actions">
+                <button type="button" class="button ${attached ? 'dark' : 'soft'}" data-mc-skill-attach="${id}" aria-pressed="${attached}" ${!s.enabled ? 'disabled' : ''}>${attached ? '取消附带' : '本轮附带'}</button>
+                <button type="button" class="button soft" data-mc-skill-view="${id}">查看文件</button>
+                <a class="button soft" data-mc-skill-download="${id}" href="${esc(apiUrl(`${SKILLS_PATH}/${s.id}/download`))}" download>下载 ZIP</a>
+                ${!s.hasBundle ? `<button type="button" class="button soft" data-mc-skill-copy="${id}">复制 SKILL.md</button>` : ''}
+                ${!global || isAdmin ? `<button type="button" class="button soft" data-mc-skill-edit="${id}">编辑 / 重传更新</button>
+                  <button type="button" class="button soft" data-mc-skill-toggle="${id}">${s.enabled ? '停用' : '启用'}</button>
+                  <button type="button" class="button soft" data-mc-skill-delete="${id}">删除</button>` : ''}
+              </div>
+            </article>`;
+          }).join('') || `<p class="generation-help">${serverSkillsLoaded ? '暂无技能。' : '技能库尚未加载。'}</p>`}</div>`;
+      }).join('') + '<button type="button" class="button soft" data-mc-skill-refresh>刷新技能库</button>';
+    }
+
+    function clearPreview() {
+      previewSeq++;
+      preview.hidden = true;
+      preview.replaceChildren();
+    }
+
+    function fileTree(files) {
+      const root = document.createElement('div');
+      const folders = new Map();
+      for (const file of files) {
+        const parts = file.path.split('/');
+        const name = parts.pop();
+        let parent = root;
+        let prefix = '';
+        for (const part of parts) {
+          prefix += part + '/';
+          if (!folders.has(prefix)) {
+            const folder = document.createElement('details');
+            const summary = document.createElement('summary');
+            summary.textContent = part + '/';
+            folder.open = true;
+            folder.append(summary);
+            parent.append(folder);
+            folders.set(prefix, folder);
+          }
+          parent = folders.get(prefix);
+        }
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.disabled = !file.textPreviewable;
+        btn.dataset.mcSkillFile = file.path;
+        btn.title = file.textPreviewable ? file.path : '二进制或大于 256 KB 的文件，请下载后查看';
+        btn.textContent = name;
+        parent.append(btn);
+      }
+      return root;
+    }
+
+    async function renderSkillPreviewPanel(id) {
+      const seq = ++previewSeq;
+      const { skill } = await apiJson(`${SKILLS_PATH}/${id}`);
+      if (!current() || seq !== previewSeq) return;
+      preview.hidden = false;
+      preview.dataset.skillId = id;
+      preview.innerHTML = `<div class="mc-card-item-head"><h3>${esc(skill.title)} · 文件预览</h3>
+        <button type="button" class="button soft" data-mc-hide-preview>收起预览</button></div>
+        <div class="mc-skill-preview"><div class="mc-skill-tree"></div>
+          <div><strong data-mc-preview-path>SKILL.md</strong><pre role="region" aria-label="文件内容" tabindex="0"><code></code></pre></div>
+        </div>`;
+      preview.querySelector('.mc-skill-tree').append(fileTree(skill.files));
+      preview.querySelector('code').textContent = skill.skillMd;
+      preview.scrollIntoView({ block: 'nearest' });
+    }
+
+    async function readFile(path) {
+      const seq = ++previewSeq;
+      const data = await apiJson(`${SKILLS_PATH}/${preview.dataset.skillId}/file?path=${encodeURIComponent(path)}`);
+      if (!current() || seq !== previewSeq) return;
+      preview.querySelector('[data-mc-preview-path]').textContent = path;
+      preview.querySelector('code').textContent = data.content;
+      preview.querySelector('pre').scrollTop = 0;
+    }
+
+    async function migrateCards(cards) {
+      let count = 0;
+      try {
+        for (const { title, slug, category, content } of cards) {
+          if (!current()) return;
+          await apiJson(SKILLS_PATH, { method: 'POST', body: { mode: 'text', title, slug, category, skillMd: content } });
+          count++;
+        }
+        if (current()) report(`已导入 ${count} 张记忆卡，浏览器副本已保留。`);
+      } catch (err) {
+        throw new Error(`已导入 ${count} 张，浏览器副本已保留。${err.message}`);
+      } finally {
+        if (count && mounted && session().epoch === epoch) await loadServerSkills();
+      }
+    }
+
+    async function runAction(action) {
+      if (busy || !current()) return;
+      busy = true;
+      report('');
+      try {
+        await action();
+      } catch (err) {
+        if (current()) report(err.message || '操作失败，请稍后重试。');
+      } finally {
+        busy = false;
+      }
+    }
+
+    async function manageSkill(btn) {
+      const { mcSkillAttach, mcSkillView, mcSkillEdit, mcSkillToggle, mcSkillDelete, mcSkillCopy } = btn.dataset;
+      const id = mcSkillAttach || mcSkillView || mcSkillEdit || mcSkillToggle || mcSkillDelete || mcSkillCopy;
+      const skill = serverSkills.find(s => s.id === id);
+      if (!skill) return;
+      if (mcSkillAttach) {
+        if (attachedSkillIds.has(id)) detachSkill(id);
+        else if (!attachSkill(id)) {
+          report('每轮限 3 个技能，参考素材和技能包合计最多 10 个附件、100 MB。');
+          return;
+        }
+        renderServerSkillsSection();
+      } else if (mcSkillView) {
+        await renderSkillPreviewPanel(id);
+      } else if (mcSkillEdit || mcSkillCopy) {
+        const data = await apiJson(`${SKILLS_PATH}/${id}`);
+        if (!current()) return;
+        if (mcSkillEdit) {
+          renderSkillUploadPanel(data.skill);
+          upload.scrollIntoView({ block: 'start' });
+          upload.querySelector('[name="title"]').focus({ preventScroll: true });
+        } else {
+          if (!navigator.clipboard) throw new Error('浏览器不支持复制，请在预览中手动复制。');
+          await navigator.clipboard.writeText(data.skill.skillMd);
+          report('已复制 SKILL.md。');
+        }
+      } else {
+        if (mcSkillDelete) {
+          const ok = await confirmAction({ title: `删除技能「${skill.title}」？`, description: '删除后无法恢复，历史消息中的徽章将保留。', label: '确认删除' });
+          if (!ok || !current()) return;
+          await apiJson(writePath(skill), {
+            method: 'DELETE',
+            headers: skill.revision ? { 'X-Muse-Skill-Revision': skill.revision } : {}
+          });
+        } else {
+          const { skill: updated } = await apiJson(writePath(skill), {
+            method: 'PATCH',
+            body: { enabled: !skill.enabled, expectedRevision: skill.revision }
+          });
+          // A list refresh can be newer than the open draft. Only advance its own base revision.
+          if (editing?.id === id && editing.revision === skill.revision && updated.revision) {
+            editing.revision = updated.revision;
+            editing.enabled = updated.enabled;
+          }
+        }
+        if (!mounted || session().epoch !== epoch) return;
+        if (mcSkillDelete || skill.enabled) detachSkill(id);
+        if (mcSkillDelete && editing?.id === id) renderSkillUploadPanel();
+        if (mcSkillDelete && preview.dataset.skillId === id) clearPreview();
+        await loadServerSkills();
+      }
+    }
+
+    dlg.addEventListener('skillsrefresh', renderServerSkillsSection);
+    dlg.addEventListener('click', event => {
+      const btn = event.target.closest('button');
+      if (!btn || busy) return;
+      const data = btn.dataset;
+      if (data.mcSkillTab) selectSource(data.mcSkillTab);
+      else if (btn.hasAttribute('data-mc-skill-exit')) renderSkillUploadPanel();
+      else if (btn.hasAttribute('data-mc-skill-refresh')) void loadServerSkills();
+      else if (btn.hasAttribute('data-mc-hide-preview')) clearPreview();
+      else if (data.mcSkillFile) void runAction(() => readFile(data.mcSkillFile));
+      else if (data.mcCcMigrate || btn.hasAttribute('data-mc-cc-migrate-all')) {
+        void runAction(() => migrateCards(contextCards.filter(c => !data.mcCcMigrate || c.id === data.mcCcMigrate)));
+      } else if (listing.contains(btn)) void runAction(() => manageSkill(btn));
+    });
+    dlg.addEventListener('submit', event => {
+      if (!upload.contains(event.target)) return;
+      event.preventDefault();
+      void runAction(() => saveSkill(event.target));
+    });
+
+    function renderCompatCards() {
+      compat.innerHTML = `<div class="mc-card-item-head"><h3>浏览器本地记忆卡（旧版兼容）</h3>
+        <button type="button" class="button soft" data-mc-cc-migrate-all ${contextCards.length ? '' : 'disabled'}>全部导入到服务端技能库</button></div>
+        <p class="generation-help">记忆卡仅保存在当前浏览器，导入到我的技能后仍会保留原卡。</p>
         ${renderLegacyNoticeHtml()}
         <div class="mc-cards-list">${contextCards.map(c => {
           const attached = attachedCardIds.has(c.id);
@@ -1540,6 +2055,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
               <button type="button" class="button ${attached ? 'dark' : 'soft'}" data-mc-cc-attach="${esc(c.id)}">${attached ? '已附带（点击取消）' : '本轮附带'}</button>
               <button type="button" class="button soft" data-mc-cc-fill="${esc(c.id)}">填入输入框</button>
               <button type="button" class="button soft" data-mc-cc-export="${esc(c.id)}">复制 SKILL.md</button>
+              <button type="button" class="button soft" data-mc-cc-migrate="${esc(c.id)}">导入到服务端技能库</button>
               <button type="button" class="button soft" data-mc-cc-del="${esc(c.id)}">删除</button>
             </div>
           </div>`;
@@ -1550,26 +2066,23 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           <div class="mc-admin-row">
             <label class="field">卡片标题<input name="title" maxlength="48" placeholder="例如：赛博主角设定（导入 SKILL.md 可留空）"></label>
             <label class="field">分类<select name="category">
-              <option value="style">视觉风格</option>
-              <option value="character">角色设定</option>
-              <option value="project">项目背景</option>
-              <option value="profile">个人偏好</option>
-              <option value="custom">自定义</option>
+              ${categories('style')}
             </select></label>
           </div>
           <label class="field">卡片内容（支持直接粘贴带 <code>---</code> 的 SKILL.md 文档）<textarea name="content" rows="4" maxlength="4000" required placeholder="输入背景描述或粘贴 SKILL.md…"></textarea></label>
           <div class="access-actions"><button type="submit" class="button dark">保存记忆卡</button></div>
-        </form>
-      </div>`;
-    };
-    renderBody();
+        </form>`;
+    }
+    renderSkillUploadPanel();
+    renderServerSkillsSection();
+    renderCompatCards();
     dlg.addEventListener('click', event => {
       if (event.target === dlg || event.target.closest('[data-mc-sub-close]')) {
         dlg.close();
         return;
       }
       const legBtn = event.target.closest('[data-mc-legacy-import],[data-mc-legacy-clear],[data-mc-legacy-ignore]');
-      if (legBtn && handleLegacyAction(legBtn, renderBody)) return;
+      if (legBtn && handleLegacyAction(legBtn, renderCompatCards)) return;
       const attBtn = event.target.closest('[data-mc-cc-attach]');
       if (attBtn) {
         const id = attBtn.dataset.mcCcAttach;
@@ -1578,7 +2091,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         draftVersion++;
         renderAttachedCards();
         renderQuickStrip();
-        renderBody();
+        renderCompatCards();
         return;
       }
       const fillBtn = event.target.closest('[data-mc-cc-fill]');
@@ -1617,7 +2130,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         contextCards = nextCards;
         renderAttachedCards();
         renderQuickStrip();
-        renderBody();
+        renderCompatCards();
       }
     });
     dlg.addEventListener('submit', event => {
@@ -1644,7 +2157,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         }
         contextCards = nextCards;
         renderQuickStrip();
-        renderBody();
+        renderCompatCards();
         toast(`已保存记忆卡「${item.title}」`);
       } catch (err) {
         toast(err.message || '保存记忆卡失败。');
@@ -1657,6 +2170,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     hostEl.append(dlg);
     subDialog = dlg;
     dlg.showModal();
+    void loadServerSkills();
+    if (previewId) void runAction(() => renderSkillPreviewPanel(previewId));
   }
 
   async function handleHandoff() {
@@ -1780,12 +2295,13 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         if (data.thread) {
           const wasRunning = activeThread.status === 'running';
           const prevThreadId = activeThread?.id || null;
-      activeThread = data.thread;
-      if (prevThreadId !== activeThread?.id) {
-        attachedCardIds.clear();
-        renderAttachedCards();
-        renderQuickStrip();
-      }
+          activeThread = data.thread;
+          if (prevThreadId !== activeThread?.id) {
+            attachedCardIds.clear();
+            attachedSkillIds.clear();
+            renderAttachedCards();
+            renderQuickStrip();
+          }
           upsertThreadSummary(activeThread);
           renderThreadList();
           renderHeader();
@@ -1815,6 +2331,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       activeThread = data.thread;
       if (prevThreadId !== activeThread?.id) {
         attachedCardIds.clear();
+        attachedSkillIds.clear();
         renderAttachedCards();
         renderQuickStrip();
       }
@@ -1849,6 +2366,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         activeThread = created;
         if (clearCards) {
           attachedCardIds.clear();
+          attachedSkillIds.clear();
           renderAttachedCards();
           renderQuickStrip();
         }
@@ -1875,8 +2393,10 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     if (sending || !hostEl) return;
     const textarea = hostEl.querySelector('[data-mc-input]');
     const rawText = textarea ? textarea.value : draftText;
-    if (!rawText.trim() && !pendingFiles.length) {
-      toast('请输入消息内容或至少附带 1 个参考素材。');
+    const usedSkillIds = [...attachedSkillIds];
+    if (!canAttachSkills(activeSkills())) return;
+    if (!rawText.trim() && !pendingFiles.length && !usedSkillIds.length) {
+      toast('请输入消息内容，或附带参考素材、技能。');
       textarea?.focus();
       return;
     }
@@ -1911,7 +2431,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       let resp;
       if (filesSnapshot.length) {
         const fd = new FormData();
-        fd.append('metadata', JSON.stringify({ text }));
+        fd.append('metadata', JSON.stringify({ text, skillIds: usedSkillIds }));
         for (const item of filesSnapshot) {
           fd.append('files', item.file, item.file.name);
         }
@@ -1919,7 +2439,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       } else {
         resp = await apiJson(`api/muse-chat/threads/${targetThread.id}/messages`, {
           method: 'POST',
-          body: { text }
+          body: { text, skillIds: usedSkillIds }
         });
       }
 
@@ -1941,6 +2461,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         });
         renderPendingFiles();
         for (const cid of usedCardIds) attachedCardIds.delete(cid);
+        for (const sid of usedSkillIds) attachedSkillIds.delete(sid);
         renderAttachedCards();
         renderQuickStrip();
       }
@@ -1954,6 +2475,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     } catch (err) {
       if (err.code === 'quota_exhausted' || err.status === 429) {
         void refreshStatusOnly();
+      } else if (mounted && usedSkillIds.length && (err.status === 400 || err.status === 404)) {
+        void loadServerSkills();
       }
       toast(err.message || '发送失败，请重试。');
     } finally {
@@ -2220,6 +2743,10 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         openQuickPromptManager();
         return;
       }
+      if (btn.dataset.mcDetachSkill) {
+        detachSkill(btn.dataset.mcDetachSkill);
+        return;
+      }
       if (btn.dataset.mcDetachCard) {
         if (attachedCardIds.delete(btn.dataset.mcDetachCard)) draftVersion++;
         renderAttachedCards();
@@ -2253,20 +2780,26 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       if (btn.dataset.mcReuseMsg && textarea) {
         const msgs = activeThread?.messages || [];
         const target = msgs.find(item => item.id === btn.dataset.mcReuseMsg);
-        let sourceText = '';
-        if (target?.role === 'user') sourceText = target.text || '';
-        else if (target?.turnId) {
-          const userTurn = msgs.find(item => item.role === 'user' && item.turnId === target.turnId);
-          sourceText = userTurn?.text || '';
-        }
-        if (sourceText) {
+        const userTurn = target?.role === 'user' ? target :
+          target?.turnId && msgs.find(item => item.role === 'user' && item.turnId === target.turnId);
+        const sourceText = userTurn?.text || '';
+        const restoredSkillIds = (userTurn?.skills || []).map(s => s.id)
+          .filter(id => serverSkills.some(s => s.id === id && s.enabled !== false)).slice(0, MAX_SKILLS);
+        if (sourceText || restoredSkillIds.length) {
+          if (!canAttachSkills(activeSkills(new Set(restoredSkillIds)))) return;
+          attachedSkillIds.clear();
+          for (const id of restoredSkillIds) attachedSkillIds.add(id);
+          refreshSkillControls();
           textarea.value = sourceText;
           draftText = sourceText;
           draftVersion++;
           closeSlashMenu();
           taResize(textarea);
           textarea.focus();
-          toast('已填入输入框，可修改后重新发送');
+          toast(restoredSkillIds.length < (userTurn?.skills?.length || 0)
+            ? '已填入可用内容，部分技能已删除或停用。' : '已填入输入框，可修改后重新发送');
+        } else if (userTurn?.skills?.length) {
+          toast('原消息的技能已删除或停用，无法重用。');
         }
         return;
       }
@@ -2330,6 +2863,9 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           if (activeThread?.id === targetId) {
             clearPoll();
             activeThread = null;
+            attachedSkillIds.clear();
+            attachedCardIds.clear();
+            refreshSkillControls();
             if (threads.length) {
               await selectThread(threads[0].id, { resetScroll: true });
               return;
@@ -2406,6 +2942,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
 
     hostEl.innerHTML = '<div class="mc-loading"><p class="page-loading">正在加载 Muse 对话…</p></div>';
     try {
+      void loadServerSkills();
       const [s, listRes] = await Promise.all([
         apiJson('api/muse-chat/status'),
         apiJson('api/muse-chat/threads')

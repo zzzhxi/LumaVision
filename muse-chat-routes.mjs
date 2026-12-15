@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises';
+import { GLOBAL_SKILL_ID_RE, SKILL_ID_RE, SKILL_LIMITS } from './muse-skills.mjs';
 import { readMultipart } from './multipart.mjs';
 import { HttpError } from './storage.mjs';
 
@@ -12,6 +14,154 @@ const ADMIN_ACCOUNT_RE = /^\/api\/admin\/muse-chat\/accounts\/(macc_[0-9a-f]{12}
 const ADMIN_ACCOUNT_TEST_RE = /^\/api\/admin\/muse-chat\/accounts\/(macc_[0-9a-f]{12})\/test$/;
 const ADMIN_ACCOUNT_KA_RE = /^\/api\/admin\/muse-chat\/accounts\/(macc_[0-9a-f]{12})\/keepalive$/;
 const ADMIN_ACCOUNT_QUOTA_RE = /^\/api\/admin\/muse-chat\/accounts\/(macc_[0-9a-f]{12})\/quota$/;
+
+const SKILL_DETAIL_RE = /^\/api\/muse-chat\/skills\/(msk[gp]-[0-9a-f-]{36})$/;
+const SKILL_FILE_RE = /^\/api\/muse-chat\/skills\/(msk[gp]-[0-9a-f-]{36})\/file$/;
+const SKILL_DOWNLOAD_RE = /^\/api\/muse-chat\/skills\/(msk[gp]-[0-9a-f-]{36})\/download$/;
+const ADMIN_SKILL_DETAIL_RE = /^\/api\/admin\/muse-chat\/skills\/(mskg-[0-9a-f-]{36})$/;
+
+const skillFields = ['title', 'slug', 'category', 'description'];
+
+function skillMetadata(input, method) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new HttpError(400, '技能信息格式不正确。');
+  const fields = {};
+  for (const key of skillFields) {
+    if (input[key] === undefined) continue;
+    if (typeof input[key] !== 'string') throw new HttpError(400, '技能信息必须是文本。');
+    fields[key] = input[key];
+  }
+  if (input.enabled !== undefined) {
+    if (typeof input.enabled !== 'boolean') throw new HttpError(400, '技能启用状态不正确。');
+    fields.enabled = input.enabled;
+  }
+  if (method === 'PATCH' && input.expectedRevision !== undefined) {
+    if (typeof input.expectedRevision !== 'string') throw new HttpError(400, '技能版本格式不正确。');
+    fields.expectedRevision = input.expectedRevision;
+  }
+  return fields;
+}
+
+async function readSkillPayload(req, { readJson, multipart, maxBytes }) {
+  if (!multipart) {
+    const input = await readJson(req, 262_144);
+    const payload = skillMetadata(input, req.method);
+    if (input.mode !== undefined && !['text', 'metadata'].includes(input.mode)) throw new HttpError(400, '技能上传模式不正确。');
+    if (input.mode === 'metadata' && input.skillMd !== undefined) throw new HttpError(400, '编辑元数据时不能替换 SKILL.md。');
+    if (input.mode === 'text' && input.skillMd === undefined) throw new HttpError(400, '纯文本模式必须提供 SKILL.md。');
+    if (input.skillMd !== undefined) {
+      if (typeof input.skillMd !== 'string') throw new HttpError(400, 'SKILL.md 必须是文本。');
+      payload.mode = 'text';
+      payload.skillMd = input.skillMd;
+    } else {
+      if (req.method === 'POST' || (payload.enabled === undefined && !skillFields.some(key => key in payload))) {
+        throw new HttpError(400, '缺少技能内容。');
+      }
+      payload.mode = 'metadata';
+    }
+    return { payload, cleanup: async () => {} };
+  }
+
+  const { metadata, files, cleanup } = await readMultipart(req, {
+    maxBytes,
+    maxFiles: SKILL_LIMITS.maxFilesPerSkill,
+    maxFileBytes: SKILL_LIMITS.maxBundleZipBytes,
+    maxMetadataBytes: 262_144,
+    maxMetadataChars: 131_072
+  });
+  try {
+    const payload = skillMetadata(metadata, req.method);
+    payload.mode = metadata.mode;
+    if (payload.mode === 'zip') {
+      if (files.length !== 1) throw new HttpError(400, '请选择一个 ZIP 技能包。');
+      payload.zipBuffer = await readFile(files[0].tempPath);
+    } else if (payload.mode === 'folder') {
+      const paths = metadata.filePaths;
+      if (!files.length || !Array.isArray(paths) || paths.length !== files.length ||
+          paths.some(path => typeof path !== 'string' || !path.trim())) {
+        throw new HttpError(400, '技能文件与相对路径不匹配。');
+      }
+      payload.entries = [];
+      for (const [index, file] of files.entries()) {
+        payload.entries.push({ path: paths[index], data: await readFile(file.tempPath) });
+      }
+    } else {
+      throw new HttpError(400, '技能上传模式不正确。');
+    }
+    return { payload, cleanup };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+}
+
+// Keep the upload reservation until decompression and repacking release the buffers.
+async function withSkillPayload(req, { readJson, withUploadSlot }, operation) {
+  const multipart = /^multipart\/form-data\b/i.test(req.headers['content-type'] || '');
+  const maxBytes = 42 * 1024 * 1024;
+  const run = async () => {
+    const { payload, cleanup } = await readSkillPayload(req, { readJson, multipart, maxBytes });
+    try {
+      // A metadata-only edit can rebuild the entire existing ZIP. A toggle cannot.
+      if (payload.mode === 'metadata' && skillFields.some(key => key in payload)) {
+        return await withUploadSlot(maxBytes, () => operation(payload));
+      }
+      return await operation(payload);
+    } finally {
+      await cleanup();
+    }
+  };
+  if (!multipart) return run();
+  const reserved = Number(req.headers['content-length']) || maxBytes;
+  if (!Number.isFinite(reserved) || reserved > maxBytes) throw new HttpError(413, '技能包上传内容过大。');
+  return withUploadSlot(reserved, run);
+}
+
+function setDownloadName(res, filename) {
+  const name = String(filename).toWellFormed();
+  const fallback = name.replace(/[^\x20-\x7e]|["\\%]/g, '_');
+  const utf8Name = encodeURIComponent(name).replace(/['()*]/g, char => '%' + char.charCodeAt(0).toString(16).toUpperCase());
+  res.setHeader('Content-Disposition', `attachment; filename="${fallback}"; filename*=UTF-8''${utf8Name}`);
+}
+
+async function downloadSkill(req, res, { skills, user, id, serveFile }) {
+  const params = new URL(req.url, 'http://localhost').searchParams;
+  const format = params.get('format') ?? 'zip';
+  if (!['zip', 'md'].includes(format)) throw new HttpError(400, '技能下载格式不正确。');
+  const file = await skills.getDownloadPayload(user, id, { format, openFile: req.method !== 'HEAD' });
+  let stream;
+  try {
+    if (res.destroyed) return;
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    setDownloadName(res, file.name);
+    if (file.path) {
+      // The repository opened the selected revision before releasing its lock.
+      const openStream = file.handle && (options => {
+        stream = file.handle.createReadStream(options);
+        return stream;
+      });
+      await serveFile(req, res, file.path, file.size, file.mtimeMs, { mime: file.mime, openStream });
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': file.mime,
+      'Content-Length': file.buffer.length,
+      'X-Content-Type-Options': 'nosniff'
+    });
+    res.end(req.method === 'HEAD' ? undefined : file.buffer);
+  } finally {
+    // A stream auto-closes its handle; a 416 or an early disconnect opens no stream.
+    if (file.handle && !stream) await file.handle.close();
+  }
+}
+
+// The cookie authenticates the request. An optional tab identity can only reject it.
+function checkMuseUser(req, user) {
+  const expected = req.headers['x-muse-user-id'];
+  if (expected !== undefined && expected !== user.id) {
+    throw new HttpError(409, '登录账号已切换，请刷新页面后重试。');
+  }
+}
 
 export async function serveMuseChat(req, res, {
   path,
@@ -32,11 +182,42 @@ export async function serveMuseChat(req, res, {
   if (isAdminRoute) {
     if (mutating) sameOrigin(req);
     const actor = await requireAdmin(req);
+    checkMuseUser(req, actor);
     if (mutating) await auth.assertActiveAdmin(actor.id);
     const writeAsAdmin = operation => auth.withAuthLock(async () => {
       await auth.assertActiveAdmin(actor.id);
       return operation();
     });
+
+    const globalId = ADMIN_SKILL_DETAIL_RE.exec(path)?.[1];
+    if (path === '/api/admin/muse-chat/skills' || GLOBAL_SKILL_ID_RE.test(globalId)) {
+      const skills = museChat.skills;
+      if (!globalId && req.method === 'GET') {
+        sendJson(res, 200, { skills: await skills.listGlobal(), limits: SKILL_LIMITS });
+        return;
+      }
+      if (globalId && req.method === 'DELETE') {
+        await writeAsAdmin(() => skills.deleteGlobal(actor, globalId, req.headers['x-muse-skill-revision']));
+        sendJson(res, 200, { deleted: globalId });
+        return;
+      }
+      if ((!globalId && req.method === 'POST') || (globalId && req.method === 'PATCH')) {
+        const skill = await withSkillPayload(req, { readJson, withUploadSlot }, async payload => {
+          // Never hold the shared authentication lock while processing a ZIP.
+          if (!globalId) {
+            const prepared = await skills.prepareSkillArtifact(payload);
+            return writeAsAdmin(() => skills.commitCreateGlobal(actor, prepared));
+          }
+          if (payload.mode === 'metadata' && payload.enabled !== undefined && !skillFields.some(key => key in payload)) {
+            return writeAsAdmin(() => skills.toggleGlobalEnabled(globalId, payload.enabled, payload.expectedRevision));
+          }
+          const prepared = await skills.prepareSkillUpdate('global', globalId, actor, payload);
+          return writeAsAdmin(() => skills.commitUpdateGlobal(actor, globalId, prepared));
+        });
+        sendJson(res, globalId ? 200 : 201, { skill });
+        return;
+      }
+    }
 
     if (req.method === 'GET' && (path === '/api/admin/muse-chat/runs' || path === '/api/admin/muse-chat/media')) {
       const params = new URL(req.url, 'http://localhost').searchParams;
@@ -190,6 +371,61 @@ export async function serveMuseChat(req, res, {
   // ---- User routes ----
   if (mutating) sameOrigin(req);
   const user = await requireUser(req);
+  checkMuseUser(req, user);
+
+  if (path === '/api/muse-chat/skills' || path.startsWith('/api/muse-chat/skills/')) {
+    const skills = museChat.skills;
+    const id = SKILL_DETAIL_RE.exec(path)?.[1];
+    if (path === '/api/muse-chat/skills') {
+      if (req.method === 'GET') {
+        sendJson(res, 200, { skills: await skills.listForUser(user), limits: SKILL_LIMITS });
+        return;
+      }
+      if (req.method === 'POST') {
+        const skill = await withSkillPayload(req, { readJson, withUploadSlot }, payload => skills.createPersonal(user, payload));
+        sendJson(res, 201, { skill });
+        return;
+      }
+    }
+    if (SKILL_ID_RE.test(id)) {
+      if (req.method === 'GET') {
+        sendJson(res, 200, { skill: await skills.getSkill(user, id) });
+        return;
+      }
+      if (GLOBAL_SKILL_ID_RE.test(id) && ['PATCH', 'DELETE'].includes(req.method)) {
+        throw new HttpError(403, '全站共享技能仅管理员可修改或删除。');
+      }
+      if (req.method === 'PATCH') {
+        const skill = await withSkillPayload(req, { readJson, withUploadSlot }, payload => skills.updatePersonal(user, id, payload));
+        sendJson(res, 200, { skill });
+        return;
+      }
+      if (req.method === 'DELETE') {
+        await skills.deletePersonal(user, id, req.headers['x-muse-skill-revision']);
+        sendJson(res, 200, { deleted: id });
+        return;
+      }
+    }
+    const fileId = SKILL_FILE_RE.exec(path)?.[1];
+    if (req.method === 'GET' && SKILL_ID_RE.test(fileId)) {
+      const relPath = new URL(req.url, 'http://localhost').searchParams.get('path');
+      const { content, size } = await skills.readPreviewFile(user, fileId, relPath);
+      const body = Buffer.from(JSON.stringify({ path: relPath, size, content }));
+      res.writeHead(200, {
+        'Cache-Control': 'private, no-store',
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': body.length,
+        'X-Content-Type-Options': 'nosniff'
+      });
+      res.end(body);
+      return;
+    }
+    const downloadId = SKILL_DOWNLOAD_RE.exec(path)?.[1];
+    if (!mutating && SKILL_ID_RE.test(downloadId)) {
+      await downloadSkill(req, res, { skills, user, id: downloadId, serveFile });
+      return;
+    }
+  }
 
   if (path === '/api/muse-chat/status' && req.method === 'GET') {
     sendJson(res, 200, await museChat.status(user));
@@ -251,6 +487,7 @@ export async function serveMuseChat(req, res, {
         const { metadata, files } = payload.upload;
         const result = await museChat.sendMessage(user, msgMatch[1], {
           text: metadata?.text ?? '',
+          skillIds: metadata?.skillIds ?? [],
           uploadedFiles: files
         });
         sendJson(res, 202, result);
@@ -262,6 +499,7 @@ export async function serveMuseChat(req, res, {
     const input = await readJson(req, 262_144);
     const result = await museChat.sendMessage(user, msgMatch[1], {
       text: input.text ?? '',
+      skillIds: input?.skillIds ?? [],
       uploadedFiles: []
     });
     sendJson(res, 202, result);
@@ -287,10 +525,7 @@ export async function serveMuseChat(req, res, {
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
     if (file.type !== 'image' && file.type !== 'video') {
-      const name = String(file.name || mediaMatch[1]).toWellFormed();
-      const fallback = name.replace(/[^\x20-\x7e]|["\\%]/g, '_');
-      const utf8Name = encodeURIComponent(name).replace(/['()*]/g, char => '%' + char.charCodeAt(0).toString(16).toUpperCase());
-      res.setHeader('Content-Disposition', `attachment; filename="${fallback}"; filename*=UTF-8''${utf8Name}`);
+      setDownloadName(res, file.name || mediaMatch[1]);
     }
     await serveFile(req, res, file.path, file.size, file.mtimeMs, { mime: file.mime });
     return;

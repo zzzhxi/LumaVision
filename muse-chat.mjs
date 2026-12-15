@@ -21,6 +21,7 @@ import {
   validateAttachment
 } from './muse-engine.mjs';
 import { createMuseQuota, videoQuotaUnits } from './muse-quota.mjs';
+import { createMuseSkills, SKILL_LIMITS } from './muse-skills.mjs';
 import { createMuseOperations, MUSE_MEDIA_NAME_RE } from './muse-operations.mjs';
 import { HttpError, identify, limits } from './storage.mjs';
 import { renameWithRetry } from './write-lock.mjs';
@@ -72,11 +73,46 @@ function normalizeRatio(width, height, fallback) {
   return /^[1-9]\d{0,3}:[1-9]\d{0,3}$/.test(candidate) && candidate.length <= 10 ? candidate : fallback;
 }
 
-function deriveTitle(text, files) {
+function deriveTitle(text, files, skills) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
   if (clean) return clean.slice(0, 40);
-  if (files?.length) return String(files[0].name || '附件对话').slice(0, 40);
+  if (files?.length) return String(files[0].originalName || '附件对话').slice(0, 40);
+  if (skills.length) return `技能：${skills[0].title}`.slice(0, 40);
   return '未命名对话';
+}
+
+function skillBadge({ id, slug, title, scope, hasBundle, fileCount, scriptCount, referenceCount, bundleSize }) {
+  return { id, slug, title, scope, hasBundle, fileCount, scriptCount, referenceCount, bundleSize };
+}
+
+export function buildSkillUpstreamPayload(resolvedSkills, rawText, { reservedNames = [], applyIsolationPrefix = false } = {}) {
+  const usedNames = new Set(reservedNames.map(name => name.toLowerCase()));
+  const skillEngineAttachments = [];
+  let upstreamPrompt = rawText;
+  if (resolvedSkills.length) {
+    const blocks = resolvedSkills.map(skill => {
+      const lines = [`技能：${skill.title} (/${skill.slug})`];
+      if (skill.hasBundle) {
+        let name = `${skill.slug}-skill.zip`;
+        for (let n = 2; usedNames.has(name.toLowerCase()); n++) name = `${skill.slug}-${n}-skill.zip`;
+        usedNames.add(name.toLowerCase());
+        // attachMuseReferences copies path to a private upload folder using this name.
+        skillEngineAttachments.push({
+          path: skill.bundlePath, ext: '.zip', name, mime: 'application/zip', sha256: skill.bundleSha256
+        });
+        lines.push(`附带技能包文件：${name}`,
+          '使用方式：按需解压并读取参考文件；仅在用户授权和环境允许时执行所需脚本，遵循工具审批要求。',
+          '文件清单：', ...skill.files.map(file => `- ${file.path}`));
+      }
+      lines.push('SKILL.md 正文：', skill.skillMd);
+      return lines.join('\n').replace(/\[(\/?已启用技能指令)\]/g, '［$1］');
+    });
+    const request = rawText.trim() ? rawText : '请按照上述已启用技能的说明处理本轮任务。';
+    upstreamPrompt = `[已启用技能指令]\n${blocks.join('\n\n')}\n[/已启用技能指令]\n\n${request}`;
+  }
+  if (applyIsolationPrefix && upstreamPrompt.trim()) upstreamPrompt = MEMORY_ISOLATION_PREFIX + upstreamPrompt;
+  if (upstreamPrompt.length > 120_000) throw httpError(400, '消息与技能指令合计不能超过 120000 字符。');
+  return { upstreamPrompt, skillEngineAttachments };
 }
 
 function canRetryUnstartedConversation(thread) {
@@ -105,9 +141,11 @@ export function createMuseChat(storageRoot, {
   const configPath = join(chatDir, 'config.json');
   const threadsRoot = join(chatDir, 'threads');
   const mediaDir = join(chatDir, 'media');
+  const turnSkillsRoot = join(chatDir, 'turn-skills');
 
   const accounts = createMuseAccounts(storageRoot, { fetchImpl: sessionFetch, now });
   const quota = createMuseQuota(storageRoot, { isActiveUser, now });
+  const skills = createMuseSkills(storageRoot, { now, isActiveUser });
   const engine = driver || createMuseEngine(storageRoot);
   const operations = createMuseOperations(chatDir, mediaDir, writeJsonAtomic);
 
@@ -120,8 +158,7 @@ export function createMuseChat(storageRoot, {
   };
   let configQueue = Promise.resolve();
   const threadLocks = new Map();
-  const activeTurnByUser = new Set();
-  const activeTurns = new Map();
+  const activeTurnByUser = new Map();
   const pendingQuotaThreads = new Map(); // userId -> Set<threadId>
   const deletionJobs = new Map();
   const mediaOwners = new Map(); // fileName -> { authorId, mime, name, type, path }
@@ -303,11 +340,18 @@ export function createMuseChat(storageRoot, {
     }
   }
 
+  async function clearTurnSkills(dir) {
+    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 3 })
+      .catch(error => console.error('Muse 临时技能包清理失败', error.code || error.name));
+  }
+
   const ready = (async () => {
     await Promise.all([
       mkdir(chatDir, { recursive: true, mode: 0o700 }),
       mkdir(threadsRoot, { recursive: true, mode: 0o700 }),
       mkdir(mediaDir, { recursive: true, mode: 0o700 }),
+      clearTurnSkills(turnSkillsRoot),
+      skills.ready,
       accounts.ready,
       quota.ready,
       operations.ready
@@ -434,6 +478,10 @@ export function createMuseChat(storageRoot, {
     };
   }
 
+  function requireOpen() {
+    if (closed) throw httpError(503, 'Muse 对话服务正在关闭，请稍后重试。');
+  }
+
   function requireEnabledFor(user) {
     if (!config.enabled && user.role !== 'admin') {
       throw httpError(403, '管理员尚未启用 Muse 对话服务。', 'service_disabled');
@@ -444,6 +492,7 @@ export function createMuseChat(storageRoot, {
     ready,
     accounts,
     quota,
+    skills,
     getConfig() {
       return { ...config };
     },
@@ -543,8 +592,8 @@ export function createMuseChat(storageRoot, {
       await ready;
       await settlePendingQuota(user.id);
       let thread = await readThreadRaw(user.id, threadId);
-      const active = activeTurns.get(threadId);
-      if (thread.status !== 'running' && active) {
+      const active = activeTurnByUser.get(user.id);
+      if (thread.status !== 'running' && active && thread.messages.at(-1)?.turnId === active.turnId) {
         await active.done;
         await settlePendingQuota(user.id);
         thread = await readThreadRaw(user.id, threadId);
@@ -632,7 +681,7 @@ export function createMuseChat(storageRoot, {
         return { deleted: threadId };
       });
     },
-    async sendMessage(user, threadId, { text = '', uploadedFiles = [] }) {
+    async sendMessage(user, threadId, { text = '', uploadedFiles = [], skillIds = [] }) {
       await ready;
       requireEnabledFor(user);
       if (typeof text !== 'string') throw httpError(400, '消息文本格式不正确。');
@@ -642,8 +691,15 @@ export function createMuseChat(storageRoot, {
       if (!Array.isArray(uploadedFiles) || uploadedFiles.length > MAX_ATTACHMENTS) {
         throw httpError(400, `单轮最多附带 ${MAX_ATTACHMENTS} 个参考素材。`);
       }
-      if (!text.trim() && !uploadedFiles.length) {
-        throw httpError(400, '请输入消息内容或至少附带 1 个参考素材。');
+      if (!Array.isArray(skillIds) || skillIds.some(id => typeof id !== 'string')) {
+        throw httpError(400, '技能 ID 必须为字符串数组。');
+      }
+      const normalizedSkillIds = [...new Set(skillIds)];
+      if (normalizedSkillIds.length > SKILL_LIMITS.maxSkillsPerTurn) {
+        throw httpError(400, `单轮最多附带 ${SKILL_LIMITS.maxSkillsPerTurn} 个技能。`);
+      }
+      if (!text.trim() && !uploadedFiles.length && !normalizedSkillIds.length) {
+        throw httpError(400, '请输入消息内容或至少附带 1 个参考素材或技能。');
       }
 
       const totalBytes = uploadedFiles.reduce((sum, f) => sum + Number(f?.size || 0), 0);
@@ -662,17 +718,28 @@ export function createMuseChat(storageRoot, {
         });
       }
 
+      requireOpen();
       if (activeTurnByUser.has(user.id)) {
         throw httpError(429, '你已有 Muse 对话正在进行中，请等待完成或先停止。', 'user_busy');
       }
-      activeTurnByUser.add(user.id);
       const turnId = `mturn-${randomUUID()}`;
+      // Track preparation as well as execution: shutdown must drain pending ZIP copies.
+      const controller = new AbortController();
+      let finish;
+      const done = new Promise(resolve => { finish = resolve; });
+      activeTurnByUser.set(user.id, { turnId, controller, done });
+      const finishTurn = () => {
+        activeTurnByUser.delete(user.id);
+        finish();
+      };
+      const turnSkillDir = normalizedSkillIds.length ? join(turnSkillsRoot, turnId) : null;
       const userAttachments = [];
       const committedUploadPaths = [];
       let schedulerLease;
       let initialAccount;
       let quotaSnap;
       let turnPayload;
+      let upstream;
 
       try {
         await settlePendingQuota(user.id);
@@ -685,6 +752,23 @@ export function createMuseChat(storageRoot, {
         if (preThread.status === 'account_unavailable' && !retryWithPool) {
           throw httpError(409, preThread.unavailableReason || '该对话绑定的 Muse 账号已不可用，请新开对话继续。', 'account_unavailable');
         }
+        // Freeze the upstream prompt and snapshot bundles before taking either lease.
+        const applyIsolationPrefix = (!preThread.museThreadUrl || retryWithPool) && Boolean(config.memoryIsolationGuard);
+        const resolvedSkills = turnSkillDir ? await skills.snapshotForTurn(user, normalizedSkillIds, turnSkillDir) : [];
+        const bundles = resolvedSkills.filter(skill => skill.hasBundle);
+        if (validatedFiles.length + bundles.length > MAX_ATTACHMENTS) {
+          throw httpError(400, `单轮参考素材与技能包合计不能超过 ${MAX_ATTACHMENTS} 个。`);
+        }
+        const userBytes = validatedFiles.reduce((sum, file) => sum + file.size, 0);
+        const bundleBytes = bundles.reduce((sum, skill) => sum + skill.bundleSize, 0);
+        if (userBytes + bundleBytes > MAX_ATTACHMENTS_TOTAL_BYTES) {
+          throw httpError(413, `单轮参考素材与技能包合计不能超过 ${MAX_ATTACHMENTS_TOTAL_BYTES / (1024 * 1024)} MiB。`);
+        }
+        upstream = buildSkillUpstreamPayload(resolvedSkills, text, {
+          reservedNames: validatedFiles.map(file => file.originalName),
+          applyIsolationPrefix
+        });
+        requireOpen();
         schedulerLease = scheduler?.acquire('muse-chat', user.id, turnId);
         initialAccount = await accounts.acquire({ accountId: retryWithPool ? null : preThread.accountId || null });
         for (const item of validatedFiles) {
@@ -714,6 +798,7 @@ export function createMuseChat(storageRoot, {
           role: 'user',
           text,
           attachments: userAttachments,
+          skills: resolvedSkills.map(skillBadge),
           stage: 'completed',
           usage: null,
           error: null,
@@ -736,9 +821,10 @@ export function createMuseChat(storageRoot, {
         const quotaStatus = await quota.status(user.id);
         const savedThread = await withThreadLock(threadId, async () => {
           const latest = await readThreadRaw(user.id, threadId);
+          requireOpen();
           if (latest.status === 'running') throw httpError(409, '该对话正在运行中，请等待当前回复完成。', 'thread_busy');
           if (!latest.museThreadUrl && (!latest.title || latest.title === '未命名对话')) {
-            latest.title = deriveTitle(text, validatedFiles);
+            latest.title = deriveTitle(text, validatedFiles, resolvedSkills);
           }
           if (!latest.accountId || retryWithPool) {
             latest.accountId = initialAccount.id;
@@ -765,6 +851,7 @@ export function createMuseChat(storageRoot, {
         };
       } catch (err) {
         try {
+          await clearTurnSkills(turnSkillDir);
           await Promise.all(committedUploadPaths.map(item => unlink(item.dstPath).catch(() => {})));
           if (err instanceof MuseAccountUnavailableError) {
             await withThreadLock(threadId, async () => {
@@ -779,26 +866,26 @@ export function createMuseChat(storageRoot, {
         } finally {
           if (initialAccount) accounts.release(initialAccount.id);
           schedulerLease?.();
-          activeTurnByUser.delete(user.id);
+          finishTurn();
         }
         throw err;
       }
 
-      const active = { controller: new AbortController(), done: null };
-      activeTurns.set(threadId, active);
-      active.done = this._executeTurn({
+      void this._executeTurn({
         user,
         threadId,
         turnId,
         assistantMessageId: turnPayload.assistantMessage.id,
-        prompt: text,
+        prompt: upstream.upstreamPrompt,
+        skillEngineAttachments: upstream.skillEngineAttachments,
+        turnSkillDir,
         userAttachments,
         quotaSnap,
         initialAccount,
         schedulerLease,
         localThread: turnPayload.thread,
-        controller: active.controller
-      }).catch(error => console.error('Muse 对话执行失败', turnId, error.code || error.name));
+        controller
+      }).catch(error => console.error('Muse 对话执行失败', turnId, error.code || error.name)).finally(finishTurn);
       return turnPayload;
     },
     async _executeTurn({
@@ -807,6 +894,8 @@ export function createMuseChat(storageRoot, {
       turnId,
       assistantMessageId,
       prompt,
+      skillEngineAttachments,
+      turnSkillDir,
       userAttachments,
       quotaSnap,
       initialAccount,
@@ -835,6 +924,7 @@ export function createMuseChat(storageRoot, {
         mime: att.mime,
         sha256: att.sha256
       }));
+      engineAttachments.push(...skillEngineAttachments);
 
       let lastProgressFlush = 0;
       let progressChain = Promise.resolve();
@@ -912,18 +1002,16 @@ export function createMuseChat(storageRoot, {
               // Non-auth network/5xx error during pre-renew still lets browser try once.
             }
             currentAccount = await accounts.getInternal(currentAccount.id);
+            if (controller.signal.aborted) throw new MuseCancelledError();
             const attemptAccount = currentAccount;
 
-            const upstreamPrompt = (isNewConversation && config.memoryIsolationGuard && String(prompt || '').trim())
-              ? `${MEMORY_ISOLATION_PREFIX}${prompt}`
-              : prompt;
             result = await engine.runTurn({
               account: currentAccount,
               threadUrl: localThread.museThreadUrl || null,
               expectedBubbleCount: localThread.museBubbleCount || 0,
               expectedMediaCount,
               knownMediaHashes: priorMediaHashes,
-              prompt: upstreamPrompt,
+              prompt,
               attachments: engineAttachments,
               timeoutMs: config.turnTimeoutSec * 1000,
               autoApproveSafeTools: Boolean(config.autoApproveSafeTools),
@@ -936,17 +1024,22 @@ export function createMuseChat(storageRoot, {
             break;
           } catch (err) {
             acceptingProgress = false;
-            finalError = err;
+            // Filesystem errors can include the full private snapshot and browser paths.
+            finalError = err?.syscall && (err.path || err.dest) ? new Error('Muse 对话文件处理失败，请稍后重试。') : err;
             if (err instanceof MuseCancelledError) break;
-            if (err instanceof MuseAuthError) {
-              await accounts.recordOutcome(currentAccount.id, { ok: false, note: err.message });
-            } else if (err instanceof MuseQuotaExhaustedError) {
-              await accounts.markQuotaExhausted(currentAccount.id, { note: err.message || '官网额度已用尽' });
-            } else {
-              if (err instanceof MuseGatewayError) {
-                accounts.markGatewayCooldown?.(currentAccount.id);
+            try {
+              if (err instanceof MuseAuthError) {
+                await accounts.recordOutcome(currentAccount.id, { ok: false, note: err.message });
+              } else if (err instanceof MuseQuotaExhaustedError) {
+                await accounts.markQuotaExhausted(currentAccount.id, { note: err.message || '官网额度已用尽' });
+              } else {
+                if (err instanceof MuseGatewayError) accounts.markGatewayCooldown?.(currentAccount.id);
+                await accounts.recordOutcome(currentAccount.id, { note: String(finalError.message || finalError).slice(0, 200) });
               }
-              await accounts.recordOutcome(currentAccount.id, { note: String(err.message || err).slice(0, 200) });
+            } catch (statusError) {
+              // Do not resend on an uncertain account state, but still finalize this turn.
+              console.error('Muse 账号运行状态保存失败', statusError.code || statusError.name);
+              break;
             }
             const retryable = isNewConversation && (
               err instanceof MuseQuotaExhaustedError ||
@@ -1176,13 +1269,12 @@ export function createMuseChat(storageRoot, {
           }).catch(error => console.error('Muse 账号运行状态保存失败', error.code || error.name));
         }
       } finally {
+        await clearTurnSkills(turnSkillDir);
         if (result?.downloadDir) {
           await rm(result.downloadDir, { recursive: true, force: true }).catch(() => {});
         }
-        activeTurns.delete(threadId);
         if (currentAccount) accounts.release(currentAccount.id);
         schedulerLease?.();
-        activeTurnByUser.delete(user.id);
       }
     },
     async cancelTurn(user, threadId) {
@@ -1191,7 +1283,8 @@ export function createMuseChat(storageRoot, {
       if (thread.status !== 'running') {
         throw httpError(409, '当前没有运行中的回复。');
       }
-      activeTurns.get(threadId)?.controller.abort();
+      const active = activeTurnByUser.get(user.id);
+      if (active && active.turnId === thread.activeTurnId) active.controller.abort();
       return { thread: creatorThreadView(thread) };
     },
     async saveAttachmentToGeneration(user, threadId, { messageId, attachmentId, title, category }) {
@@ -1628,10 +1721,12 @@ export function createMuseChat(storageRoot, {
       initialTimer = null;
       keepaliveTimer = null;
       quotaTimer = null;
-      for (const { controller } of activeTurns.values()) {
+      const turns = [...activeTurnByUser.values()];
+      for (const { controller } of turns) {
         controller.abort();
       }
       await engine.close?.().catch(() => {});
+      await Promise.all(turns.map(turn => turn.done));
       await Promise.all(deletionJobs.values());
     }
   };

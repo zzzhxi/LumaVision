@@ -3,6 +3,7 @@ import { stat, readFile } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import { createBrotliCompress, createGzip, brotliCompress, gzip, constants as zlibConstants } from 'node:zlib';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import { resolve, extname, isAbsolute, sep, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createStore, HttpError, limits } from './storage.mjs';
@@ -109,7 +110,7 @@ function cookieValue(req,name){
   }
   return null;
 }
-async function serveFile(req,res,file,size,mtimeMs,{cacheInMemory=false,mime:explicitMime}={}){
+async function serveFile(req,res,file,size,mtimeMs,{cacheInMemory=false,mime:explicitMime,openStream=options=>createReadStream(file,options)}={}){
   const mime=explicitMime||types[extname(file)]||'application/octet-stream';
   const headers={'Content-Type':mime,'Accept-Ranges':'bytes','Cache-Control':res.getHeader('Cache-Control')||'no-cache','X-Content-Type-Options':'nosniff'};
   const compressible=compressibleType.test(mime);
@@ -145,7 +146,7 @@ async function serveFile(req,res,file,size,mtimeMs,{cacheInMemory=false,mime:exp
     headers['Content-Encoding']=encoding;
     res.writeHead(status,headers);
     if(req.method==='HEAD'){res.end();return;}
-    const stream=createReadStream(file),compressor=compressorFor(encoding);
+    const stream=openStream(),compressor=compressorFor(encoding);
     stream.on('error',()=>res.destroy());
     compressor.on('error',()=>res.destroy());
     res.on('close',()=>{stream.destroy();compressor.destroy();});
@@ -154,7 +155,7 @@ async function serveFile(req,res,file,size,mtimeMs,{cacheInMemory=false,mime:exp
   }
   headers['Content-Length']=Math.max(0,end-start+1);res.writeHead(status,headers);
   if(req.method==='HEAD'||!size){res.end();return;}
-  const stream=createReadStream(file,{start,end});stream.on('error',()=>res.destroy());res.on('close',()=>stream.destroy());stream.pipe(res);
+  const stream=openStream({start,end});stream.on('error',()=>res.destroy());res.on('close',()=>stream.destroy());stream.pipe(res);
 }
 export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,sendAuthCode,ffmpeg,generationFetch,generationTimeoutMs,imagePollMs,videoFetch,videoPollMs,videoWaitMs,museChatDriver,museSessionFetch,captchaFactory,authClock,registrationEmailDomains}={}){
   let publicSite;
@@ -444,7 +445,15 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
       }
       if(adminUserAction&&req.method==='DELETE'){
         sameOrigin(req);const actor=await requireAdmin(req),input=await readJson(req,8192);
-        json(res,200,{user:await auth.adminDeleteUser(actor.id,adminUserAction[1],{confirmEmail:input.confirmEmail})});return;
+        const user=await auth.adminDeleteUser(actor.id,adminUserAction[1],{confirmEmail:input.confirmEmail});
+        // The account cannot be deleted twice. Retry only its private cleanup after transient file locks.
+        const cleanup=()=>museChat.skills.deleteUserSkills(adminUserAction[1]);
+        await cleanup().catch(async error=>{
+          if(!['EBUSY','EPERM','ENOTEMPTY'].includes(error.code))throw error;
+          await delay(400);
+          await cleanup();
+        }).catch(error=>console.error('注销用户技能清理失败',error.code||error.name));
+        json(res,200,{user});return;
       }
       if(path==='/api/auth/me'&&req.method==='GET'){
         const user=await sessionUser(req);

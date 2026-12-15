@@ -54,9 +54,10 @@ npm start
 
 管理员启用服务并配置可用账号后，从「Muse 对话」开始创作。原对话会继续使用绑定的 Muse 账号。账号暂时不可用时，可以等它恢复，也可以选择「带上下文续聊」。
 
-- 在输入框键入 `/` 查找快捷提示词或记忆卡，用方向键选择，按 Enter 确认，按 Escape 收起。可在快捷提示词管理窗口添加自己的模板。
-- 打开「记忆卡」保存角色、画风或项目背景，也可以导入、导出 `SKILL.md`。选择「本轮附带」后，卡片正文随本次消息发送，计入 64,000 字符上限。发送成功后需要重新选择才能再次附带。
-- 模板和记忆卡按站内账号保存在当前浏览器。共享设备提示导入旧版数据时，先确认这些内容属于当前账号。清除站点数据前请导出需要保留的卡片。
+- 打开「技能库」导入 ZIP、技能文件夹或纯文本 `SKILL.md`。个人技能只有所属账号能查看和使用；全站技能由管理员发布和启停。可预览文件清单、预览文本、下载及替换技能包。导入会把 `SKILL.md` 头部规范化为 `name`、`slug`、`category`、`description` 四项，其他扩展字段不会出现在下载副本里，请保留原包。
+- 在输入框键入 `/` 查找快捷提示词和技能，也可输入 `/slug` 选择技能，或在库中点「本轮附带」。每轮最多 3 个技能；ZIP 与参考素材合计最多 10 个附件、100 MiB。原始消息正文最多 64,000 字符，实际发往 Muse 的文本（含技能指令等）最多 120,000 字符。
+- 发送时按当前技能版本保存本轮快照，之后编辑或删除不改变历史消息。技能指令和 ZIP 会发给 Muse，请勿上传密钥或私密资料；LumaVision 不在本机执行包内脚本，也不会因为导入技能放宽工具审批。
+- 快捷模板和旧记忆卡仍按站内账号保存在原浏览器。可从「技能库」主动将旧卡片导入为个人技能，浏览器副本会保留。切换域名、端口、协议或浏览器配置文件前，先在旧站点导出 `SKILL.md`，再到新站点导入。服务端备份不会包含未迁移的浏览器卡片。
 - 「续聊」会把最近最多 6 条消息的摘要放入新对话草稿。先检查并编辑，再手动发送。摘要仅注明附件数量，需要继续使用的参考文件请重新添加。
 
 ### 管理员设置
@@ -99,6 +100,7 @@ npm start
 - `mail-config.mjs` / `mail.local.json`：启动时读取的本地私有发信配置；配置文件不公开且被 gitignore 忽略。
 - 存储根目录内的 `works/` 和 `media/` 保存作品与附件，`auth/` 保存用户和会话，`generations/` 和 `generated-media/` 保存私有生成记录与原件，`video-jobs/` 保存视频任务。备份时应保留整个存储根目录及其私有服务配置。
 - `tests/uploads.test.mjs`、`tests/account.test.mjs`、`tests/withdrawn.test.mjs`、`tests/studio.test.mjs`、`tests/email.test.mjs`、`tests/gmail.test.mjs`：隔离目录内的上传、注册/登录/改密、图形验证码、邮件发送、账号权限、审核、作品下架与生成投稿来源回归测试。
+- muse-skills.mjs、muse-skills-zip.mjs、	ests/muse-skills.test.mjs：技能权限、不可变修订、ZIP 校验及回归测试；服务端技能随存储根目录内的 muse-chat/skills/ 一并备份。
 - `scripts/`、`tools/media/`：维护与迁移脚本、可选 FFmpeg 工具及许可说明；`docs/` 中的部署验收记录仅本地保留，不随仓库分发。
 - `deploy/`：空数据起步的 Debian/systemd/Nginx 部署模板与验收步骤；模板不包含凭据、用户数据或线上服务器身份。
 
@@ -246,9 +248,11 @@ node server.mjs
 
 `npm run check` 检查模块语法，`npm test` 运行 Node 回归测试。Windows 下若并发文件写入导致测试不稳定，可用 `node --test --test-concurrency=1` 串行运行。管理后台和注册白名单的专项回归可用 `node --test --test-concurrency=1 tests/admin-users.test.mjs tests/account.test.mjs`。`tests/proxy-request.mjs` 模拟 Nginx 到 Node 的 HTTP 请求，以保留真实 Host 头；账号与邮件测试据此覆盖公网来源、Secure Cookie、名单管理员和演示验证码关闭行为，创作台测试覆盖卡片投稿来源。
 
-单独验证 Muse 可运行 `node --test --test-concurrency=1 tests/muse-accounts.test.mjs tests/muse-chat.test.mjs tests/muse-quota.test.mjs`。浏览器用例依赖可用的 Chromium、Chrome 或 Edge。请检查测试输出中的跳过数。测试使用临时存储和模拟上游，不需要真实 Muse 登录态。
+单独验证 Muse 可运行 `node --test --test-concurrency=1 tests/muse-accounts.test.mjs tests/muse-chat.test.mjs tests/muse-quota.test.mjs tests/muse-skills.test.mjs`。浏览器用例依赖可用的 Chromium、Chrome 或 Edge。请检查测试输出中的跳过数。测试使用临时存储和模拟上游，不需要真实 Muse 登录态。
 
 以下日期记录保留当时的范围和结果；现行登录与部署方式以本页前文和本地部署记录为准。
+
+2026-12-15 增加 Muse 多文件技能包、个人与全站技能库、旧记忆卡迁移及单轮快照；补充权限、修订冲突、长页面额度提示以及 Chromium 桌面、窄屏和子路径回归。Windows 本地全仓串行 323 项通过，零跳过；未调用真实 Muse。
 
 2026-12-14 补充 Muse 账号导入、会话轮换、额度恢复、工具授权、单轮记忆卡和续聊回归。全仓串行测试 279 项通过，其中 Muse 相关 145 项，零跳过。
 

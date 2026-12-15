@@ -1308,6 +1308,67 @@ export const APPROVE_SAFE_TOOL_JS = `(function(extraDangerKeywords, expected){ $
   return 'approved';
 })`;
 
+// A skill can mention limits in an ordinary user bubble. Only on a possible match
+// read the visible non-input subtrees; never remove a notice by matching its text.
+const QUOTA_CONTEXT_JS = `(function(rendered, limit = Math.max(1200, rendered.length)) {
+  if (!${QUOTA_EXHAUSTED_RE}.test(rendered)) return '';
+  var ignore = '[class*="chat-user-bubble"],div[class*="hatch-chat-groupable-bubble"][class*="hatch-agent-bubble-bg"],' +
+    'textarea,[contenteditable="true"],' +
+    '[data-luma-baseline],:is(aside,nav,[role="navigation"]) a[href*="/thread/"]';
+  if (!document.body.querySelector(ignore)) return rendered.slice(-limit);
+  var pending = [document.body];
+  var context = '';
+  // Only spend window space on a separator between two actual pieces of text.
+  var gap = '';
+  function prepend(chunk) {
+    if (!chunk) return;
+    if (!/\\S/.test(chunk)) {
+      if (chunk.includes('\\n')) gap = '\\n';
+      else if (!gap) gap = ' ';
+      return;
+    }
+    context = chunk + (context ? gap : '') + context;
+    gap = '';
+  }
+  while (pending.length && context.length < limit) {
+    var node = pending.pop();
+    // Preserve actual spacing across inline markup, not across blocks or excluded messages.
+    if (node === null || (node.nodeType === 1 && node.matches(ignore))) {
+      gap = '\\n';
+      continue;
+    }
+    if (node.nodeType === 3) {
+      prepend(node.nodeValue.replace(/\\s+/g, ' '));
+      continue;
+    }
+    if (node.nodeType !== 1) continue;
+    var style = getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
+    var boundary = style.display !== 'inline' && style.display !== 'contents' || node.tagName === 'BR';
+    if (boundary) gap = '\\n';
+    if (node.querySelector(ignore)) {
+      if (boundary) pending.push(null);
+      for (var child of node.childNodes) pending.push(child);
+    } else {
+      prepend(node.innerText);
+      if (boundary) gap = '\\n';
+    }
+  }
+  return context.slice(-limit);
+})`;
+
+function replyQuotaExhausted(text) {
+  if (!text || text.length > 600) return false;
+  // Only a direct notice justifies switching accounts after dispatch. Explanations,
+  // quoted examples and conditional advice can also contain the same keywords.
+  const notice = text.trim().replace(/^(?:#+\s+|(?:error|错误)[:：]\s*)/i, '').replaceAll('**', '')
+    .replace(/[,.!，。！]\s*(?:please (?:try again later|retry later)|请稍后(?:重试|再试))[.!。！]?$/i, '')
+    .replace(/[.!。！]+$/, '');
+  return /^(?:you(?:'ve| have) (?:reached|exceeded|exhausted|hit|used up) )?(?:(?:your|the) )?(?:token|weekly|usage) limit(?: (?:has been |is )?(?:reached|exceeded|exhausted|full))?$/i.test(notice) ||
+    /^(?:you(?:'re| are) )?out of credits$/i.test(notice) ||
+    /^(?:[您你]的?)?(?:当前)?(?:账[号户]的?)?(?:额度不足|积分不足|(?:额度|积分|用量|使用量)?已?达到上限)$/.test(notice);
+}
+
 export const POLL_STATE_JS = `(function(baseAgentCount, baseUserCount, extraStopSelectors, extraDangerKeywords){
   ${TURN_SCOPE_JS}
   ${FILE_CARDS_JS}
@@ -1372,13 +1433,15 @@ export const POLL_STATE_JS = `(function(baseAgentCount, baseUserCount, extraStop
     return md || (b.innerText || '').trim();
   }).filter(Boolean).join('\\n\\n');
   var hasStop = !!__findStopButton(extraStopSelectors);
-  var tail = document.body ? (document.body.innerText || '').slice(-1200) : '';
+  // History can fill the raw tail. Gate on the already-rendered text, then limit filtered output.
+  var rendered = document.body?.innerText || '';
   return JSON.stringify({
     totalBubbles: bs.length,
     turnBubbles: newBubbles.length,
     text: text,
     hasStop: hasStop,
-    tail: tail,
+    tail: rendered.slice(-1200),
+    quotaContext: ${QUOTA_CONTEXT_JS}(rendered, 1200),
     path: location.pathname || '',
     href: location.href || '',
     authInvalid: window.__lumaAuthInvalid || null,
@@ -1452,7 +1515,7 @@ export async function waitForMuseReply(page, {
     }
 
     const tail = st.tail || '';
-    if (QUOTA_EXHAUSTED_RE.test(tail) || QUOTA_EXHAUSTED_RE.test(curText)) {
+    if (QUOTA_EXHAUSTED_RE.test(st.quotaContext ?? tail)) {
       throw new MuseQuotaExhaustedError();
     }
     if (st.pendingApproval?.detected) {
@@ -1531,6 +1594,8 @@ export async function waitForMuseReply(page, {
       }
       const neededStable = !newAtts.length && looksIncompleteReply(curText, transientStatusWords) ? 18 : 10;
       if (stableCount >= neededStable && Date.now() < deadline) {
+        // Never infer exhaustion from the partial first line of a streaming reply.
+        if (!newAtts.length && replyQuotaExhausted(curText)) throw new MuseQuotaExhaustedError();
         finalAtts = newAtts;
         break;
       }
@@ -1574,6 +1639,7 @@ export async function attachMuseReferences(page, refsDir, attachments, signal) {
   const result = await page.send('Runtime.evaluate', { expression: FILE_INPUT_JS, returnByValue: false });
   const objectId = result?.result?.result?.objectId;
   if (!objectId) throw new MuseGenerationError('找不到 Muse 上传控件。');
+  if (signal?.aborted) throw new MuseCancelledError();
   await page.send('DOM.setFileInputFiles', { files, objectId }, 60_000);
   const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
@@ -2214,7 +2280,7 @@ export function createMuseEngine(storageRoot) {
         await waitWsReady(page, 30_000, signal);
 
         if (!threadUrl) {
-          const preBody = await page.js("document.body ? (document.body.innerText || '') : ''").catch(() => '');
+          const preBody = await page.js(`${QUOTA_CONTEXT_JS}(document.body?.innerText || '')`).catch(() => '');
           if (QUOTA_EXHAUSTED_RE.test(String(preBody || ''))) {
             throw new MuseQuotaExhaustedError();
           }
