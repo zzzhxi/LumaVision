@@ -470,7 +470,8 @@ test('skill HTTP: prepare global ZIP updates outside the admin lock; disabled sk
     assert.match(error, actor === 'member' ? /不存在/ : /停用/);
   }
   assert.equal((await patch({ enabled: true })).enabled, true);
-  assert.equal((await skillResponse(request(url))).skill.id, skill.id);
+  await skillResponse(request(url), 404);
+  assert.equal((await skillResponse(request(url, { actor: 'admin' }))).skill.id, skill.id);
   assert.deepEqual(await skillResponse(request(adminUrl, { method: 'DELETE', actor: 'admin' })), { deleted: skill.id });
   await skillResponse(request(url), 404);
 });
@@ -665,7 +666,7 @@ test('Muse skill validation happens before either lease, cleans snapshots and do
   assert.deepEqual(thread.messages, []);
 });
 
-test('Chromium: shared ZIP via /LumaVision/, personal folder, text, migration, skill-only retry and isolation', {
+test('Chromium: shared ZIP via /LumaVision/, personal folder, text, skill-only retry and isolation', {
   timeout: 45_000, skip: skipSkillsBrowser
 }, async t => {
   const turns = [];
@@ -750,7 +751,7 @@ test('Chromium: shared ZIP via /LumaVision/, personal folder, text, migration, s
     };
     const noOverflow = async () => {
       const widths = await page.js(`[document.documentElement, ...document.querySelectorAll(
-        '.mc-cards-dialog, [data-mc-skill-upload], [data-mc-skills-section], [data-mc-skill-preview], [data-mc-compat-cards]'
+        '.mc-cards-dialog, [data-mc-skill-upload], [data-mc-skills-section], [data-mc-skill-preview]'
       )].filter(el => el.scrollWidth > el.clientWidth + 1).map(el => [el.tagName, el.className, el.clientWidth, el.scrollWidth])`);
       assert.deepEqual(widths, []);
     };
@@ -805,6 +806,9 @@ test('Chromium: shared ZIP via /LumaVision/, personal folder, text, migration, s
       assert.ok(paths.some(url => url.startsWith(prefix + path)), path);
     }
 
+    const key = 'luma:muse-chat:context-cards:' + users.member.id;
+    const cards = [{ id: 'cc-local', title: 'LocalCard', slug: 'localcard', content: 'old browser text' }];
+    await page.js(`localStorage.setItem(${JSON.stringify(key)}, ${JSON.stringify(JSON.stringify(cards))})`);
     // Resolve the initial library only after selectThread has advanced its sequence.
     await viewport(390, 844);
     blockList = true;
@@ -825,30 +829,33 @@ test('Chromium: shared ZIP via /LumaVision/, personal folder, text, migration, s
     assert.equal(await page.js(`${q('[data-mc-input]')}.value`), '');
     await click(chip);
 
+    // A previously stored local card must not appear in the command menu or in the library.
+    await type('/localcard');
+    assert.equal(await page.js(`${q('[data-mc-slash-menu]')}.hidden`), true);
+    await type('');
+
     // The library refresh must not replace either form or erase pending edits.
     releaseList = null;
     blockList = true;
     await click('[data-mc-open-cards]');
     await click('[data-mc-skill-tab=text]');
-    const local = q('[data-mc-cc-form]');
-    await page.js(`
-      ${form}.elements.skillMd.value = '# OnlyText\\n\\nbody';
-      ${local}.elements.title.value = 'LocalCard';
-      ${local}.elements.content.value = 'private note';
-    `);
+    assert.equal(await page.js(`Boolean(${q('[data-mc-cc-form],[data-mc-cc-attach]')})`), false);
+    assert.doesNotMatch(await page.js(`${q('.mc-cards-dialog')}.textContent`), /LocalCard|记忆卡|旧卡/);
+    await page.js(`${form}.elements.skillMd.value = '# OnlyText\\n\\nbody';`);
     await until(() => releaseList, 'dialog did not refresh the library');
     await museChat.skills.createPersonal(users.member, { skillMd: '# ArrivedDuringRefresh' });
     releaseList();
     await wait(`${list}.textContent.includes('ArrivedDuringRefresh')`);
-    assert.equal(await page.js(`${local}.elements.title.value`), 'LocalCard');
-    await page.js(`${local}.requestSubmit()`);
-    await present('[data-mc-cc-migrate-all]');
+    assert.doesNotMatch(await page.js(`${list}.textContent`), /undefined|Shared instructions|参考.txt/);
+    for (const op of ['view', 'download', 'copy', 'edit', 'toggle', 'delete']) {
+      const selector = '[data-mc-skill-' + op + '="' + sharedId + '"]';
+      assert.equal(await page.js(`Boolean(${q(selector)})`), false);
+    }
     assert.match(await page.js(`${form}.elements.skillMd.value`), /OnlyText/);
     await page.js(`${form}.requestSubmit()`);
     await wait(`${list}.textContent.includes('OnlyText')`);
-    await click('[data-mc-cc-migrate-all]');
-    await wait(`${list}.textContent.includes('LocalCard')`);
-    await wait(`${q('[data-mc-compat-cards]')}.textContent.includes('LocalCard')`);
+    assert.equal((await museChat.skills.listForUser(users.member)).some(s => s.title === 'LocalCard'), false);
+    assert.deepEqual(JSON.parse(await page.js(`localStorage.getItem(${JSON.stringify(key)})`)), cards);
     await upload('folder', folder, 2);
     await page.js(`${form}.requestSubmit()`);
     await wait(`${list}.textContent.includes('MyFolder')`);
@@ -913,7 +920,12 @@ test('Chromium: shared ZIP via /LumaVision/, personal folder, text, migration, s
     await wait(`document.querySelectorAll("${chip}").length === 1`);
     assert.equal(await page.js(`${q(chip)}.dataset.mcDetachSkill`), sharedId);
     assert.equal(turns.length, 1);
-    await click(chip);
+    await click('[data-mc-send]');
+    await present('.is-user span.mc-msg-skill-badge');
+    await wait(`!${q('[data-mc-send]')}.disabled`);
+    assert.equal(turns.length, 2);
+    assert.match(turns.at(-1).prompt, /Shared instructions/);
+    assert.equal(turns.at(-1).names.length, 1);
     await click('[data-mc-open-cards]');
     await click('[data-mc-skill-attach="' + sharedId + '"]');
     await click('[data-mc-skill-close]');
@@ -1078,7 +1090,8 @@ test('技能存储：启停不重打 ZIP，但旧页面及在途修改不可向�
   await store.toggleGlobalEnabled(id, true, previous.revision);
   await assert.rejects(store.commitUpdateGlobal(admin, id, pending), { status: 409 });
   await assert.rejects(store.updateGlobal(admin, id, edit), { status: 409 });
-  const current = await store.getSkill(user, id);
+  await assert.rejects(store.getSkill(user, id), { status: 404 });
+  const current = await store.getSkill(admin, id);
   assert.notEqual(current.revision, previous.revision);
   assert.equal(current.bundleSha256, previous.bundleSha256);
   assert.equal(current.skillMd, previous.skillMd);
@@ -1090,6 +1103,54 @@ test('技能存储：启停不重打 ZIP，但旧页面及在途修改不可向�
   const refreshed = await store.getSkill(admin, id);
   const saved = await store.updateGlobal(admin, id, { ...edit, expectedRevision: refreshed.revision });
   assert.equal(saved.enabled, false);
+});
+
+test('skill HTTP: members can invoke shared ZIP and text but only administrators can read the source', async t => {
+  const calls = [];
+  const { app, request } = await setupSkillHttp(t, {
+    async runTurn({ prompt, attachments }) {
+      calls.push({ prompt, files: attachments.length });
+      return { text: 'ok', media: [] };
+    }
+  });
+  const chat = app.museChat;
+  await chat.saveConfig({ enabled: true });
+  await chat.accounts.importAccounts({ mode: 'batch', batchText: 'fixture | hatch_sess=fixture' });
+  const ids = [];
+  for (const body of [
+    { mode: 'text', title: 'Text', skillMd: 'internal prose' },
+    skillForm({ mode: 'folder', title: 'Pack', filePaths: ['SKILL.md', 'references/notes.txt'] },
+      ['internal instructions', 'reference'])
+  ]) {
+    const { skill } = await skillResponse(request(sharedSkills, { actor: 'admin', method: 'POST', body }), 201);
+    ids.push(skill.id);
+    const url = mySkills + '/' + skill.id;
+    const item = (await skillResponse(request(mySkills))).skills.find(s => s.id === skill.id);
+    const allowed = ['id', 'title', 'slug', 'description', 'category', 'scope', 'enabled', 'hasBundle', 'bundleSize'];
+    assert.deepEqual(item, Object.fromEntries(allowed.map(key => [key, skill[key]])));
+    for (const suffix of ['', '/file?path=SKILL.md', '/download', '/download?format=md']) {
+      await skillResponse(request(url + suffix), 404);
+      assert.equal((await request(url + suffix, { actor: 'admin' })).status, 200);
+    }
+    for (const suffix of ['/download', '/download?format=md']) {
+      assert.equal((await request(url + suffix, { method: 'HEAD' })).status, 404);
+      await skillResponse(request(url + suffix, { headers: { Range: 'bytes=0-8' } }), 404);
+    }
+  }
+  const { thread } = await skillResponse(request('/api/muse-chat/threads', { method: 'POST' }), 201);
+  const url = '/api/muse-chat/threads/' + thread.id;
+  const response = await request(url + '/messages', { method: 'POST', body: { skillIds: ids } });
+  assert.ok(response.ok);
+  const sent = await response.json();
+  assert.doesNotMatch(JSON.stringify(sent), /internal prose|internal instructions|notes\.txt|sha256|fileCount/i);
+  for (let i = 0; i < 100 && !calls.length; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].prompt, /internal prose/);
+  assert.match(calls[0].prompt, /internal instructions/);
+  assert.equal(calls[0].files, 1);
+  const history = await skillResponse(request(url));
+  assert.deepEqual(history.thread.messages[0].skills.map(s => s.id), ids);
+  assert.doesNotMatch(JSON.stringify(history), /internal prose|internal instructions|notes\.txt|sha256|fileCount/i);
 });
 
 test('skill HTTP: deleting a skill after download authorization does not interrupt the selected revision', async t => {
@@ -1433,7 +1494,7 @@ test('Muse skills: cancellation while locating the upload control never hands th
   assert.deepEqual(methods, ['Runtime.evaluate']);
 });
 
-test('Chromium: a stale skill editor cannot replace a newer bundle or migrate local cards under another login', {
+test('Chromium: a stale skill editor cannot replace a newer bundle or create a personal skill under another login', {
   timeout: 45_000, skip: skipSkillsBrowser
 }, async t => {
   const { app, root, users, cookies, base, request } = await setupSkillHttp(t);
@@ -1451,6 +1512,8 @@ test('Chromium: a stale skill editor cannot replace a newer bundle or migrate lo
     const wait = expression => until(() => page.js(`Boolean(${expression})`).catch(() => false), expression);
     const form = q('[data-mc-skill-form]');
     const notice = q('.mc-skill-notice');
+    await page.send('Page.navigate', { url: base + '/' });
+    await wait('location.origin === ' + JSON.stringify(base));
     await page.send('Page.navigate', { url: base + '/#muse-chat' });
     await wait(q('[data-mc-open-cards]'));
     await click('[data-mc-open-cards]');
@@ -1495,16 +1558,13 @@ test('Chromium: a stale skill editor cannot replace a newer bundle or migrate lo
     assert.equal((await museChat.skills.listForUser(users.member))[0].hasBundle, true);
     assert.match(await page.js(`${form}.elements.skillMd.value`), /unsaved/);
 
-    // Change login without navigating this tab. The old tab still holds the original user's local cards.
-    const local = q('[data-mc-cc-form]');
-    await page.js(`
-      ${local}.elements.title.value = 'PrivateCard';
-      ${local}.elements.content.value = 'fixture';
-      ${local}.requestSubmit();
-    `);
+    // Change login without navigating this tab. The old user's unsaved draft must not cross accounts.
+    await click('[data-mc-skill-exit]');
+    await click('[data-mc-skill-tab=text]');
+    await page.js(`${form}.elements.skillMd.value = 'Private draft'`);
     const [name, value] = cookies.other.split('=');
     await page.send('Network.setCookie', { name, value, url: base, httpOnly: true });
-    await click('[data-mc-cc-migrate-all]');
+    await page.js(`${form}.requestSubmit()`);
     await wait(`${notice}.textContent.includes('账号')`);
     assert.ok(results.includes('POST:409'));
     assert.deepEqual((await museChat.skills.listForUser(users.other)).map(s => s.title), ['OtherPrivateSkill']);

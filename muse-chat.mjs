@@ -82,6 +82,7 @@ function deriveTitle(text, files, skills) {
 }
 
 function skillBadge({ id, slug, title, scope, hasBundle, fileCount, scriptCount, referenceCount, bundleSize }) {
+  if (scope === 'global') return { id, slug, title, scope };
   return { id, slug, title, scope, hasBundle, fileCount, scriptCount, referenceCount, bundleSize };
 }
 
@@ -453,7 +454,10 @@ export function createMuseChat(storageRoot, {
     if (!thread || typeof thread !== 'object') return thread;
     return {
       ...thread,
-      accountLabel: sanitizeCreatorAccountLabel(thread.accountLabel, thread.accountId)
+      accountLabel: sanitizeCreatorAccountLabel(thread.accountLabel, thread.accountId),
+      // Older threads stored bundle statistics on shared badges as well.
+      messages: (thread.messages || []).map(msg =>
+        Array.isArray(msg.skills) ? { ...msg, skills: msg.skills.map(skillBadge) } : msg)
     };
   }
 

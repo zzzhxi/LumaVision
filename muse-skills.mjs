@@ -206,7 +206,7 @@ function checkRevision(meta, expected) {
 
 export function assertReadableSkill(user, meta) {
   if ((meta.scope === 'personal' && meta.authorId !== user.id) ||
-      (meta.scope === 'global' && !meta.enabled && user.role !== 'admin')) throw notFound();
+      (meta.scope === 'global' && user.role !== 'admin')) throw notFound();
 }
 
 async function directories(path) {
@@ -363,7 +363,8 @@ export function createMuseSkills(storageRoot, { now = Date.now, isActiveUser = a
     const base = join(scopeFor(user, global).dir, id);
     const meta = await readMeta(base);
     if (!meta || meta === INVALID_META || meta.id !== id) throw notFound();
-    assertReadableSkill(user, meta);
+    // Only turn preparation may consume an enabled shared skill on a member's behalf.
+    if (!(forTurn && global && meta.enabled)) assertReadableSkill(user, meta);
     if (forTurn) check(meta.enabled, '无法调用已停用的技能。');
     return { meta, base, rev: join(base, 'revisions', meta.revId) };
   }
@@ -391,7 +392,12 @@ export function createMuseSkills(storageRoot, { now = Date.now, isActiveUser = a
   async function listForUser(user) {
     const shared = await listGlobal();
     const mine = await list(scopeFor(user, false));
-    return [...shared.filter(meta => meta.enabled || user.role === 'admin'),
+    // Keep only selection metadata and the two fields required for attachment budgeting.
+    const visible = user.role === 'admin' ? shared : shared.filter(item => item.enabled).map(
+      ({ id, title, slug, description, category, scope, enabled, hasBundle, bundleSize }) =>
+        ({ id, title, slug, description, category, scope, enabled, hasBundle, bundleSize })
+    );
+    return [...visible,
       ...mine.filter(meta => meta.authorId === user.id).map(versioned)];
   }
 

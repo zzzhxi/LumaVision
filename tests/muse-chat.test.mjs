@@ -2221,7 +2221,10 @@ test('P0-01 CDP cookies preserve <1h expiry & session semantics, P0-02 masks ema
     version: 1,
     createdAt: Date.now(),
     updatedAt: Date.now(),
-    messages: []
+    messages: [{ role: 'user', skills: [{
+      id: `mskg-${randomUUID()}`, scope: 'global', slug: 'shared', title: 'Shared',
+      fileCount: 5, hasBundle: true, bundleSize: 200
+    }] }]
   }));
 
   const listRes = await env.http('/api/muse-chat/threads', { actor: 'member' });
@@ -2230,6 +2233,8 @@ test('P0-01 CDP cookies preserve <1h expiry & session semantics, P0-02 masks ema
   const detailRes = await env.http(`/api/muse-chat/threads/${legacyTid}`, { actor: 'member' });
   assert.equal(detailRes.status, 200);
   assert.doesNotMatch(detailRes.body.thread.accountLabel || '', /legacy_leak@gmail\.com/);
+  const [badge] = detailRes.body.thread.messages[0].skills;
+  assert.deepEqual(badge, { id: badge.id, title: 'Shared', slug: 'shared', scope: 'global' });
 
   const newThread = (await env.http('/api/muse-chat/threads', { actor: 'member', method: 'POST', body: { title: '匿名测试' } })).body.thread;
   await env.http(`/api/muse-chat/threads/${newThread.id}/messages`, { actor: 'member', method: 'POST', body: { text: 'hi' } });
@@ -2419,7 +2424,7 @@ test('P0-04, P1-04, P1-06: real Chromium DOM checks for approval safety, fetch a
   });
 });
 
-test('P0-03, P1-07, P1-08, P2-01: browser UI isolation across accounts, single-turn card, handoff race & slash menu keyboard', {
+test('P0-03, P1-07, P1-08, P2-01: browser UI isolation across accounts, single-turn skill, handoff race & slash menu keyboard', {
   timeout: 25_000,
   skip: skipBrowser
 }, async t => {
@@ -2443,17 +2448,19 @@ test('P0-03, P1-07, P1-08, P2-01: browser UI isolation across accounts, single-t
     await page.send('Page.navigate', { url: `${env.base()}/#muse-chat/${tA.id}` });
     await until(() => page.js('Boolean(document.querySelector("[data-mc-open-cards]"))').catch(() => false), 'UI did not mount');
 
-    // P0-03 & P1-07: User A creates private card and attaches it for 1 turn only
+    // P0-03 & P1-07: User A creates a private text skill for one turn only.
     await page.js('document.querySelector("[data-mc-open-cards]").click()');
-    await until(() => page.js('Boolean(document.querySelector("[data-mc-cc-form]"))'), 'card modal did not open');
-    await page.js('{ const f = document.querySelector("[data-mc-cc-form]"); f.elements.title.value = "Member Secret Card"; f.elements.content.value = "Secret lore XYZ"; f.requestSubmit(); }');
-    await until(() => page.js('document.body.innerText.includes("Member Secret Card")'), 'new card did not render');
-    await page.js('Array.from(document.querySelectorAll("[data-mc-cc-attach]")).at(-1).click(); document.querySelector("[data-mc-sub-close]").click();');
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-skill-form]"))'), 'skills missing');
+    assert.equal(await page.js('Boolean(document.querySelector("[data-mc-cc-form],[data-mc-cc-attach]"))'), false);
+    await page.js('document.querySelector("[data-mc-skill-tab=text]").click()');
+    await page.js('{ const f = document.querySelector("[data-mc-skill-form]"); f.elements.title.value = "Member Secret Skill"; f.elements.skillMd.value = "Secret lore XYZ"; f.requestSubmit(); }');
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-skill-attach]"))'), 'new skill did not render');
+    await page.js('document.querySelector("[data-mc-skill-attach]").click(); document.querySelector("[data-mc-sub-close]").click();');
 
-    // Turn 1 includes card prefix; Turn 2 must NOT reuse attached card
+    // Turn 2 must NOT reuse a single-turn skill.
     await page.js('{ const ta = document.querySelector("[data-mc-input]"); ta.value = "Turn one"; ta.dispatchEvent(new Event("input", { bubbles: true })); document.querySelector("[data-mc-send]").click(); }');
     await until(() => page.js('document.querySelector(".mc-messages")?.innerText.includes("Turn one") && !document.querySelector("[data-mc-send]").disabled'), 'turn 1 failed');
-    assert.match(seenPrompts.at(-1), /\[创作记忆卡\][\s\S]*Secret lore XYZ[\s\S]*Turn one/);
+    assert.match(seenPrompts.at(-1), /Secret lore XYZ[\s\S]*Turn one/);
 
     await page.js('{ const ta = document.querySelector("[data-mc-input]"); ta.value = "Turn two"; ta.dispatchEvent(new Event("input", { bubbles: true })); document.querySelector("[data-mc-send]").click(); }');
     await until(() => page.js('document.querySelector(".mc-messages")?.innerText.includes("Turn two") && !document.querySelector("[data-mc-send]").disabled'), 'turn 2 failed');
@@ -2497,7 +2504,7 @@ test('P0-03, P1-07, P1-08, P2-01: browser UI isolation across accounts, single-t
     await page.js('document.querySelector(".mc-quick-pill[data-mc-quick-id]").click()');
     assert.equal(await page.js('document.querySelector("[data-mc-slash-menu]").hidden'), true);
 
-    // P0-03: Switch cookie in same browser to User B ('other') via about:blank reset and verify Member Secret Card is invisible
+    // P0-03: Switch cookie in same browser to User B ('other') via about:blank reset and verify Member Secret Skill is invisible
     await page.send('Page.navigate', { url: 'about:blank' });
     await until(() => page.js('location.href === "about:blank"').catch(() => false), 'about:blank transition failed');
     const otherCookieVal = env.cookies.other.slice(env.cookies.other.indexOf('=') + 1);
@@ -2506,8 +2513,8 @@ test('P0-03, P1-07, P1-08, P2-01: browser UI isolation across accounts, single-t
     await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
     await until(() => page.js('Boolean(document.querySelector("[data-mc-open-cards]"))').catch(() => false), 'User B UI did not load');
     await page.js('document.querySelector("[data-mc-open-cards]").click()');
-    await until(() => page.js('Boolean(document.querySelector("[data-mc-cc-form]"))'), 'User B card modal did not open');
-    const seesSecret = await page.js('document.body.innerText.includes("Member Secret Card")');
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-skill-form]"))'), 'User B skill modal did not open');
+    const seesSecret = await page.js('document.body.innerText.includes("Member Secret Skill")');
     assert.equal(seesSecret, false);
   });
 });
@@ -2678,7 +2685,7 @@ test('recheck P0-04, P1-05, P1-06: Chromium DOM prose vs tool identity, bare All
   });
 });
 
-test('recheck P0-03, P1-07, P1-08, NEW-01, NEW-02: UI storage failures, exclusive legacy claim, first-send 429, in-thread handoff edit & admin query race', {
+test('recheck P0-03, P1-07, P1-08, NEW-01, NEW-02: quick prompt storage failures, first-send 429, in-thread handoff edit & admin query race', {
   timeout: 30_000,
   skip: skipBrowser
 }, async t => {
@@ -2688,40 +2695,30 @@ test('recheck P0-03, P1-07, P1-08, NEW-01, NEW-02: UI storage failures, exclusiv
 
   // Member Chromium tests: NEW-02, P0-03, P1-07, P1-08
   await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
-    // Seed unscoped legacy card BEFORE mounting #muse-chat
-    await page.send('Page.navigate', { url: `${env.base()}/` });
-    await page.js(`localStorage.setItem('luma:muse-chat:context-cards', JSON.stringify([{ id: 'cc-old', slug: 'old', category: 'custom', title: 'LegacySharedCard', content: 'Legacy secret' }]))`);
+    await env.app.museChat.skills.createPersonal(env.users.member, { skillMd: '# PrivateSkill' });
     await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
-    await until(() => page.js('Boolean(document.querySelector("[data-mc-open-cards]"))').catch(() => false), 'UI did not mount');
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-open-quick]"))').catch(() => false), 'UI did not mount');
 
-    // NEW-02 + P0-03 retry on localStorage QuotaExceededError
-    await page.js('document.querySelector("[data-mc-open-cards]").click()');
-    await until(() => page.js('Boolean(document.querySelector("[data-mc-cc-form]"))'), 'card modal missing');
+    // NEW-02: a failed browser write must leave the quick template available for retry.
     await page.js(`(() => {
-      window.__origSetItem = Storage.prototype.setItem;
-      Storage.prototype.setItem = function() { throw new DOMException('full', 'QuotaExceededError'); };
-      const f = document.querySelector('[data-mc-cc-form]');
-      f.elements.title.value = 'RetryCard';
-      f.elements.content.value = 'RetryContent';
-      f.requestSubmit();
+      document.querySelector('[data-mc-open-quick]').click();
+      const form = document.querySelector('[data-mc-qp-form]');
+      form.elements.label.value = 'MyShortcut';
+      form.elements.content.value = 'Private template';
+      const save = Storage.prototype.setItem;
+      Storage.prototype.setItem = () => { throw new DOMException('full', 'QuotaExceededError'); };
+      try { form.requestSubmit(); } finally { Storage.prototype.setItem = save; }
     })()`);
-    await delay(50);
-    assert.equal(await page.js('document.body.innerText.includes("RetryCard")'), false);
-    assert.equal(await page.js('document.querySelector("[data-mc-cc-form]").elements.title.value'), 'RetryCard');
+    assert.equal(await page.js('document.querySelector("[data-mc-qp-form]").elements.label.value'), 'MyShortcut');
+    await page.js('document.querySelector("[data-mc-qp-form]").requestSubmit()');
+    assert.equal(await page.js('document.querySelector("[data-mc-quick-strip]").innerText.includes("MyShortcut")'), true);
+    await page.js('document.querySelector("[data-mc-sub-close]").click()');
+    await page.js('document.querySelector("[data-mc-open-cards]").click()');
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-skill-attach]"))'), 'skill missing');
 
-    // Failing legacy import must leave legacy box available for retry
-    await page.js('document.querySelector("[data-mc-legacy-import]").click()');
-    assert.equal(await page.js('Boolean(document.querySelector("[data-mc-legacy-box]"))'), true);
-
-    // Restore storage, retry submit + legacy import -> succeeds & wipes legacy key
-    await page.js('Storage.prototype.setItem = window.__origSetItem; document.querySelector("[data-mc-cc-form]").requestSubmit(); document.querySelector("[data-mc-legacy-import]").click();');
-    await until(() => page.js('document.body.innerText.includes("RetryCard") && document.body.innerText.includes("LegacySharedCard") && !document.querySelector("[data-mc-legacy-box]")'),
-      'retry persistence failed');
-    assert.equal(await page.js('localStorage.getItem("luma:muse-chat:context-cards")'), null);
-
-    // P1-07: Attach card with no active thread -> first POST /messages returns 429 -> card stays attached!
+    // P1-07: the first POST /messages returns 429; the skill stays attached.
     await page.js(`(() => {
-      Array.from(document.querySelectorAll('[data-mc-cc-attach]')).at(-1).click();
+      Array.from(document.querySelectorAll('[data-mc-skill-attach]')).at(-1).click();
       document.querySelector('[data-mc-sub-close]').click();
       window.__origFetch = window.fetch;
       window.fetch = async (url, opts) => {
@@ -2760,7 +2757,7 @@ test('recheck P0-03, P1-07, P1-08, NEW-01, NEW-02: UI storage failures, exclusiv
     assert.equal(await page.js('location.hash'), aHash);
     assert.equal(await page.js('document.querySelector("[data-mc-input]").value'), 'Edited in A');
 
-    // P0-03: Switch to User B ('other') -> cannot see or import LegacySharedCard
+    // P0-03: Switch to User B; private skills and quick templates stay isolated.
     await page.send('Page.navigate', { url: 'about:blank' });
     await until(() => page.js('location.href === "about:blank"').catch(() => false), 'about:blank failed');
     const otherCookieVal = env.cookies.other.slice(env.cookies.other.indexOf('=') + 1);
@@ -2769,8 +2766,9 @@ test('recheck P0-03, P1-07, P1-08, NEW-01, NEW-02: UI storage failures, exclusiv
     await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
     await until(() => page.js('Boolean(document.querySelector("[data-mc-open-cards]"))').catch(() => false), 'User B failed to mount');
     await page.js('document.querySelector("[data-mc-open-cards]").click()');
-    await until(() => page.js('Boolean(document.querySelector("[data-mc-cc-form]"))'), 'User B modal failed');
-    assert.equal(await page.js('document.body.innerText.includes("LegacySharedCard") || Boolean(document.querySelector("[data-mc-legacy-box]"))'), false);
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-skill-form]"))'), 'User B modal failed');
+    await until(() => page.js('document.querySelector("[data-mc-skills-section]").innerText.includes("暂无技能")'), 'skills did not load');
+    assert.doesNotMatch(await page.js('document.body.innerText'), /PrivateSkill|MyShortcut/);
   });
 
   // NEW-01: Admin stale out-of-order user quota lookup must never hijack Save target
@@ -2883,7 +2881,7 @@ test('review-3 P0-04, P1-05, P1-06: inline code tag in prose, non-standard rejec
   });
 });
 
-test('review-3 P0-03, P1-08, NEW-01: failed legacy removeItem locks User B out & supports retry, file/card attachment cancels handoff hijack & admin user quota resets stale fields', {
+test('review-3 P1-08, NEW-01: file/skill attachment cancels handoff hijack & admin user quota resets stale fields', {
   timeout: 30_000,
   skip: skipBrowser
 }, async t => {
@@ -2892,49 +2890,11 @@ test('review-3 P0-03, P1-08, NEW-01: failed legacy removeItem locks User B out &
   await env.app.museChat.accounts.importAccounts({ mode: 'batch', batchText: 'UI4 | hatch_sess=ui4-sess' });
 
   await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
-    await page.send('Page.navigate', { url: `${env.base()}/` });
-    await page.js(`localStorage.setItem('luma:muse-chat:context-cards', JSON.stringify([{ id: 'cc-r3', slug: 'r3', category: 'custom', title: 'R3SharedCard', content: 'R3 secret' }]))`);
+    await env.app.museChat.skills.createPersonal(env.users.member, { skillMd: '# ReviewSkill' });
     await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
     await until(() => page.js('Boolean(document.querySelector("[data-mc-open-cards]"))').catch(() => false), 'UI did not mount');
-
-    // P0-03: removeItem throws on User A's import -> User A sees retry box, User B is locked out!
     await page.js('document.querySelector("[data-mc-open-cards]").click()');
-    await until(() => page.js('Boolean(document.querySelector("[data-mc-legacy-import]"))'), 'legacy box missing');
-    await page.js(`(() => {
-      window.__origRemoveItem = Storage.prototype.removeItem;
-      Storage.prototype.removeItem = function(k) {
-        if (String(k).startsWith('luma:muse-chat:')) throw new DOMException('blocked', 'SecurityError');
-        return window.__origRemoveItem.call(this, k);
-      };
-      document.querySelector('[data-mc-legacy-import]').click();
-    })()`);
-    await until(() => page.js('document.body.innerText.includes("R3SharedCard") && Boolean(document.querySelector("[data-mc-legacy-clear]"))'), 'retry cleanup banner missing');
-
-    // User B logs in -> must NOT see legacy box or R3SharedCard!
-    await page.send('Page.navigate', { url: 'about:blank' });
-    await until(() => page.js('location.href === "about:blank"').catch(() => false), 'about:blank failed');
-    const bVal = env.cookies.other.slice(env.cookies.other.indexOf('=') + 1);
-    const bName = env.cookies.other.slice(0, env.cookies.other.indexOf('='));
-    await page.send('Network.setCookie', { name: bName, value: bVal, url: env.base(), httpOnly: true });
-    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
-    await until(() => page.js('Boolean(document.querySelector("[data-mc-open-cards]"))').catch(() => false), 'User B mount failed');
-    await page.js('document.querySelector("[data-mc-open-cards]").click()');
-    await until(() => page.js('Boolean(document.querySelector("[data-mc-cc-form]"))'), 'User B modal failed');
-    assert.equal(await page.js('document.body.innerText.includes("R3SharedCard") || Boolean(document.querySelector("[data-mc-legacy-box]"))'), false);
-
-    // Back to User A -> restore removeItem & complete retry cleanup -> key wiped & banner gone
-    await page.send('Page.navigate', { url: 'about:blank' });
-    await until(() => page.js('location.href === "about:blank"').catch(() => false), 'about:blank failed');
-    const aVal = env.cookies.member.slice(env.cookies.member.indexOf('=') + 1);
-    await page.send('Network.setCookie', { name: bName, value: aVal, url: env.base(), httpOnly: true });
-    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
-    await until(() => page.js('Boolean(document.querySelector("[data-mc-open-cards]"))').catch(() => false), 'User A remount failed');
-    await page.js('document.querySelector("[data-mc-open-cards]").click()');
-    await until(() => page.js('Boolean(document.querySelector("[data-mc-legacy-clear]"))'), 'User A retry banner missing');
-    await page.js('document.querySelector("[data-mc-legacy-clear]").click()');
-    await until(() => page.js('!document.querySelector("[data-mc-legacy-box]")'), 'retry cleanup did not dismiss box');
-    assert.equal(await page.js('localStorage.getItem("luma:muse-chat:context-cards")'), null);
-
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-skill-attach]"))'), 'skill missing');
     // P1-08: Send turn to enable handoff, then attach pending file during delayed handoff -> stay on Thread A with file!
     await page.js(`(() => {
       document.querySelector('[data-mc-sub-close]').click();
@@ -2969,7 +2929,7 @@ test('review-3 P0-03, P1-08, NEW-01: failed legacy removeItem locks User B out &
     assert.equal(await page.js('location.hash'), threadAHash);
     assert.equal(await page.js('document.querySelectorAll(".mc-pending-files .mc-pending-item").length'), 1);
 
-    // P1-08 second scenario: attach context card during delayed handoff -> stay on Thread A!
+    // P1-08 second scenario: attach a skill during delayed handoff -> stay on Thread A!
     await page.js(`(() => {
       window.fetch = async (url, opts) => {
         if (String(url).endsWith('/api/muse-chat/threads') && opts?.method === 'POST') {
@@ -2979,12 +2939,12 @@ test('review-3 P0-03, P1-08, NEW-01: failed legacy removeItem locks User B out &
       };
       document.querySelector('[data-mc-handoff]').click();
     })()`);
-    await until(() => page.js('typeof window.__relHandoffCard === "function"'), 'card handoff did not start');
+    await until(() => page.js('typeof window.__relHandoffCard === "function"'), 'skill handoff did not start');
     await page.js(`(() => {
       document.querySelector('[data-mc-open-cards]').click();
     })()`);
-    await until(() => page.js('Boolean(document.querySelector("[data-mc-cc-attach]"))'), 'card attach missing');
-    await page.js('document.querySelector("[data-mc-cc-attach]").click(); document.querySelector("[data-mc-sub-close]").click();');
+    await until(() => page.js('Boolean(document.querySelector("[data-mc-skill-attach]"))'), 'card attach missing');
+    await page.js('document.querySelector("[data-mc-skill-attach]").click(); document.querySelector("[data-mc-sub-close]").click();');
     await page.js('window.fetch = window.__origFetch; window.__relHandoffCard();');
     await delay(120);
     assert.equal(await page.js('location.hash'), threadAHash);
@@ -3180,7 +3140,7 @@ test('review-4 P0-04, P1-05 & P1-06: root tool attrs vs prose examples, approve-
   });
 });
 
-test('review-4 P1-03, P1-08 & NEW-03: busy import 409 during checkQuota, deleting attached vs unattached card during handoff & admin reset/save serialization', {
+test('review-4 P1-03, P1-08 & NEW-03: busy import 409 during checkQuota, deleting attached vs unattached skill during handoff & admin reset/save serialization', {
   timeout: 35_000,
   skip: skipBrowser
 }, async t => {
@@ -3217,7 +3177,10 @@ test('review-4 P1-03, P1-08 & NEW-03: busy import 409 during checkQuota, deletin
   const checkDone = await checkPromise;
   assert.equal(checkDone.ok, true);
 
-  // P1-08: Deleting unattached card allows handoff; deleting attached card cancels handoff cleanly
+  // P1-08: Deleting an unattached skill allows handoff; deleting an attached one cancels it.
+  for (const title of ['One', 'Two', 'Three']) {
+    await env.app.museChat.skills.createPersonal(env.users.member, { title, skillMd: 'Handoff' });
+  }
   await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
     await page.send('Page.navigate', { url: `${env.base()}/#muse-chat` });
     await until(() => page.js('Boolean(document.querySelector("[data-mc-input]"))').catch(() => false), 'UI did not mount');
@@ -3233,10 +3196,11 @@ test('review-4 P1-03, P1-08 & NEW-03: busy import 409 during checkQuota, deletin
 
     // Attach 2 cards, leave 3rd unattached; delete unattached 3rd during delayed handoff -> handoff STILL completes!
     await page.js('document.querySelector("[data-mc-open-cards]").click()');
-    await until(() => page.js('document.querySelectorAll("[data-mc-cc-attach]").length >= 3'), 'default cards missing');
+    await until(() => page.js('document.querySelectorAll("[data-mc-skill-attach]").length >= 3'), 'fixture skills missing');
+    await page.js('document.querySelectorAll("[data-mc-skill-attach]")[0].click()');
+    await page.js('document.querySelectorAll("[data-mc-skill-attach]")[1].click()');
+    assert.equal(await page.js('document.querySelectorAll("[data-mc-detach-skill]").length'), 2);
     await page.js(`(() => {
-      document.querySelectorAll('[data-mc-cc-attach]')[0].click();
-      document.querySelectorAll('[data-mc-cc-attach]')[1].click();
       document.querySelector('[data-mc-sub-close]').click();
       window.__origFetch = window.fetch;
       window.fetch = async (url, opts) => {
@@ -3249,18 +3213,23 @@ test('review-4 P1-03, P1-08 & NEW-03: busy import 409 during checkQuota, deletin
     })()`);
     await until(() => page.js('typeof window.__relH1 === "function"'), 'first handoff did not start');
     await page.js('document.querySelector("[data-mc-open-cards]").click()');
-    await until(() => page.js('document.querySelectorAll("[data-mc-cc-del]").length >= 3'), 'card del buttons missing');
-    await page.js('document.querySelectorAll("[data-mc-cc-del]")[2].click(); document.querySelector("[data-mc-sub-close]").click(); window.fetch = window.__origFetch; window.__relH1();');
-    await until(() => page.js(`location.hash !== ${JSON.stringify(threadAHash)} && location.hash.startsWith("#muse-chat/mchat-")`), 'deleting unattached card should NOT cancel handoff');
+    await until(() => page.js('document.querySelectorAll("[data-mc-skill-attach]").length === 3'), 'skills missing');
+    const removed1 = await page.js('document.querySelectorAll("[data-mc-skill-attach]")[2].dataset.mcSkillAttach');
+    await env.app.museChat.skills.deletePersonal(env.users.member, removed1);
+    await page.js('document.querySelector("[data-mc-skill-refresh]").click()');
+    await until(() => page.js('document.querySelectorAll("[data-mc-skill-attach]").length === 2'), 'skill delete not reflected');
+    await page.js('document.querySelector("[data-mc-sub-close]").click(); window.fetch = window.__origFetch; window.__relH1();');
+    await until(() => page.js(`location.hash !== ${JSON.stringify(threadAHash)} && location.hash.startsWith("#muse-chat/mchat-")`), 'deleting unattached skill should NOT cancel handoff');
 
-    // Return to Thread A, attach 2 cards again, delete 1 attached card during delayed handoff -> stay on Thread A with 1 card & draft intact!
+    // Return to Thread A, attach 2 skills again, delete 1 attached skill during delayed handoff -> stay on Thread A with 1 skill & draft intact!
     await page.send('Page.navigate', { url: `${env.base()}/${threadAHash}` });
     await until(() => page.js('Boolean(document.querySelector("[data-mc-handoff]"))').catch(() => false), 'Thread A return failed');
     await page.js('document.querySelector("[data-mc-open-cards]").click()');
-    await until(() => page.js('document.querySelectorAll("[data-mc-cc-attach]").length >= 2'), 'Thread A cards missing');
+    await until(() => page.js('document.querySelectorAll("[data-mc-skill-attach]").length >= 2'), 'Thread A cards missing');
+    await page.js('document.querySelectorAll("[data-mc-skill-attach]")[0].click()');
+    await page.js('document.querySelectorAll("[data-mc-skill-attach]")[1].click()');
+    assert.equal(await page.js('document.querySelectorAll("[data-mc-detach-skill]").length'), 2);
     await page.js(`(() => {
-      document.querySelectorAll('[data-mc-cc-attach]')[0].click();
-      document.querySelectorAll('[data-mc-cc-attach]')[1].click();
       document.querySelector('[data-mc-sub-close]').click();
       const ta = document.querySelector('[data-mc-input]');
       ta.value = 'Draft on A';
@@ -3276,8 +3245,12 @@ test('review-4 P1-03, P1-08 & NEW-03: busy import 409 during checkQuota, deletin
     })()`);
     await until(() => page.js('typeof window.__relH2 === "function"'), 'second handoff did not start');
     await page.js('document.querySelector("[data-mc-open-cards]").click()');
-    await until(() => page.js('document.querySelectorAll("[data-mc-cc-del]").length >= 2'), 'del missing');
-    await page.js('document.querySelectorAll("[data-mc-cc-del]")[0].click(); document.querySelector("[data-mc-sub-close]").click(); window.fetch = window.__origFetch; window.__relH2();');
+    await until(() => page.js('document.querySelectorAll("[data-mc-skill-attach]").length === 2'), 'skills missing');
+    const removed2 = await page.js('document.querySelectorAll("[data-mc-skill-attach]")[0].dataset.mcSkillAttach');
+    await env.app.museChat.skills.deletePersonal(env.users.member, removed2);
+    await page.js('document.querySelector("[data-mc-skill-refresh]").click()');
+    await until(() => page.js('document.querySelectorAll("[data-mc-skill-attach]").length === 1'), 'skill delete not reflected');
+    await page.js('document.querySelector("[data-mc-sub-close]").click(); window.fetch = window.__origFetch; window.__relH2();');
     await delay(120);
     assert.equal(await page.js('location.hash'), threadAHash);
     assert.equal(await page.js('document.querySelector("[data-mc-input]").value'), 'Draft on A');

@@ -242,7 +242,7 @@
   .mc-sidebar,.mc-quota-bar>span{transition:none}
 }
 
-/* P1: Sidebar search, header tools, message search, incremental cards, quick pills, slash menu, context cards & user lookup */
+/* P1: Sidebar search, header tools, message search, incremental cards, quick pills, slash menu, skills & user lookup */
 .mc-thread-search{position:relative;display:flex;align-items:center}
 .mc-thread-search input{width:100%;border:1px solid #dce0ec;border-radius:9px;padding:8px 28px 8px 10px;font-size:12px;background:#fff;color:#1e2636}
 .mc-thread-search input:focus-visible{outline:2px solid var(--blue,#424fa4);outline-offset:1px}
@@ -296,7 +296,7 @@
 .mc-cards-dialog :is(section,[data-mc-skill-source]){display:flex;flex-direction:column;gap:10px;min-width:0}
 .mc-cards-dialog [hidden]{display:none}
 .mc-cards-dialog .field,.mc-cards-dialog :is(input,select,textarea){min-width:0;max-width:100%}
-.mc-cards-dialog :is([data-mc-compat-cards],[data-mc-skill-preview]){border-top:1px solid #e6e9f2;padding-top:14px}
+.mc-cards-dialog [data-mc-skill-preview]{border-top:1px solid #e6e9f2;padding-top:14px}
 .mc-cards-dialog [data-mc-skill-refresh]{align-self:flex-end}
 .mc-skill-header{position:sticky;top:0;z-index:2;display:flex;align-items:center;justify-content:space-between;gap:12px;background:#fff;padding:14px 0 10px;border-bottom:1px solid #e6e9f2}
 .mc-skill-header h2{font-size:19px}
@@ -318,7 +318,7 @@
 .mc-scope-tag.is-global,.mc-msg-skill-badge{background:#e7edff;color:#324aa3}
 .mc-scope-tag.is-personal{background:#e6f4ec;color:#226543}
 .mc-msg-skill-badge{max-width:100%;overflow-wrap:anywhere}
-.mc-msg-skill-badge:hover{text-decoration:underline}
+button.mc-msg-skill-badge:hover{text-decoration:underline}
 .mc-msg-skills:not(:last-child){margin-bottom:6px}
 .mc-skill-preview{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:12px;font-size:12px}
 .mc-skill-tree,.mc-skill-preview pre{padding:10px;border-radius:10px;background:#f5f7fb;max-height:320px;overflow:auto;overscroll-behavior:contain}

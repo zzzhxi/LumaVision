@@ -40,10 +40,7 @@ const RUN_LABELS = { running: '运行中', completed: '已完成', failed: '失�
 const RUN_DATE = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' });
 
 const LS_QUICK_PROMPTS = 'luma:muse-chat:quick-prompts';
-const LS_CONTEXT_CARDS = 'luma:muse-chat:context-cards';
 const LS_NOTIFY_ENABLED = 'luma:muse-chat:notify';
-const LS_LEGACY_HANDLED = 'luma:muse-chat:legacy-handled';
-const LS_LEGACY_CLAIM = 'luma:muse-chat:legacy-claim';
 
 function userStorageKey(base, uid) {
   return uid ? `${base}:${uid}` : null;
@@ -54,12 +51,6 @@ const DEFAULT_QUICK_PROMPTS = [
   { id: 'qp-video10', slug: 'video10', label: '转 10 秒运镜视频', content: '请基于当前内容生成一段 10 秒视频，慢速稳定推进镜头，动作自然连贯：' },
   { id: 'qp-prompt', slug: 'prompt', label: '拆解提示词', content: '请把刚才的画面拆解为可直接复用的中英文提示词（含主体、构图、光线、镜头与风格关键词）。' },
   { id: 'qp-scene', slug: 'scene', label: '保留主体换场景', content: '请保持原主体特征和外观一致性不变，将背景环境替换为：' }
-];
-
-const DEFAULT_CONTEXT_CARDS = [
-  { id: 'cc-style', slug: 'style', category: 'style', title: '视觉风格偏好', content: '画面追求电影级自然光影与克制的高级感，避免过度锐化与塑料感皮肤，构图留白得当。' },
-  { id: 'cc-character', slug: 'character', category: 'character', title: '固定角色设定', content: '主角特征：黑发齐肩、深棕色眼睛、穿米白色风衣；所有镜头需保持面部特征与服饰一致。' },
-  { id: 'cc-project', slug: 'project', category: 'project', title: '项目交付规范', content: '输出用于品牌视觉提案，请先给可执行画面方案与关键分镜，最后附带可直接生图/生视频的提示词。' }
 ];
 
 function readLocalList(key, fallback) {
@@ -105,43 +96,11 @@ function writeLocalFlag(key, value) {
   }
 }
 
-function slugifyCardName(name) {
+function slugifyPromptName(name) {
   const cleaned = String(name || '').trim().toLowerCase()
     .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-')
     .replace(/^-+|-+$/g, '');
   return cleaned.slice(0, 28) || 'card';
-}
-
-function parseSkillMarkdownLite(raw, fallbackTitle = '未命名记忆卡') {
-  const text = String(raw || '').replace(/^\uFEFF/, '').trim();
-  if (!text) throw new Error('记忆卡内容为空。');
-  let fm = {};
-  let body = text;
-  const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text);
-  if (m) {
-    body = m[2].trim();
-    for (const line of m[1].split(/\r?\n/)) {
-      const kv = /^\s*([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(line);
-      if (!kv) continue;
-      let val = kv[2].trim();
-      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-        val = val.slice(1, -1);
-      }
-      fm[kv[1].toLowerCase()] = val;
-    }
-  }
-  const title = (fm.name || body.match(/^#\s+(.+)$/m)?.[1] || fallbackTitle).trim().slice(0, 48);
-  const category = Object.keys(CATEGORY_LABELS).includes((fm.category || '').toLowerCase())
-    ? fm.category.toLowerCase() : 'custom';
-  const slug = slugifyCardName(fm.slug || title);
-  const content = body.slice(0, 4000);
-  if (!content) throw new Error('记忆卡正文不能为空。');
-  return { title, slug, category, content };
-}
-
-function serializeSkillMarkdownLite(card) {
-  const escYaml = s => String(s || '').replace(/\r?\n/g, ' ').replace(/"/g, '\\"');
-  return `---\nname: "${escYaml(card.title)}"\nslug: "${escYaml(card.slug)}"\ncategory: "${escYaml(card.category)}"\n---\n\n${String(card.content || '').trim()}\n`;
 }
 
 function buildHandoffText(thread) {
@@ -437,8 +396,6 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   let activeStorageUid = null;
   let draftVersion = 0;
   let quickPrompts = DEFAULT_QUICK_PROMPTS.map(item => ({ ...item }));
-  let contextCards = DEFAULT_CONTEXT_CARDS.map(item => ({ ...item }));
-  const attachedCardIds = new Set();
   const attachedSkillIds = new Set();
   let serverSkills = [];
   let serverSkillsLoaded = false;
@@ -448,7 +405,6 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   let notifyEnabled = false;
 
   function resetPersonalRuntimeState() {
-    attachedCardIds.clear();
     attachedSkillIds.clear();
     serverSkills = [];
     serverSkillsLoaded = false;
@@ -471,176 +427,9 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     resetPersonalRuntimeState();
     activeStorageUid = nextUid;
     quickPrompts = readLocalList(userStorageKey(LS_QUICK_PROMPTS, nextUid), DEFAULT_QUICK_PROMPTS);
-    contextCards = readLocalList(userStorageKey(LS_CONTEXT_CARDS, nextUid), DEFAULT_CONTEXT_CARDS);
     notifyEnabled = readLocalFlag(userStorageKey(LS_NOTIFY_ENABLED, nextUid), false);
   }
 
-  function readLegacyClaim() {
-    try {
-      const raw = localStorage.getItem(LS_LEGACY_CLAIM);
-      if (!raw) return null;
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === 'object' && typeof parsed.uid === 'string' && parsed.uid ? parsed : null;
-    } catch {
-      return { uid: '__corrupt__', state: 'locked' };
-    }
-  }
-
-  function writeLegacyClaim(state) {
-    if (!activeStorageUid) return false;
-    try {
-      const payload = JSON.stringify({ uid: activeStorageUid, state, updatedAt: Date.now() });
-      localStorage.setItem(LS_LEGACY_CLAIM, payload);
-      return localStorage.getItem(LS_LEGACY_CLAIM) === payload;
-    } catch {
-      return false;
-    }
-  }
-
-  function hasRemainingLegacySharedKeys() {
-    for (const k of [LS_QUICK_PROMPTS, LS_CONTEXT_CARDS, LS_NOTIFY_ENABLED]) {
-      try {
-        if (localStorage.getItem(k) !== null) return true;
-      } catch {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function getLegacyLocalSnapshot() {
-    if (!activeStorageUid) return null;
-    const claim = readLegacyClaim();
-    if (claim && claim.uid !== activeStorageUid) return null;
-    if (claim && claim.uid === activeStorageUid && claim.state === 'cleanup_pending' && hasRemainingLegacySharedKeys()) {
-      return { qpList: [], ccList: [], cleanupPending: true };
-    }
-    if (readLocalFlag(userStorageKey(LS_LEGACY_HANDLED, activeStorageUid), false)) return null;
-    try {
-      const rawQp = localStorage.getItem(LS_QUICK_PROMPTS);
-      const rawCc = localStorage.getItem(LS_CONTEXT_CARDS);
-      const legacyQp = rawQp ? JSON.parse(rawQp) : null;
-      const legacyCc = rawCc ? JSON.parse(rawCc) : null;
-      const qpList = Array.isArray(legacyQp) ? legacyQp.filter(x => x && typeof x === 'object') : [];
-      const ccList = Array.isArray(legacyCc) ? legacyCc.filter(x => x && typeof x === 'object') : [];
-      if (!qpList.length && !ccList.length) return null;
-      return { qpList, ccList, cleanupPending: false };
-    } catch {
-      return null;
-    }
-  }
-
-  function clearLegacySharedKeys() {
-    const keys = [LS_QUICK_PROMPTS, LS_CONTEXT_CARDS, LS_NOTIFY_ENABLED];
-    let allCleared = true;
-    for (const k of keys) {
-      try {
-        localStorage.removeItem(k);
-        if (localStorage.getItem(k) !== null) allCleared = false;
-      } catch {
-        allCleared = false;
-      }
-    }
-    return allCleared;
-  }
-
-  function renderLegacyNoticeHtml() {
-    const snap = getLegacyLocalSnapshot();
-    if (!snap) return '';
-    if (snap.cleanupPending) {
-      return `<div class="mc-admin-section" data-mc-legacy-box>
-        <p class="generation-help">旧版共享缓存尚未彻底清除（其他账号已被锁定无法读取）。请当前账号重试清除。</p>
-        <div class="access-actions">
-          <button type="button" class="button soft" data-mc-legacy-clear>重试清除旧版共享缓存</button>
-        </div>
-      </div>`;
-    }
-    return `<div class="mc-admin-section" data-mc-legacy-box>
-      <p class="generation-help">检测到浏览器内存在旧版未按账号隔离的本地数据。仅当确认其归属于当前账号时再导入；导入成功或清除后，其他账号将无法再读取。</p>
-      <div class="access-actions">
-        <button type="button" class="button soft" data-mc-legacy-import>导入旧版数据到当前账号</button>
-        <button type="button" class="button soft" data-mc-legacy-clear>清除旧版共享缓存</button>
-        <button type="button" class="button soft" data-mc-legacy-ignore>忽略</button>
-      </div>
-    </div>`;
-  }
-
-  function handleLegacyAction(btn, rerender) {
-    if (!activeStorageUid) return false;
-    const existingClaim = readLegacyClaim();
-    if (existingClaim && existingClaim.uid !== activeStorageUid) {
-      rerender();
-      return true;
-    }
-    if (btn.matches('[data-mc-legacy-import]')) {
-      const snap = getLegacyLocalSnapshot();
-      if (!snap || snap.cleanupPending) {
-        rerender();
-        return true;
-      }
-      if (!writeLegacyClaim('pending')) {
-        toast('锁定旧版数据归属失败：浏览器本地存储不可用，请重试。');
-        return true;
-      }
-      const nextQp = quickPrompts.map(item => ({ ...item }));
-      const seenQp = new Set(nextQp.map(q => q.id));
-      for (const item of snap.qpList) {
-        if (!item.id || !seenQp.has(item.id)) nextQp.push(item);
-      }
-      const nextCc = contextCards.map(item => ({ ...item }));
-      const seenCc = new Set(nextCc.map(c => c.id));
-      for (const item of snap.ccList) {
-        if (!item.id || !seenCc.has(item.id)) nextCc.push(item);
-      }
-      const okQp = writeLocalList(userStorageKey(LS_QUICK_PROMPTS, activeStorageUid), nextQp);
-      const okCc = writeLocalList(userStorageKey(LS_CONTEXT_CARDS, activeStorageUid), nextCc);
-      if (!okQp || !okCc) {
-        toast('导入旧版数据失败：浏览器本地存储不可用或空间已满（已锁定其他账号访问），请重试。');
-        rerender();
-        return true;
-      }
-      quickPrompts = nextQp;
-      contextCards = nextCc;
-      const cleared = clearLegacySharedKeys();
-      if (!cleared) {
-        writeLegacyClaim('cleanup_pending');
-        renderQuickStrip();
-        rerender();
-        toast('已将旧版数据导入当前账号，但共享旧缓存清除失败（已锁定其他账号访问），请重试清除。');
-        return true;
-      }
-      writeLegacyClaim('cleared');
-      writeLocalFlag(userStorageKey(LS_LEGACY_HANDLED, activeStorageUid), true);
-      renderQuickStrip();
-      rerender();
-      toast('已将旧版数据导入当前账号，并清除共享旧缓存');
-      return true;
-    }
-    if (btn.matches('[data-mc-legacy-clear]')) {
-      if (!writeLegacyClaim('pending')) {
-        toast('锁定旧版数据归属失败：浏览器本地存储不可用，请重试。');
-        return true;
-      }
-      const cleared = clearLegacySharedKeys();
-      if (!cleared) {
-        writeLegacyClaim('cleanup_pending');
-        rerender();
-        toast('清除旧版共享缓存失败（已锁定其他账号访问），请重试。');
-        return true;
-      }
-      writeLegacyClaim('cleared');
-      writeLocalFlag(userStorageKey(LS_LEGACY_HANDLED, activeStorageUid), true);
-      rerender();
-      toast('已清除旧版共享缓存');
-      return true;
-    }
-    if (btn.matches('[data-mc-legacy-ignore]')) {
-      writeLocalFlag(userStorageKey(LS_LEGACY_HANDLED, activeStorageUid), true);
-      rerender();
-      return true;
-    }
-    return false;
-  }
   let baseDocTitle = typeof document !== 'undefined' ? document.title : '';
   let hasUnreadTitle = false;
 
@@ -1185,12 +974,15 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         const badges = document.createElement('div');
         badges.className = 'mc-msg-skills';
         for (const skill of msg.skills) {
-          const badge = document.createElement('button');
-          badge.type = 'button';
+          const canView = skill.scope !== 'global' || session().user?.role === 'admin';
+          const badge = document.createElement(canView ? 'button' : 'span');
           badge.className = 'mc-msg-skill-badge';
           badge.textContent = skill.title;
-          badge.title = `查看技能 /${skill.slug}`;
-          badge.addEventListener('click', () => openContextCardsManager({ previewId: skill.id }));
+          if (canView) {
+            badge.type = 'button';
+            badge.title = `查看技能 /${skill.slug}`;
+            badge.addEventListener('click', () => openSkillLibrary({ previewId: skill.id }));
+          }
           badges.append(badge);
         }
         bubble.append(badges);
@@ -1470,7 +1262,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     const pills = quickPrompts.map(item =>
       `<button type="button" class="mc-quick-pill" data-mc-quick-id="${esc(item.id)}" title="单击填入，Shift+单击直接发送">${esc(item.label)}</button>`
     ).join('');
-    const totalAttached = attachedCardIds.size + attachedSkillIds.size;
+    const totalAttached = attachedSkillIds.size;
     const cardBtn = `<button type="button" class="mc-quick-pill is-card" data-mc-open-cards>${mcIcon('layers')} 技能${totalAttached ? ` (${totalAttached})` : ''}</button>`;
     const manageBtn = '<button type="button" class="mc-quick-pill is-manage" data-mc-open-quick>+ 管理</button>';
     strip.innerHTML = `${cardBtn}${pills}${manageBtn}`;
@@ -1480,20 +1272,16 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     if (!hostEl) return;
     const el = hostEl.querySelector('[data-mc-attached-cards]');
     if (!el) return;
-    const active = contextCards.filter(c => attachedCardIds.has(c.id));
     const skills = activeSkills();
-    if (!active.length && !skills.length) {
+    if (!skills.length) {
       el.hidden = true;
       el.replaceChildren();
       return;
     }
     el.hidden = false;
     el.innerHTML = skills.map(s => `<span class="mc-card-chip">
-      <span>${s.scope === 'global' ? '全站' : '我的'} · ${esc(s.title)}</span>${s.hasBundle ? `<small>ZIP·${s.fileCount}文件</small>` : ''}
-      <button type="button" data-mc-detach-skill="${esc(s.id)}" aria-label="取消附带 ${esc(s.title)}">${mcIcon('x')}</button></span>`).join('') +
-      active.map(c =>
-      `<span class="mc-card-chip"><span>${esc(c.title)}</span><button type="button" data-mc-detach-card="${esc(c.id)}" aria-label="取消附带 ${esc(c.title)}">${mcIcon('x')}</button></span>`
-    ).join('');
+      <span>${s.scope === 'global' ? '全站' : '我的'} · ${esc(s.title)}</span>${s.hasBundle && s.fileCount ? `<small>ZIP·${s.fileCount}文件</small>` : ''}
+      <button type="button" data-mc-detach-skill="${esc(s.id)}" aria-label="取消附带 ${esc(s.title)}">${mcIcon('x')}</button></span>`).join('');
   }
 
   function closeSlashMenu() {
@@ -1525,10 +1313,9 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     const candidates = [
       ...serverSkills.filter(s => s.enabled !== false).map(s => ({
         kind: 'skill', id: s.id, slug: s.slug, title: `${s.scope === 'global' ? '全站' : '我的'}技能 · ${s.title}`,
-        summary: `${s.fileCount} 个文件 · ${s.description || CATEGORY_LABELS[s.category]}`
+        summary: (s.fileCount ? `${s.fileCount} 个文件 · ` : '') + (s.description || CATEGORY_LABELS[s.category])
       })),
-      ...quickPrompts.map(q => ({ kind: 'quick', slug: q.slug || q.label, title: q.label, content: q.content })),
-      ...contextCards.map(c => ({ kind: 'card', id: c.id, slug: c.slug || c.title, title: `记忆卡 · ${c.title}`, content: c.content }))
+      ...quickPrompts.map(q => ({ kind: 'quick', slug: q.slug || q.label, title: q.label, content: q.content }))
     ].filter(item => !kw || item.slug.toLowerCase().includes(kw) || item.title.toLowerCase().includes(kw));
 
     if (!candidates.length) {
@@ -1577,7 +1364,6 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         <button type="button" class="icon-button close" data-mc-sub-close aria-label="关闭">${mcIcon('x')}</button>
         <h2>管理快捷提示词胶囊</h2>
         <p class="generation-help">在输入框上方一键填入；按住 <code>Shift</code> 点击胶囊可直接发送；输入 <code>/关键词</code> 也可快速匹配。</p>
-        ${renderLegacyNoticeHtml()}
         <div class="mc-cards-list">${quickPrompts.map(q => `
           <div class="mc-card-item">
             <div class="mc-card-item-head"><strong>${esc(q.label)}</strong><code>/${esc(q.slug || q.label)}</code></div>
@@ -1602,8 +1388,6 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         dlg.close();
         return;
       }
-      const legBtn = event.target.closest('[data-mc-legacy-import],[data-mc-legacy-clear],[data-mc-legacy-ignore]');
-      if (legBtn && handleLegacyAction(legBtn, renderBody)) return;
       const del = event.target.closest('[data-mc-qp-del]');
       if (del) {
         const nextQp = quickPrompts.filter(q => q.id !== del.dataset.mcQpDel);
@@ -1621,7 +1405,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       if (!form) return;
       event.preventDefault();
       const label = form.elements.label.value.trim().slice(0, 24);
-      const slug = slugifyCardName(form.elements.slug.value.trim() || label);
+      const slug = slugifyPromptName(form.elements.slug.value.trim() || label);
       const content = form.elements.content.value.trim().slice(0, 4000);
       if (!label || !content) return;
       const nextQp = [...quickPrompts, { id: `qp-${Date.now()}`, slug, label, content }];
@@ -1665,7 +1449,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     }
   }
 
-  function openContextCardsManager({ previewId } = {}) {
+  function openSkillLibrary({ previewId } = {}) {
     if (!hostEl) return;
     closeSubDialog();
     const dlg = document.createElement('dialog');
@@ -1688,13 +1472,11 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       <section data-mc-skill-upload></section>
       <section data-mc-skills-section></section>
       <section data-mc-skill-preview hidden></section>
-      <section data-mc-compat-cards></section>
       <output class="mc-skill-notice" hidden></output>
     </div>`;
     const upload = dlg.querySelector('[data-mc-skill-upload]');
     const listing = dlg.querySelector('[data-mc-skills-section]');
     const preview = dlg.querySelector('[data-mc-skill-preview]');
-    const compat = dlg.querySelector('[data-mc-compat-cards]');
     const notice = dlg.querySelector('.mc-skill-notice');
     let editing = null;
     let mode = 'zip';
@@ -1734,7 +1516,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           <button type="button" data-mc-skill-tab="text">${skill ? '覆盖为纯文本' : '新建纯文本'}</button>
         </div>
         <div data-mc-skill-source></div>
-        ${!skill && isAdmin ? '<label class="mc-skill-publish"><input type="checkbox" name="global">发布为全站共享技能（所有用户可查看和下载）</label>' : ''}
+        ${!skill && isAdmin ? '<label class="mc-skill-publish"><input type="checkbox" name="global">发布为全站共享技能（普通用户仅可调用，不能查看或下载内容）</label>' : ''}
         <div class="mc-card-item-actions"><button type="submit" class="button dark">${skill ? '替换内容' : '保存技能'}</button></div>
       </form>`;
       selectSource('zip');
@@ -1849,6 +1631,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       const groups = [['personal', '我的技能'], ['global', '全站共享技能']];
       listing.innerHTML = groups.map(([scope, title]) => {
         const global = scope === 'global';
+        const canView = !global || isAdmin;
         const group = serverSkills.filter(s => s.scope === scope);
         return `<h3>${title} <span class="mc-scope-tag is-${scope}">${group.length}</span></h3>
           <div class="mc-cards-list">${group.map(s => {
@@ -1860,16 +1643,16 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
               <div class="mc-skill-badges">
                 <span class="mc-scope-tag is-${scope}">${global ? '全站' : '我的'}</span>
                 ${!s.enabled ? '<strong class="mc-skill-warning">已停用</strong>' : ''}
-                ${CATEGORY_LABELS[s.category]} · ${s.hasBundle ? `ZIP · ${s.fileCount} 文件 · ${s.scriptCount} 脚本 · ${s.referenceCount} 参考` : '纯文本'} · ${formatBytes(s.bundleSize || s.totalBytes)}
+                ${CATEGORY_LABELS[s.category]} · ${canView ? `${s.hasBundle ? `ZIP · ${s.fileCount} 文件 · ${s.scriptCount} 脚本 · ${s.referenceCount} 参考` : '纯文本'} · ${formatBytes(s.bundleSize || s.totalBytes)}` : '仅可调用'}
               </div>
               <div class="mc-card-item-actions">
                 <button type="button" class="button ${attached ? 'dark' : 'soft'}" data-mc-skill-attach="${id}" aria-pressed="${attached}" ${!s.enabled ? 'disabled' : ''}>${attached ? '取消附带' : '本轮附带'}</button>
-                <button type="button" class="button soft" data-mc-skill-view="${id}">查看文件</button>
+                ${canView ? `<button type="button" class="button soft" data-mc-skill-view="${id}">查看文件</button>
                 <a class="button soft" data-mc-skill-download="${id}" href="${esc(apiUrl(`${SKILLS_PATH}/${s.id}/download`))}" download>下载 ZIP</a>
                 ${!s.hasBundle ? `<button type="button" class="button soft" data-mc-skill-copy="${id}">复制 SKILL.md</button>` : ''}
-                ${!global || isAdmin ? `<button type="button" class="button soft" data-mc-skill-edit="${id}">编辑 / 重传更新</button>
-                  <button type="button" class="button soft" data-mc-skill-toggle="${id}">${s.enabled ? '停用' : '启用'}</button>
-                  <button type="button" class="button soft" data-mc-skill-delete="${id}">删除</button>` : ''}
+                <button type="button" class="button soft" data-mc-skill-edit="${id}">编辑 / 重传更新</button>
+                <button type="button" class="button soft" data-mc-skill-toggle="${id}">${s.enabled ? '停用' : '启用'}</button>
+                <button type="button" class="button soft" data-mc-skill-delete="${id}">删除</button>` : ''}
               </div>
             </article>`;
           }).join('') || `<p class="generation-help">${serverSkillsLoaded ? '暂无技能。' : '技能库尚未加载。'}</p>`}</div>`;
@@ -1915,6 +1698,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     }
 
     async function renderSkillPreviewPanel(id) {
+      if (id.startsWith('mskg-') && !isAdmin) return;
       const seq = ++previewSeq;
       const { skill } = await apiJson(`${SKILLS_PATH}/${id}`);
       if (!current() || seq !== previewSeq) return;
@@ -1939,22 +1723,6 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       preview.querySelector('pre').scrollTop = 0;
     }
 
-    async function migrateCards(cards) {
-      let count = 0;
-      try {
-        for (const { title, slug, category, content } of cards) {
-          if (!current()) return;
-          await apiJson(SKILLS_PATH, { method: 'POST', body: { mode: 'text', title, slug, category, skillMd: content } });
-          count++;
-        }
-        if (current()) report(`已导入 ${count} 张记忆卡，浏览器副本已保留。`);
-      } catch (err) {
-        throw new Error(`已导入 ${count} 张，浏览器副本已保留。${err.message}`);
-      } finally {
-        if (count && mounted && session().epoch === epoch) await loadServerSkills();
-      }
-    }
-
     async function runAction(action) {
       if (busy || !current()) return;
       busy = true;
@@ -1972,7 +1740,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       const { mcSkillAttach, mcSkillView, mcSkillEdit, mcSkillToggle, mcSkillDelete, mcSkillCopy } = btn.dataset;
       const id = mcSkillAttach || mcSkillView || mcSkillEdit || mcSkillToggle || mcSkillDelete || mcSkillCopy;
       const skill = serverSkills.find(s => s.id === id);
-      if (!skill) return;
+      if (!skill || (skill.scope === 'global' && !isAdmin && !mcSkillAttach)) return;
       if (mcSkillAttach) {
         if (attachedSkillIds.has(id)) detachSkill(id);
         else if (!attachSkill(id)) {
@@ -2031,9 +1799,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       else if (btn.hasAttribute('data-mc-skill-refresh')) void loadServerSkills();
       else if (btn.hasAttribute('data-mc-hide-preview')) clearPreview();
       else if (data.mcSkillFile) void runAction(() => readFile(data.mcSkillFile));
-      else if (data.mcCcMigrate || btn.hasAttribute('data-mc-cc-migrate-all')) {
-        void runAction(() => migrateCards(contextCards.filter(c => !data.mcCcMigrate || c.id === data.mcCcMigrate)));
-      } else if (listing.contains(btn)) void runAction(() => manageSkill(btn));
+      else if (listing.contains(btn)) void runAction(() => manageSkill(btn));
     });
     dlg.addEventListener('submit', event => {
       if (!upload.contains(event.target)) return;
@@ -2041,126 +1807,12 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       void runAction(() => saveSkill(event.target));
     });
 
-    function renderCompatCards() {
-      compat.innerHTML = `<div class="mc-card-item-head"><h3>浏览器本地记忆卡（旧版兼容）</h3>
-        <button type="button" class="button soft" data-mc-cc-migrate-all ${contextCards.length ? '' : 'disabled'}>全部导入到服务端技能库</button></div>
-        <p class="generation-help">记忆卡仅保存在当前浏览器，导入到我的技能后仍会保留原卡。</p>
-        ${renderLegacyNoticeHtml()}
-        <div class="mc-cards-list">${contextCards.map(c => {
-          const attached = attachedCardIds.has(c.id);
-          return `<div class="mc-card-item">
-            <div class="mc-card-item-head"><strong>${esc(c.title)}</strong><code>/${esc(c.slug)} · ${esc(c.category)}</code></div>
-            <p class="mc-card-item-body">${esc(c.content)}</p>
-            <div class="mc-card-item-actions">
-              <button type="button" class="button ${attached ? 'dark' : 'soft'}" data-mc-cc-attach="${esc(c.id)}">${attached ? '已附带（点击取消）' : '本轮附带'}</button>
-              <button type="button" class="button soft" data-mc-cc-fill="${esc(c.id)}">填入输入框</button>
-              <button type="button" class="button soft" data-mc-cc-export="${esc(c.id)}">复制 SKILL.md</button>
-              <button type="button" class="button soft" data-mc-cc-migrate="${esc(c.id)}">导入到服务端技能库</button>
-              <button type="button" class="button soft" data-mc-cc-del="${esc(c.id)}">删除</button>
-            </div>
-          </div>`;
-        }).join('') || '<p class="generation-help">暂无记忆卡。</p>'}
-        </div>
-        <form class="mc-admin-section" data-mc-cc-form>
-          <h3>新建 / 导入 SKILL.md 记忆卡</h3>
-          <div class="mc-admin-row">
-            <label class="field">卡片标题<input name="title" maxlength="48" placeholder="例如：赛博主角设定（导入 SKILL.md 可留空）"></label>
-            <label class="field">分类<select name="category">
-              ${categories('style')}
-            </select></label>
-          </div>
-          <label class="field">卡片内容（支持直接粘贴带 <code>---</code> 的 SKILL.md 文档）<textarea name="content" rows="4" maxlength="4000" required placeholder="输入背景描述或粘贴 SKILL.md…"></textarea></label>
-          <div class="access-actions"><button type="submit" class="button dark">保存记忆卡</button></div>
-        </form>`;
-    }
     renderSkillUploadPanel();
     renderServerSkillsSection();
-    renderCompatCards();
     dlg.addEventListener('click', event => {
       if (event.target === dlg || event.target.closest('[data-mc-sub-close]')) {
         dlg.close();
         return;
-      }
-      const legBtn = event.target.closest('[data-mc-legacy-import],[data-mc-legacy-clear],[data-mc-legacy-ignore]');
-      if (legBtn && handleLegacyAction(legBtn, renderCompatCards)) return;
-      const attBtn = event.target.closest('[data-mc-cc-attach]');
-      if (attBtn) {
-        const id = attBtn.dataset.mcCcAttach;
-        if (attachedCardIds.has(id)) attachedCardIds.delete(id);
-        else attachedCardIds.add(id);
-        draftVersion++;
-        renderAttachedCards();
-        renderQuickStrip();
-        renderCompatCards();
-        return;
-      }
-      const fillBtn = event.target.closest('[data-mc-cc-fill]');
-      if (fillBtn) {
-        const card = contextCards.find(c => c.id === fillBtn.dataset.mcCcFill);
-        const ta = hostEl?.querySelector('[data-mc-input]');
-        if (card && ta) {
-          ta.value = card.content;
-          draftText = card.content;
-          draftVersion++;
-          closeSlashMenu();
-          ta.style.height = 'auto';
-          ta.style.height = `${Math.min(180, ta.scrollHeight)}px`;
-          dlg.close();
-          ta.focus();
-        }
-        return;
-      }
-      const expBtn = event.target.closest('[data-mc-cc-export]');
-      if (expBtn) {
-        const card = contextCards.find(c => c.id === expBtn.dataset.mcCcExport);
-        if (card) {
-          navigator.clipboard?.writeText(serializeSkillMarkdownLite(card)).then(() => toast('已复制为 SKILL.md 格式'), () => toast('复制失败'));
-        }
-        return;
-      }
-      const delBtn = event.target.closest('[data-mc-cc-del]');
-      if (delBtn) {
-        const id = delBtn.dataset.mcCcDel;
-        const nextCards = contextCards.filter(c => c.id !== id);
-        if (!writeLocalList(userStorageKey(LS_CONTEXT_CARDS, activeStorageUid), nextCards)) {
-          toast('删除记忆卡失败：无法写入浏览器本地存储，请重试。');
-          return;
-        }
-        if (attachedCardIds.delete(id)) draftVersion++;
-        contextCards = nextCards;
-        renderAttachedCards();
-        renderQuickStrip();
-        renderCompatCards();
-      }
-    });
-    dlg.addEventListener('submit', event => {
-      const form = event.target.closest('[data-mc-cc-form]');
-      if (!form) return;
-      event.preventDefault();
-      const rawContent = form.elements.content.value;
-      const rawTitle = form.elements.title.value.trim();
-      const rawCategory = form.elements.category.value;
-      try {
-        const item = rawContent.trim().startsWith('---')
-          ? parseSkillMarkdownLite(rawContent, rawTitle || '导入记忆卡')
-          : {
-            title: (rawTitle || '未命名记忆卡').slice(0, 48),
-            slug: slugifyCardName(rawTitle || 'card'),
-            category: rawCategory || 'custom',
-            content: rawContent.trim().slice(0, 4000)
-          };
-        if (!item.content) throw new Error('记忆卡正文不能为空。');
-        const nextCards = [...contextCards, { id: `cc-${Date.now()}`, ...item }];
-        if (!writeLocalList(userStorageKey(LS_CONTEXT_CARDS, activeStorageUid), nextCards)) {
-          toast('保存记忆卡失败：浏览器本地存储不可用或空间已满，请重试。');
-          return;
-        }
-        contextCards = nextCards;
-        renderQuickStrip();
-        renderCompatCards();
-        toast(`已保存记忆卡「${item.title}」`);
-      } catch (err) {
-        toast(err.message || '保存记忆卡失败。');
       }
     });
     dlg.addEventListener('close', () => {
@@ -2297,7 +1949,6 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           const prevThreadId = activeThread?.id || null;
           activeThread = data.thread;
           if (prevThreadId !== activeThread?.id) {
-            attachedCardIds.clear();
             attachedSkillIds.clear();
             renderAttachedCards();
             renderQuickStrip();
@@ -2330,7 +1981,6 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       const prevThreadId = activeThread?.id || null;
       activeThread = data.thread;
       if (prevThreadId !== activeThread?.id) {
-        attachedCardIds.clear();
         attachedSkillIds.clear();
         renderAttachedCards();
         renderQuickStrip();
@@ -2365,7 +2015,6 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       if (canSwitch) {
         activeThread = created;
         if (clearCards) {
-          attachedCardIds.clear();
           attachedSkillIds.clear();
           renderAttachedCards();
           renderQuickStrip();
@@ -2400,18 +2049,13 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       textarea?.focus();
       return;
     }
-    const activeCards = contextCards.filter(c => attachedCardIds.has(c.id));
-    const cardPrefix = activeCards.length
-      ? `[创作记忆卡]\n${activeCards.map(c => `【${c.title}】${c.content}`).join('\n')}\n\n`
-      : '';
-    const text = cardPrefix ? `${cardPrefix}${rawText}` : rawText;
+    const text = rawText;
     if (text.length > MAX_PROMPT_CHARS) {
-      toast(`消息文本（含附带记忆卡）不能超过 ${MAX_PROMPT_CHARS} 字符。`);
+      toast(`消息文本不能超过 ${MAX_PROMPT_CHARS} 字符。`);
       return;
     }
 
     sending = true;
-    const usedCardIds = activeCards.map(c => c.id);
     const filesSnapshot = pendingFiles.slice();
     let selection = mountSeq;
     updateComposerControls();
@@ -2460,7 +2104,6 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           return false;
         });
         renderPendingFiles();
-        for (const cid of usedCardIds) attachedCardIds.delete(cid);
         for (const sid of usedSkillIds) attachedSkillIds.delete(sid);
         renderAttachedCards();
         renderQuickStrip();
@@ -2736,7 +2379,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         return;
       }
       if (btn.matches('[data-mc-open-cards]')) {
-        openContextCardsManager();
+        openSkillLibrary();
         return;
       }
       if (btn.matches('[data-mc-open-quick]')) {
@@ -2745,12 +2388,6 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       }
       if (btn.dataset.mcDetachSkill) {
         detachSkill(btn.dataset.mcDetachSkill);
-        return;
-      }
-      if (btn.dataset.mcDetachCard) {
-        if (attachedCardIds.delete(btn.dataset.mcDetachCard)) draftVersion++;
-        renderAttachedCards();
-        renderQuickStrip();
         return;
       }
       if (btn.dataset.mcSlashIdx !== undefined) {
@@ -2864,7 +2501,6 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
             clearPoll();
             activeThread = null;
             attachedSkillIds.clear();
-            attachedCardIds.clear();
             refreshSkillControls();
             if (threads.length) {
               await selectThread(threads[0].id, { resetScroll: true });
