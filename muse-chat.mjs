@@ -1116,7 +1116,10 @@ export function createMuseChat(storageRoot, {
         try {
           for (const item of result.media || []) {
             const info = await stat(item.tempPath).catch(() => null);
-            if (!info || !info.size) continue;
+            if (!info?.isFile() || !info.size) {
+              extraMissing++;
+              continue;
+            }
             const isFile = item.type === 'document';
             let mime = isFile ? 'application/octet-stream' : String(item.mime || '').toLowerCase();
             let isVideo = mime.startsWith('video/');
@@ -1243,6 +1246,15 @@ export function createMuseChat(storageRoot, {
             }).catch(() => {});
             return;
           }
+        }
+        if (result.missing || extraMissing) {
+          const stages = {};
+          for (const phase of ['file_control', 'file_editor', 'file_download', 'file_read', 'video_preview', 'media_source', 'media_download', 'media_validation']) {
+            const count = result.missingByStage?.[phase];
+            if (Number.isSafeInteger(count) && count > 0) stages[phase] = count;
+          }
+          if (extraMissing) stages.delivery_validation = extraMissing;
+          console.warn('Muse 附件读取未完成', turnId, (result.missing || 0) + extraMissing, JSON.stringify(stages));
         }
         if (result.quota) {
           await accounts.recordQuota(currentAccount.id, result.quota, {

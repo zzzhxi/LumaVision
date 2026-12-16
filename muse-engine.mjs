@@ -712,18 +712,30 @@ const TURN_SCOPE_JS = `
 
 const FILE_CARDS_JS = `
   function fileCards(container) {
-    var cards = Array.from(container.querySelectorAll('[data-testid^="hatch-chat-file-card-"]'));
-    return cards.length ? cards : Array.from(container.querySelectorAll('a[download],button[aria-label^="Download" i],button[aria-label^="下载"]'));
+    var belongs = function(card) {
+      return card.closest('[data-testid="hatch-chat-attachment-presentation-file"]') === container &&
+        !card.closest('[data-luma-baseline],form,[class*=chat-user-bubble],[class*="group/msg"]');
+    };
+    var cards = Array.from(container.querySelectorAll('[data-testid^="hatch-chat-file-card-"]')).filter(belongs);
+    return cards.length ? cards : Array.from(container.querySelectorAll('a[download],button[aria-label^="Download" i],button[aria-label^="下载"]')).filter(belongs);
   }
   function fileCardKey(card) {
     return card.dataset.testid || card.href || card.download || card.innerText || card.ariaLabel;
+  }
+  // A label is useful for finding a unique control, but is not an artifact identity.
+  function fileCardIdentity(card) {
+    var id = card.dataset.testid || '';
+    var editor = /^hatch-chat-file-card-.+/.test(id);
+    var direct = card.matches('a[download]') && !!card.getAttribute('href');
+    if (!editor && !direct) return null;
+    return JSON.stringify([card.tagName, id, card.href || '', card.download || '']);
   }
 `;
 
 const ATTACHMENTS_JS = `(function(baseUserCount){
   ${TURN_SCOPE_JS}
   ${FILE_CARDS_JS}
-  var list = []; var seen = new Set();
+  var list = []; var seen = new Set(); var files = new Map();
   function addEl(el, tid, previewIndex) {
     if (!el || seen.has(el)) return;
     seen.add(el);
@@ -762,9 +774,19 @@ const ATTACHMENTS_JS = `(function(baseUserCount){
       if (!scope.contains(a) || !afterUser(a) || a.closest('[data-luma-baseline],form,[class*=chat-user-bubble],[class*="group/msg"]')) return;
       fileCards(a).forEach(function(card){
         var key = fileCardKey(card);
-        if (!key || seen.has(key)) return;
+        if (!key) return;
+        var identity = fileCardIdentity(card);
+        var prior = files.get(key);
+        if (prior) {
+          if (!identity || prior.fileIdentity !== identity) prior.fileAmbiguous = true;
+          return;
+        }
+        // A direct file link and an inline player can present the same URL.
+        if (seen.has(key)) return;
         seen.add(key);
-        list.push({ tid: tid, fileCard: key });
+        var descriptor = { tid: tid, fileCard: key, fileIdentity: identity };
+        files.set(key, descriptor);
+        list.push(descriptor);
       });
       return;
     }
@@ -1381,8 +1403,11 @@ export const POLL_STATE_JS = `(function(baseAgentCount, baseUserCount, extraStop
     if (node.nodeType === 3) return node.nodeValue || '';
     if (node.nodeType !== 1) return '';
     var tag = node.tagName.toLowerCase();
+    // Inline file controls do not produce a public URL. Keep a visible marker
+    // in the sentence even when that file cannot be copied to this application.
+    if (node.matches('[data-testid="hatch-chat-attachment-presentation-file"]')) return fileCards(node).length ? '【Muse 附件】' : '';
     if (tag === 'button' || tag === 'svg' || tag === 'video' || tag === 'img') return '';
-    if (node.closest && node.closest('[data-testid^="hatch-chat-attachment-presentation-"]')) return '';
+    if (node.closest('[data-testid^="hatch-chat-attachment-presentation-"]')) return '';
     if (tag === 'br') return '\\n';
     if (tag === 'pre') {
       var codeEl = node.querySelector('code');
@@ -1455,6 +1480,12 @@ function mediaStatusPending(text) {
   if (/(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)/i.test(text)) {
     return false;
   }
+  const first = text.trim();
+  // A brief "here it is again" can precede the re-sent card. Apply the
+  // existing bounded media grace, not a generic delay to all text replies.
+  if (/^(?:在这里[，,。]\s*)?(?:刚才[^。！？\n]{0,20}[，,。]\s*)?(?:我(?:再|重新)?|再|重新)(?:发|发送)(?:一|这)次[。！？!\s]*$/i.test(first) ||
+      /^(?:here it is(?: again)?[.!,:]?\s*)?(?:i (?:re[- ]?sent|sent it again|will (?:re[- ]?send|send it again)))[.!\s]*$/i.test(first) ||
+      /^(?:我(?:刚刚?|已经)?)?(?:(?:重新|再次)(?:导出|上传|发送|附上)|又(?:导出|上传|发送|附上))[^。！？!?\n]{0,90}(?:MP4|WEBM|MOV|视频|影片|短片|图片|附件|文件)/i.test(first)) return true;
   return /\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|generated\s+.*image|verified\s+generated|artifact|^(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)(?:[，。！\s]|$)|(?:视频|影片|短片|图片|图像)[^。！？!?\n]{0,40}(?:已(?:经)?(?:成功)?生成|生成(?:成功|好了|完毕|完成)|已(?:经)?完成|做好了)|\b(?:video|clip|image|picture|animation)\b[^.\n]{0,60}\b(?:generated|created|rendered|completed|ready)\b/i.test(text);
 }
 
@@ -1581,7 +1612,7 @@ export async function waitForMuseReply(page, {
       (a.tid || '').toLowerCase().includes('video') && !a.vSrc && !baselineSrcs.has(a.src || '') && !newAtts.includes(a)
     );
 
-    const snapKey = JSON.stringify([turnBubbles, curText, st.hasStop, pendingVideo, newAtts.map(a => a.fileCard || a.vSrc || a.src)]);
+    const snapKey = JSON.stringify([turnBubbles, curText, st.hasStop, pendingVideo, newAtts.map(a => a.fileCard ? [a.fileCard, a.fileIdentity, !!a.fileAmbiguous] : a.vSrc || a.src)]);
     const recentDomMut = typeof st.lastDomMutAgeMs === 'number' && st.lastDomMutAgeMs < 2500;
     if (snapKey === lastSnapshotKey && !recentDomMut) stableCount++;
     else { lastSnapshotKey = snapKey; stableCount = 0; }
@@ -2373,8 +2404,8 @@ export function createMuseEngine(storageRoot) {
         });
 
         onProgress?.({ stage: 'downloading', text: lastText });
-        const { media, missing } = await extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
-          uploadHashes, knownHashSet, signal
+        const { media, missing, missingByStage } = await extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
+          uploadHashes, knownHashSet, baseUserCount, signal
         });
 
         const quota = await readQuotaFromTurbopack(page, 2000).catch(() => null);
@@ -2384,6 +2415,7 @@ export function createMuseEngine(storageRoot) {
           text: lastText,
           museBubbleCount: totalBubbles,
           missing,
+          missingByStage,
           media,
           quota,
           rotatedCookies: cookies,
@@ -2476,20 +2508,32 @@ async function reloadMuseVideoPreview(page) {
   })()`, { awaitPromise: true, timeoutMs: 22_000 });
 }
 
-async function triggerMuseFileDownload(page, key, signal, onEditorOpen) {
-  const action = await page.js(`(key => {
+async function triggerMuseFileDownload(page, attachment, baseUserCount, signal, onEditorOpen) {
+  if (attachment.fileAmbiguous) return false;
+  if (signal?.aborted) throw new MuseCancelledError();
+  const action = await page.js(`((baseUserCount, key, expectedIdentity) => {
+    ${TURN_SCOPE_JS}
     ${FILE_CARDS_JS}
     if (document.querySelector('[data-testid="hatch-file-editor"]')) return null;
-    const containers = [...document.querySelectorAll('[data-testid="hatch-chat-attachment-presentation-file"]')];
-    const matches = containers.filter(el => !el.closest('[data-luma-baseline],form,[class*=chat-user-bubble],[class*="group/msg"]'))
-      .flatMap(fileCards).filter(card => fileCardKey(card) === key);
-    if (matches.length !== 1) return null;
-    const card = matches[0];
+    const selector = '[data-testid="hatch-chat-attachment-presentation-file"]';
+    const matches = [...new Set([...scope.querySelectorAll(selector)]
+      .filter(el => afterUser(el) && !el.closest('[data-luma-baseline],form,[class*=chat-user-bubble],[class*="group/msg"]'))
+      .flatMap(fileCards)
+      .filter(card => fileCardKey(card) === key))];
+    if (!matches.length) return null;
+    const identity = fileCardIdentity(matches[0]);
+    if ((expectedIdentity !== null && identity !== expectedIdentity) ||
+        (matches.length > 1 && (!expectedIdentity || matches.some(card => fileCardIdentity(card) !== identity)))) return null;
+    const operable = card => !card.disabled && !card.closest('[hidden],[inert],[aria-disabled="true"]');
+    const card = matches.find(card => operable(card) && card.getClientRects().length && getComputedStyle(card).visibility === 'visible')
+      || matches.find(card => operable(card) && card.matches('a[download]'));
+    if (!card) return null;
     const editor = card.dataset.testid?.startsWith('hatch-chat-file-card-');
-    if (card.href && !['blob:', 'data:'].includes(card.protocol) && card.origin !== location.origin) return null;
+    if (card.href && !['blob:', 'data:'].includes(card.protocol) &&
+        (!['http:', 'https:'].includes(card.protocol) || card.origin !== location.origin)) return null;
     card.click();
     return editor ? 'editor' : 'direct';
-  })(${JSON.stringify(key)})`);
+  })(${baseUserCount}, ${JSON.stringify(attachment.fileCard)}, ${JSON.stringify(attachment.fileIdentity ?? null)})`);
   if (action !== 'editor') return action === 'direct';
   onEditorOpen();
 
@@ -2525,34 +2569,82 @@ async function triggerMuseFileDownload(page, key, signal, onEditorOpen) {
 }
 
 export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
-  uploadHashes = new Set(), knownHashSet = new Set(), signal
+  uploadHashes = new Set(), knownHashSet = new Set(), baseUserCount = 0, signal
 } = {}) {
   async function waitDownloadFile(beforeFiles, triggerFn, timeoutMs = 180_000) {
-    let completedGuid = null;
-    let canceled = false;
-    const activeDownloads = new Set();
-    const unlisten = page.onEvent(ev => {
-      if (['Browser.downloadWillBegin', 'Page.downloadWillBegin'].includes(ev.method) && ev.params?.guid) {
-        activeDownloads.add(ev.params.guid);
-      } else if (['Browser.downloadProgress', 'Page.downloadProgress'].includes(ev.method) && activeDownloads.has(ev.params?.guid)) {
-        if (ev.params.state === 'completed') completedGuid = ev.params.guid;
-        if (ev.params.state === 'canceled') canceled = true;
+    const downloads = new Map();
+    const localName = path => String(path || '').split(/[\\/]/).at(-1);
+    const matchesFilename = (name, suggested) => {
+      if (!suggested) return false;
+      if (name === suggested) return true;
+      const ext = extname(suggested);
+      const stem = suggested.slice(0, suggested.length - ext.length);
+      const suffix = name.slice(stem.length, name.length - ext.length);
+      return name.startsWith(stem) && name.endsWith(ext) && /^ \(\d+\)$/.test(suffix);
+    };
+    const unlisten = page.onEvent(({ method, params }) => {
+      if (!params?.guid) return;
+      if (['Browser.downloadWillBegin', 'Page.downloadWillBegin'].includes(method)) {
+        if (!downloads.has(params.guid)) {
+          downloads.set(params.guid, { name: localName(params.suggestedFilename), state: 'inProgress' });
+        }
+      } else if (['Browser.downloadProgress', 'Page.downloadProgress'].includes(method)) {
+        const item = downloads.get(params.guid);
+        if (item) {
+          item.state = params.state;
+          if (params.filePath) item.pathName = localName(params.filePath);
+        }
       }
     });
     try {
-      if (await triggerFn() === false) return null;
+      const action = await triggerFn();
+      if (action === false) return null;
+      // For our own generated download anchor, match the exact UUID, allowing
+      // Chromium to append a file extension from the content type.
+      // HTTP responses (including redirected ones) can supply their own
+      // Content-Disposition name. Let CDP match that server-selected filename.
+      const expected = /^(?:blob|data):/i.test(action?.source || '') ? action.anchorName : null;
+      const matchesAnchor = name => name === expected ||
+        (name.startsWith(expected + '.') && /^\.[a-z0-9]{1,8}$/i.test(name.slice(expected.length)));
       const deadline = Date.now() + timeoutMs;
+      let previous = '';
       while (Date.now() < deadline) {
         if (signal?.aborted) throw new MuseCancelledError();
         await delay(400);
-        if (canceled) return null;
-        const files = (await readdir(turnDownloadDir).catch(() => []))
-          .filter(name => !beforeFiles.has(name) && !name.endsWith('.crdownload'));
-        if (files.length && (completedGuid || !activeDownloads.size)) {
-          const picked = join(turnDownloadDir, files[files.length - 1]);
-          const st = await stat(picked).catch(() => null);
-          if (st?.isFile() && st.size > 0) return picked;
+        const relevant = [...downloads.values()].filter(item => !expected ||
+          matchesAnchor(item.name) || Boolean(item.pathName && matchesAnchor(item.pathName)));
+        const completed = relevant.filter(item => item.state === 'completed');
+        if (relevant.length && !completed.length && relevant.every(item => item.state === 'canceled')) return null;
+
+        const files = [];
+        for (const name of await readdir(turnDownloadDir).catch(() => [])) {
+          if (beforeFiles.has(name) || /\.crdownload$/i.test(name) || /^\.(?:org\.chromium\.Chromium|com\.google\.Chrome)\./i.test(name)) continue;
+          const isCompleted = completed.some(item => item.pathName ? name === item.pathName : matchesFilename(name, item.name));
+          if (expected && !matchesAnchor(name) && !isCompleted) continue;
+          if (relevant.length && !isCompleted) continue;
+          const path = join(turnDownloadDir, name);
+          const st = await stat(path).catch(() => null);
+          if (!st?.isFile() || !st.size) continue;
+          // Windows Chromium can place a browser package named downloads.htm
+          // here. Do not mistake it for the result of a native file-card click.
+          if (!expected && /^downloads\.htm$/i.test(name)) {
+            const file = await open(path, 'r').catch(() => null);
+            if (!file) continue;
+            try {
+              const header = Buffer.alloc(4);
+              await file.read(header, 0, 4, 0);
+              if (header.toString('ascii') === 'Cr24') continue;
+            } catch { continue; }
+            finally { await file.close(); }
+          }
+          files.push({ path, size: st.size, mtime: st.mtimeMs });
         }
+        if (completed.length && files.length === 1) return files[0].path;
+        // Some Chromium builds do not send download events on the page WebSocket.
+        // Accept only one stable file, never guess among unrelated new entries.
+        const snapshot = files.length ? JSON.stringify(files) : '';
+        if (snapshot && snapshot === previous) return files.length === 1 ? files[0].path : null;
+        previous = snapshot;
       }
       return null;
     } finally {
@@ -2560,12 +2652,21 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
     }
   }
 
-  async function extractFile(att) {
+  async function extractFile(att, setStage) {
+    setStage('file_control');
     const before = new Set(await readdir(turnDownloadDir));
     let opened = false;
     try {
-      const path = await waitDownloadFile(before, () => triggerMuseFileDownload(page, att.fileCard, signal, () => { opened = true; }));
+      const path = await waitDownloadFile(before, async () => {
+        const triggered = await triggerMuseFileDownload(page, att, baseUserCount, signal, () => {
+          opened = true;
+          setStage('file_editor');
+        });
+        if (triggered) setStage('file_download');
+        return triggered;
+      });
       if (!path) return null;
+      setStage('file_read');
       let name = referenceFileName(basename(path));
       // Muse sometimes suggests a bare download id. Its card id encodes the original path.
       const encoded = /^hatch-chat-file-card-((?:[0-9a-f]{2}){1,2048})$/i.exec(att.fileCard);
@@ -2596,7 +2697,8 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
     }
   }
 
-  async function extractSingleMedia(att, isVideo) {
+  async function extractSingleMedia(att, isVideo, setStage) {
+    setStage(att.previewVideo ? 'video_preview' : 'media_source');
     let selectedSrc = (isVideo ? att.vSrc : null) || att.src || '';
     let outW = Number(att.w || 0) || null;
     let outH = Number(att.h || 0) || null;
@@ -2727,9 +2829,11 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
         }
       }
 
+      setStage('media_download');
       const beforeFiles = new Set(await readdir(turnDownloadDir).catch(() => []));
+      const anchorName = randomUUID();
       const downloadedPath = await waitDownloadFile(beforeFiles, async () => {
-        await page.js(`(function(src, fallbackSrc){
+        const action = await page.js(`(function(src, fallbackSrc){
           var allMedia = [...document.querySelectorAll('img,video')].filter(function(m){ return (m.currentSrc || m.src || '') === fallbackSrc; });
           var media = allMedia.find(function(m){ return !m.closest('[data-luma-baseline="1"]') && !m.hasAttribute('data-luma-baseline'); }) || allMedia[0];
           var node = media && media.closest('[data-testid^="hatch-chat-attachment-presentation-"]');
@@ -2742,14 +2846,16 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
           }
           var a = document.createElement('a');
           a.href = src;
-          a.download = '${randomUUID()}';
+          a.download = '${anchorName}';
           document.body.appendChild(a);
           a.click();
           a.remove();
           return 'anchor';
         })(${JSON.stringify(selectedSrc)}, ${JSON.stringify(att.previewVideo ? selectedSrc : att.src || selectedSrc)})`);
+        return action === 'anchor' ? { anchorName, source: selectedSrc } : action === 'button';
       });
       if (!downloadedPath) return null;
+      setStage('media_validation');
       const hash = createHash('sha256');
       let head = Buffer.alloc(0);
       for await (const chunk of createReadStream(downloadedPath, { signal })) {
@@ -2793,38 +2899,44 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
 
   const viewerSrcSet = new Set();
   const media = [];
+  const deliveredMediaByHash = new Map();
   let missing = 0;
+  const missingByStage = {};
   for (const att of finalAtts) {
     if (signal?.aborted) throw new MuseCancelledError();
     const isVideo = Boolean(att.previewVideo || att.hasVideo || att.vSrc || /\.(mp4|webm|mov)$/i.test(att.src || ''));
+    let stage = 'media_source';
+    const setStage = value => { stage = value; };
     let extracted;
-    if (att.fileCard) {
-      try {
-        extracted = await extractFile(att);
-      } catch (error) {
-        if (signal?.aborted || error instanceof MuseCancelledError) throw new MuseCancelledError();
-        // Report this attachment as missing without discarding the rest of the turn.
-        missing++;
-        continue;
-      }
-    } else {
-      try {
-        extracted = await extractSingleMedia(att, isVideo);
-      } catch (error) {
-        if (signal?.aborted || error instanceof MuseCancelledError) throw new MuseCancelledError();
-        missing++;
-        continue;
-      }
+    try {
+      extracted = att.fileCard ? await extractFile(att, setStage) : await extractSingleMedia(att, isVideo, setStage);
+    } catch (error) {
+      if (signal?.aborted || error instanceof MuseCancelledError) throw new MuseCancelledError();
+      // Keep the rest of the reply; do not retain the exception or any URL.
     }
     if (!extracted) {
       missing++;
+      missingByStage[stage] = (missingByStage[stage] || 0) + 1;
       continue;
     }
+    const isGenerationMedia = /^(?:image|video)\//.test(extracted.mime);
     if (uploadHashes.has(extracted.sha256) || knownHashSet.has(extracted.sha256)) {
       await unlink(extracted.tempPath);
       continue;
     }
+    if (isGenerationMedia) {
+      const prior = deliveredMediaByHash.get(extracted.sha256);
+      if (prior) {
+        // Keep one playable item, with any additional player metadata.
+        prior.width ??= extracted.width;
+        prior.height ??= extracted.height;
+        prior.duration ??= extracted.duration;
+        await unlink(extracted.tempPath).catch(() => {});
+        continue;
+      }
+      deliveredMediaByHash.set(extracted.sha256, extracted);
+    }
     media.push(extracted);
   }
-  return { media, missing };
+  return { media, missing, missingByStage };
 }
