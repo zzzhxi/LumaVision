@@ -413,6 +413,44 @@ test('skill HTTP: validate metadata and file alignment, preview by exact path, s
   assert.equal(textZip.readUInt32LE(0), 0x04034b50);
 });
 
+test('skill HTTP: public guide is optional, revision-guarded and independent of the skill files', async t => {
+  const { request, app, users, root } = await setupSkillHttp(t);
+  const actor = 'admin';
+  const skillMd = '---\nname: 分镜\ndescription: 一句简介\nusageGuide: 文件内字段\n---\n秘密正文';
+  const create = body => request(sharedSkills, { actor, method: 'POST', body });
+  const { skill } = await skillResponse(create(skillForm({ mode: 'folder', filePaths: ['SKILL.md', 'notes.txt'] },
+    [skillMd, '私有参考'])), 201);
+  const url = sharedSkills + '/' + skill.id;
+  const patch = async (body, code = 200) => (await skillResponse(request(url, { actor, method: 'PATCH', body }), code)).skill;
+  const listed = async () => (await skillResponse(request(mySkills))).skills.find(s => s.id === skill.id);
+  assert.equal((await listed()).usageGuide, undefined);
+  const usageGuide = '适用：分镜 🎬\n提供：故事\n示例：' + '雨'.repeat(320);
+  const updated = await patch({ usageGuide: usageGuide.replaceAll('\n', '\r\n'), expectedRevision: skill.revision });
+  assert.notEqual(updated.revision, skill.revision);
+  assert.equal(updated.skillMd, skill.skillMd);
+  assert.equal(updated.bundleSha256, skill.bundleSha256);
+  assert.equal((await listed()).description, '一句简介');
+  assert.equal((await listed()).usageGuide, usageGuide);
+  await patch({ usageGuide: 'old', expectedRevision: skill.revision }, 409);
+  await skillResponse(request(url, { method: 'PATCH', body: { usageGuide: 'member' } }), 403);
+  await skillResponse(request(mySkills, { method: 'POST', body: { skillMd, usageGuide } }), 400);
+  for (const bad of [null, {}, '长'.repeat(4001), '\0', '\ud800']) await patch({ usageGuide: bad }, 400);
+  const disabled = await patch({ enabled: false, expectedRevision: updated.revision });
+  assert.equal(disabled.usageGuide, usageGuide);
+  assert.equal(await listed(), undefined);
+  const replaced = await patch({ skillMd: '# New', expectedRevision: disabled.revision });
+  assert.equal(replaced.usageGuide, usageGuide);
+  assert.equal(replaced.enabled, false);
+  const max = '字'.repeat(4000);
+  const enabled = await patch({ enabled: true, usageGuide: max, expectedRevision: replaced.revision });
+  assert.equal((await listed()).usageGuide, max);
+  const [snapshot] = await app.museChat.skills.snapshotForTurn(users.member, [skill.id], join(root, 'test-turn'));
+  assert.equal(snapshot.usageGuide, undefined);
+  assert.doesNotMatch(snapshot.skillMd, /字/);
+  await patch({ usageGuide: '', expectedRevision: enabled.revision });
+  assert.equal((await listed()).usageGuide, undefined);
+});
+
 test('skill HTTP: prepare global ZIP updates outside the admin lock; disabled skills stay private until enabled', async t => {
   const { request, app } = await setupSkillHttp(t);
   const calls = [];
@@ -767,8 +805,14 @@ test('Chromium: shared ZIP via /LumaVision/, personal folder, text, skill-only r
     await page.js(`${picker}.dispatchEvent(new Event('change', { bubbles: true }))`);
     assert.equal(await page.js(`${q('.mc-skill-notice')}.hidden`), true);
     await upload('zip', zip, 1);
+    const guide = '适合分镜 🎬\n需要提供：剧本\n示例：<i>雨夜</i>' + 'x'.repeat(320);
+    assert.equal(await page.js(`${form}.elements.usageGuide.disabled`), true);
+    await click('[data-mc-skill-form] [name=global]');
+    assert.equal(await page.js(`${form}.elements.usageGuide.offsetHeight > 0`), true);
+    await page.js(`${form}.elements.usageGuide.value = '初版说明'`);
+    await click('[data-mc-skill-tab=text]');
+    await click('[data-mc-skill-tab=zip]');
     const selection = await page.js(`{
-      ${form}.elements.global.checked = true;
       ${form}.requestSubmit();
       const input = ${picker};
       const late = new DataTransfer();
@@ -784,6 +828,9 @@ test('Chromium: shared ZIP via /LumaVision/, personal folder, text, skill-only r
     await click('[data-mc-skill-edit]');
     await present('[data-mc-skill-meta]');
     const toggle = '[data-mc-skill-toggle="' + sharedId + '"]';
+    const guideInput = q('[data-mc-skill-meta] [name=usageGuide]');
+    assert.equal(await page.js(`${guideInput}.value`), '初版说明');
+    await page.js(`${guideInput}.value = ${JSON.stringify(guide)}`);
     await page.js(`${q('[data-mc-skill-meta]')}.elements.title.value = 'UpdatedPack'`);
     await click(toggle);
     await wait(`${q(toggle)}.textContent === '启用'`);
@@ -791,6 +838,7 @@ test('Chromium: shared ZIP via /LumaVision/, personal folder, text, skill-only r
     await wait(`${q(toggle)}.textContent === '停用'`);
     await page.js(`${q('[data-mc-skill-meta]')}.requestSubmit()`);
     await wait(`${list}.textContent.includes('UpdatedPack')`);
+    assert.equal(await page.js(`${q('.mc-usage-guide p')}.textContent`), guide);
     await click('[data-mc-skill-view]');
     const ref = '[data-mc-skill-file="references/参考.txt"]';
     await present(ref);
@@ -851,6 +899,16 @@ test('Chromium: shared ZIP via /LumaVision/, personal folder, text, skill-only r
       const selector = '[data-mc-skill-' + op + '="' + sharedId + '"]';
       assert.equal(await page.js(`Boolean(${q(selector)})`), false);
     }
+    assert.equal(await page.js(`Boolean(${form}.elements.usageGuide)`), false);
+    const disclosure = q('.mc-usage-guide');
+    assert.equal(await page.js(`${disclosure}.open`), false);
+    await click('.mc-usage-guide summary');
+    assert.equal(await page.js(`${disclosure}.open`), true);
+    assert.equal(await page.js(`${q('.mc-usage-guide p')}.textContent`), guide);
+    assert.equal(await page.js(`Boolean(${q('.mc-usage-guide i')})`), false);
+    assert.equal(await page.js(`${disclosure}.scrollWidth <= ${disclosure}.clientWidth + 1`), true);
+    await noOverflow();
+    await click('.mc-usage-guide summary');
     assert.match(await page.js(`${form}.elements.skillMd.value`), /OnlyText/);
     await page.js(`${form}.requestSubmit()`);
     await wait(`${list}.textContent.includes('OnlyText')`);
@@ -925,6 +983,7 @@ test('Chromium: shared ZIP via /LumaVision/, personal folder, text, skill-only r
     await wait(`!${q('[data-mc-send]')}.disabled`);
     assert.equal(turns.length, 2);
     assert.match(turns.at(-1).prompt, /Shared instructions/);
+    assert.doesNotMatch(turns.at(-1).prompt, /适合分镜/);
     assert.equal(turns.at(-1).names.length, 1);
     await click('[data-mc-open-cards]');
     await click('[data-mc-skill-attach="' + sharedId + '"]');
@@ -1118,15 +1177,16 @@ test('skill HTTP: members can invoke shared ZIP and text but only administrators
   await chat.accounts.importAccounts({ mode: 'batch', batchText: 'fixture | hatch_sess=fixture' });
   const ids = [];
   for (const body of [
-    { mode: 'text', title: 'Text', skillMd: 'internal prose' },
-    skillForm({ mode: 'folder', title: 'Pack', filePaths: ['SKILL.md', 'references/notes.txt'] },
+    { mode: 'text', title: 'Text', skillMd: 'internal prose', usageGuide: 'UI guide' },
+    skillForm({ mode: 'folder', title: 'Pack', usageGuide: 'UI guide', filePaths: ['SKILL.md', 'references/notes.txt'] },
       ['internal instructions', 'reference'])
   ]) {
     const { skill } = await skillResponse(request(sharedSkills, { actor: 'admin', method: 'POST', body }), 201);
     ids.push(skill.id);
     const url = mySkills + '/' + skill.id;
     const item = (await skillResponse(request(mySkills))).skills.find(s => s.id === skill.id);
-    const allowed = ['id', 'title', 'slug', 'description', 'category', 'scope', 'enabled', 'hasBundle', 'bundleSize'];
+    assert.equal(item.usageGuide, 'UI guide');
+    const allowed = ['id', 'title', 'slug', 'description', 'usageGuide', 'category', 'scope', 'enabled', 'hasBundle', 'bundleSize'];
     assert.deepEqual(item, Object.fromEntries(allowed.map(key => [key, skill[key]])));
     for (const suffix of ['', '/file?path=SKILL.md', '/download', '/download?format=md']) {
       await skillResponse(request(url + suffix), 404);
@@ -1147,6 +1207,7 @@ test('skill HTTP: members can invoke shared ZIP and text but only administrators
   assert.equal(calls.length, 1);
   assert.match(calls[0].prompt, /internal prose/);
   assert.match(calls[0].prompt, /internal instructions/);
+  assert.doesNotMatch(calls[0].prompt, /UI guide/);
   assert.equal(calls[0].files, 1);
   const history = await skillResponse(request(url));
   assert.deepEqual(history.thread.messages[0].skills.map(s => s.id), ids);

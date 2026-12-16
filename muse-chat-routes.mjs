@@ -20,7 +20,7 @@ const SKILL_FILE_RE = /^\/api\/muse-chat\/skills\/(msk[gp]-[0-9a-f-]{36})\/file$
 const SKILL_DOWNLOAD_RE = /^\/api\/muse-chat\/skills\/(msk[gp]-[0-9a-f-]{36})\/download$/;
 const ADMIN_SKILL_DETAIL_RE = /^\/api\/admin\/muse-chat\/skills\/(mskg-[0-9a-f-]{36})$/;
 
-const skillFields = ['title', 'slug', 'category', 'description'];
+const skillFields = ['title', 'slug', 'category', 'description', 'usageGuide'];
 
 function skillMetadata(input, method) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new HttpError(400, '技能信息格式不正确。');

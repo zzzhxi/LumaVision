@@ -1500,12 +1500,22 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       </div>`;
     }
 
+    function guideField(skill) {
+      return `<label class="field mc-guide-field" ${skill ? '' : 'hidden'}>
+        <span>使用说明（公开，选填）</span>
+        <span class="generation-help">向所有可用此技能的用户展示。最多 4,000 个字符，请勿填写私密指令或密钥。</span>
+        <textarea name="usageGuide" rows="5" maxlength="4000" ${skill ? '' : 'disabled'}
+          placeholder="适用场景：把故事拆成分镜。&#10;需要提供：剧情和目标时长。&#10;示例：把「雨夜重逢」拆成 3 个镜头，共 15 秒。">${esc(skill?.usageGuide || '')}</textarea>
+      </label>`;
+    }
+
     function renderSkillUploadPanel(skill = null) {
       editing = skill;
       sourceDrafts.clear();
       upload.innerHTML = `${skill ? `<form class="mc-admin-section" data-mc-skill-meta>
         <div class="mc-card-item-head"><h3>编辑「${esc(skill.title)}」</h3><button type="button" class="button soft" data-mc-skill-exit>退出编辑</button></div>
         ${metadataFields(skill)}
+        ${skill.scope === 'global' && isAdmin ? guideField(skill) : ''}
         <div class="mc-card-item-actions"><button type="submit" class="button dark">保存元数据</button><span class="generation-help">保留正文和原有文件</span></div>
       </form>` : ''}
       <form class="mc-admin-section" data-mc-skill-form>
@@ -1517,6 +1527,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         </div>
         <div data-mc-skill-source></div>
         ${!skill && isAdmin ? '<label class="mc-skill-publish"><input type="checkbox" name="global">发布为全站共享技能（普通用户仅可调用，不能查看或下载内容）</label>' : ''}
+        ${!skill && isAdmin ? guideField() : ''}
         <div class="mc-card-item-actions"><button type="submit" class="button dark">${skill ? '替换内容' : '保存技能'}</button></div>
       </form>`;
       selectSource('zip');
@@ -1567,6 +1578,12 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     }
 
     upload.addEventListener('change', event => {
+      if (event.target.name === 'global') {
+        const field = event.target.form.elements.usageGuide;
+        field.disabled = !event.target.checked;
+        field.closest('label').hidden = field.disabled;
+        return;
+      }
       if (busy || event.target.name !== 'files' || !event.target.files?.length) return;
       selectionSeq++;
       try {
@@ -1602,8 +1619,12 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       const fd = new FormData(form);
       const method = editing ? 'PATCH' : 'POST';
       const path = editing ? writePath(editing) : fd.has('global') ? ADMIN_SKILLS_PATH : SKILLS_PATH;
+      const metadata = { expectedRevision: editing?.revision };
+      if (fd.has('usageGuide') && (fd.has('global') || (metaOnly && editing?.scope === 'global'))) {
+        metadata.usageGuide = fd.get('usageGuide').trim();
+      }
       if (metaOnly || mode === 'text') {
-        const body = { mode: metaOnly ? 'metadata' : 'text', expectedRevision: editing?.revision };
+        const body = { mode: metaOnly ? 'metadata' : 'text', ...metadata };
         for (const name of ['title', 'slug', 'category', 'description']) {
           const value = fd.get(name)?.trim();
           if (value || metaOnly) body[name] = value;
@@ -1613,7 +1634,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       } else {
         if (!selectedFiles.length) throw new Error('请先选择要上传的技能包。');
         const data = new FormData();
-        const metadata = { mode, expectedRevision: editing?.revision };
+        metadata.mode = mode;
         if (mode === 'folder') metadata.filePaths = selectedFiles.map(item => item.path);
         data.append('metadata', JSON.stringify(metadata));
         selectedFiles.forEach(({ file }, i) => data.append('files', file, mode === 'zip' ? 'skill.zip' : `f-${i}.bin`));
@@ -1640,6 +1661,10 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
             return `<article class="mc-card-item">
               <div class="mc-card-item-head"><strong>${esc(s.title)}</strong><code>/${esc(s.slug)}</code></div>
               ${s.description ? `<p class="mc-card-item-body">${esc(s.description)}</p>` : ''}
+              ${global && s.usageGuide ? `<details class="mc-usage-guide">
+                <summary aria-label="使用说明：${esc(s.title)}">使用说明</summary>
+                <p>${esc(s.usageGuide)}</p>
+              </details>` : ''}
               <div class="mc-skill-badges">
                 <span class="mc-scope-tag is-${scope}">${global ? '全站' : '我的'}</span>
                 ${!s.enabled ? '<strong class="mc-skill-warning">已停用</strong>' : ''}

@@ -311,6 +311,10 @@
 .mc-skill-dropzone input{font:inherit;cursor:pointer}
 .mc-skill-dropzone [data-mc-file-selection]:empty{display:none}
 .mc-skill-publish{display:flex;align-items:center;gap:6px;font-size:12px;color:#3d4a60}
+.mc-guide-field textarea{resize:vertical;min-height:100px;line-height:1.6}
+.mc-usage-guide{min-width:0}
+.mc-usage-guide summary{width:fit-content;cursor:pointer;padding:6px 0;color:#35449b;font-size:13px;font-weight:600}
+.mc-usage-guide p{padding:10px 12px;border-radius:10px;background:#f5f7fb;color:#333e56;font-size:13px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}
 .mc-skill-warning{color:#ac331f;font-size:12px}
 .mc-skill-notice{position:sticky;bottom:6px;align-self:center;max-width:100%;padding:8px 14px;background:#222a3a;color:#fff;border-radius:12px;font-size:13px}
 .mc-skill-badges,.mc-msg-skills{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;color:#59657c}
@@ -335,6 +339,8 @@ button.mc-msg-skill-badge:hover{text-decoration:underline}
   .mc-cards-dialog .mc-admin-section{padding:12px}
   .mc-cards-dialog .mc-admin-row .field{flex-basis:100%}
   .mc-skill-preview,.mc-skill-fields{grid-template-columns:minmax(0,1fr)}
+  .mc-guide-field textarea{font-size:16px}
+  .mc-usage-guide summary{padding-block:12px}
   .mc-skill-tree{max-height:165px}
   .mc-skill-preview pre{max-height:240px}
   .mc-skill-tabs button{min-height:40px}

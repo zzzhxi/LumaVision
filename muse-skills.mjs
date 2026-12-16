@@ -10,6 +10,7 @@ export const SKILL_LIMITS = Object.freeze({
   maxBundleZipBytes: 20 * 1024 * 1024,
   maxUncompressedBytes: 40 * 1024 * 1024,
   maxFilesPerSkill: 100,
+  maxUsageGuideChars: 4_000,
   maxSkillMdChars: 32_000,
   maxSkillMdBytes: 128 * 1024,
   maxPersonalSkills: 30,
@@ -150,7 +151,17 @@ function describeFile({ path, data }) {
     textPreviewable: data.length <= SKILL_LIMITS.maxPreviewBytes && decodeText(data) !== null };
 }
 
+// Public UI copy is administrator-authored, never parsed from or embedded in an artifact.
+function normalizeUsageGuide(value) {
+  if (value === undefined) return undefined;
+  check(typeof value === 'string' && value.isWellFormed() && !value.includes('\0'), '使用说明必须是有效文本。');
+  const text = value.replace(/\r\n?/g, '\n').trim();
+  check(text.length <= SKILL_LIMITS.maxUsageGuideChars, '使用说明最多 4,000 个字符。');
+  return text;
+}
+
 export async function prepareSkillArtifact(payload) {
+  const usageGuide = normalizeUsageGuide(payload.usageGuide);
   const { mode = 'text', zipBuffer, enabled } = payload;
   check(enabled === undefined || typeof enabled === 'boolean', '启用状态必须为布尔值。');
   let raw;
@@ -179,7 +190,7 @@ export async function prepareSkillArtifact(payload) {
   check(bundleSize <= SKILL_LIMITS.maxBundleZipBytes, '规范化后的技能包超出 20 MiB 限制。', 413);
   const count = kind => files.filter(file => file.kind === kind).length;
   return {
-    skillMd, bundleBuffer, enabled,
+    skillMd, bundleBuffer, enabled, usageGuide,
     metadata: { title, slug, category, description, hasBundle,
       bundleFile: hasBundle ? 'bundle.zip' : null, bundleSize, bundleSha256: hasBundle ? sha256(bundleBuffer) : null,
       fileCount: files.length, scriptCount: count('script'), referenceCount: count('reference'),
@@ -187,7 +198,7 @@ export async function prepareSkillArtifact(payload) {
   };
 }
 
-// Visibility changes invalidate editors without rebuilding the immutable bundle.
+// Visibility and usage guide changes invalidate editors without rebuilding the immutable bundle.
 function currentRevision(meta) {
   return meta?.stateId ?? meta?.revId;
 }
@@ -233,6 +244,8 @@ async function readMeta(dir) {
         typeof meta.revId !== 'string' || !REV_ID_RE.test(meta.revId) ||
         (meta.stateId !== undefined && (typeof meta.stateId !== 'string' || !REV_ID_RE.test(meta.stateId))) ||
         typeof meta.title !== 'string' || typeof meta.slug !== 'string' || typeof meta.description !== 'string' ||
+        (meta.usageGuide !== undefined && (!global || typeof meta.usageGuide !== 'string' ||
+          meta.usageGuide.length > SKILL_LIMITS.maxUsageGuideChars)) ||
         !CATEGORIES.has(meta.category) || !Number.isFinite(meta.updatedAt) ||
         typeof meta.enabled !== 'boolean' || typeof meta.hasBundle !== 'boolean' ||
         !Number.isSafeInteger(meta.totalBytes) || meta.totalBytes <= 0 ||
@@ -392,10 +405,11 @@ export function createMuseSkills(storageRoot, { now = Date.now, isActiveUser = a
   async function listForUser(user) {
     const shared = await listGlobal();
     const mine = await list(scopeFor(user, false));
-    // Keep only selection metadata and the two fields required for attachment budgeting.
+    // Only public selection/help text and the two fields required for attachment budgeting.
     const visible = user.role === 'admin' ? shared : shared.filter(item => item.enabled).map(
-      ({ id, title, slug, description, category, scope, enabled, hasBundle, bundleSize }) =>
-        ({ id, title, slug, description, category, scope, enabled, hasBundle, bundleSize })
+      ({ id, title, slug, description, category, scope, enabled, hasBundle, bundleSize, usageGuide }) =>
+        ({ id, title, slug, description, category, scope, enabled, hasBundle, bundleSize,
+          ...(usageGuide ? { usageGuide } : {}) })
     );
     return [...visible,
       ...mine.filter(meta => meta.authorId === user.id).map(versioned)];
@@ -423,9 +437,9 @@ export function createMuseSkills(storageRoot, { now = Date.now, isActiveUser = a
     checkRevision(meta, payload.expectedRevision);
     const expectedRevId = currentRevision(meta);
     const replacing = payload.skillMd !== undefined || ['folder', 'zip'].includes(payload.mode);
-    if (!replacing && payload.enabled !== undefined &&
-        ['title', 'description', 'category', 'slug'].every(key => payload[key] === undefined)) {
-      return { expectedRevId, toggle: true, enabled: payload.enabled };
+    if (!replacing && (payload.enabled !== undefined || payload.usageGuide !== undefined) &&
+        ['title', 'description', 'category', 'slug'].every(key => payload[key] === undefined || payload[key] === meta[key])) {
+      return { expectedRevId, stateOnly: true, enabled: payload.enabled, usageGuide: normalizeUsageGuide(payload.usageGuide) };
     }
     let input = payload;
     if (!replacing) {
@@ -441,10 +455,12 @@ export function createMuseSkills(storageRoot, { now = Date.now, isActiveUser = a
     return { ...await prepareSkillArtifact(input), expectedRevId };
   }
 
-  async function setEnabled({ meta, base, rev }, enabled) {
+  async function setDisplayState({ meta, base, rev }, enabled, usageGuide = meta.usageGuide) {
     check(typeof enabled === 'boolean', '启用状态必须为布尔值。');
     const next = { ...meta, enabled, updatedAt: now() };
-    if (enabled !== meta.enabled) next.stateId = randomUUID();
+    if (usageGuide) next.usageGuide = usageGuide;
+    else delete next.usageGuide;
+    if (enabled !== meta.enabled || next.usageGuide !== meta.usageGuide) next.stateId = randomUUID();
     const skillMd = await readMd(rev);
     await publish(base, next);
     return { ...versioned(next), skillMd };
@@ -454,7 +470,7 @@ export function createMuseSkills(storageRoot, { now = Date.now, isActiveUser = a
     if (!GLOBAL_SKILL_ID_RE.test(id)) throw notFound();
     return withSkill({ role: 'admin' }, id, item => {
       checkRevision(item.meta, expectedRevision);
-      return setEnabled(item, enabled);
+      return setDisplayState(item, enabled);
     });
   }
 
@@ -464,7 +480,12 @@ export function createMuseSkills(storageRoot, { now = Date.now, isActiveUser = a
       if (!global) check(await isActiveUser(user.id), '账号不可用。', 403);
       const previous = id ? await readCurrent(user, id) : null;
       if (currentRevision(previous?.meta) !== prepared.expectedRevId) throw conflict();
-      if (prepared.toggle) return setEnabled(previous, prepared.enabled);
+      check(global || prepared.usageGuide === undefined, '只有全站共享技能可以填写公开使用说明。');
+      if (prepared.stateOnly) {
+        const enabled = prepared.enabled === undefined ? previous.meta.enabled : prepared.enabled;
+        return setDisplayState(previous, enabled, prepared.usageGuide);
+      }
+      const usageGuide = prepared.usageGuide ?? previous?.meta.usageGuide;
       const { metadata, bundleBuffer, skillMd } = prepared;
       const all = global && id ? [] : await list(scope, true);
       const maxCount = global ? SKILL_LIMITS.maxGlobalSkills : SKILL_LIMITS.maxPersonalSkills;
@@ -480,7 +501,7 @@ export function createMuseSkills(storageRoot, { now = Date.now, isActiveUser = a
         scope: global ? 'global' : 'personal', authorId: previous?.meta.authorId ?? user.id,
         createdAt: previous?.meta.createdAt ?? timestamp, updatedAt: timestamp,
         enabled: prepared.enabled ?? previous?.meta.enabled ?? true,
-        revId: randomUUID(), ...metadata
+        revId: randomUUID(), ...metadata, ...(usageGuide ? { usageGuide } : {})
       };
       const base = join(scope.dir, meta.id);
       const rev = join(base, 'revisions', meta.revId);
@@ -557,7 +578,8 @@ export function createMuseSkills(storageRoot, { now = Date.now, isActiveUser = a
           await mkdir(turnSkillDir, { recursive: true });
           await copyFile(join(rev, 'bundle.zip'), bundlePath);
         }
-        skills.push({ ...summary(meta), skillMd: await readMd(rev), bundlePath });
+        const { usageGuide, ...snapshot } = summary(meta);
+        skills.push({ ...snapshot, skillMd: await readMd(rev), bundlePath });
       }
       return skills;
     }
