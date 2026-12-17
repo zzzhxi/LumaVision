@@ -704,6 +704,74 @@ test('Muse skill validation happens before either lease, cleans snapshots and do
   assert.deepEqual(thread.messages, []);
 });
 
+test('Chromium: full skill description and nested guide preview stay readable on desktop and mobile', {
+  timeout: 45_000, skip: skipSkillsBrowser
+}, async t => {
+  const { app, root, cookies, base } = await setupSkillHttp(t);
+  await app.museChat.saveConfig({ enabled: true });
+  const description = '适用场景 '.repeat(50) + '视频🎬'.repeat(40) + 'ending';
+  const guide = [
+    '## 适用场景', '- 制作**连续长片**，使用 `resume_from_snapshot_id`。',
+    '', '## 需要提供', '- **必填**：剧情', '- **可选**：',
+    '  - 画幅比例（`16:9` / `9:16`）', '  - 参考图',
+    '    1. 选择构图', '    2. 确认灯光', '', '示例：<i>纯文本</i> [参考](https://example.com/)',
+    '`' + 'x'.repeat(250) + '`'
+  ].join('\n');
+  await withSkillsBrowser(root, base, cookies.admin, async (page, until) => {
+    const q = selector => `document.querySelector(${JSON.stringify(selector)})`;
+    const click = selector => page.js(`${q(selector)}.click()`);
+    const wait = expression => until(() => page.js(`Boolean(${expression})`).catch(() => false), expression);
+    const form = q('[data-mc-skill-form]');
+    const list = '[data-mc-skills-section] ';
+    const excerpt = q(list + '.mc-skill-excerpt');
+    const body = q(list + '.mc-guide-body');
+    await page.send('Page.navigate', { url: base + '/#muse-chat' });
+    await wait(q('[data-mc-open-cards]'));
+    await click('[data-mc-open-cards]');
+    await click('[data-mc-skill-tab=text]');
+    await click('[data-mc-skill-form] [name=global]');
+    assert.equal(await page.js(`${form}.elements.description.maxLength`), -1);
+    await page.js(`{
+      const fields = ${form}.elements;
+      fields.skillMd.value = '# TestSkill\\n\\nprivate instructions';
+      fields.description.value = ${JSON.stringify(description)};
+      fields.usageGuide.value = ${JSON.stringify(guide)};
+    }`);
+    await click('.mc-guide-preview summary');
+    await wait(q('.mc-guide-preview ul ul ol li'));
+    const preview = await page.js(`${q('.mc-guide-preview .mc-guide-body')}.innerHTML`);
+    await page.js(`${form}.requestSubmit()`);
+    await wait(excerpt);
+    assert.equal(await page.js(`${excerpt}.open`), false);
+    assert.equal(await page.js(`${excerpt}.querySelector('summary').innerText.includes('ending')`), false);
+    assert.equal(await page.js(`${body}.innerHTML`), preview);
+    await click(list + '.mc-usage-guide summary');
+    assert.deepEqual(await page.js(`Array.from(${body}.querySelectorAll('h5'), h => h.textContent)`), ['适用场景', '需要提供']);
+    assert.equal(await page.js(`${body}.querySelector('ul li strong').textContent`), '连续长片');
+    assert.equal(await page.js(`${body}.querySelector('ul ul code').textContent`), '16:9');
+    assert.equal(await page.js(`${body}.querySelectorAll('ul ul ol li').length`), 2);
+    assert.equal(await page.js(`Boolean(${body}.querySelector('i,a,img'))`), false);
+    assert.match(await page.js(`${body}.textContent`), /<i>纯文本<\/i>/);
+    for (const width of [1280, 390]) {
+      await page.send('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: width < 680 });
+      await page.js(`${excerpt}.querySelector('summary').focus()`);
+      await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', text: '\r', windowsVirtualKeyCode: 13 });
+      await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+      await wait(`${excerpt}.open`);
+      const full = q(list + 'p.mc-skill-description');
+      assert.equal(await page.js(`${full}.innerText`), description);
+      assert.equal(await page.js(`${full}.scrollHeight <= ${full}.clientHeight + 1`), true);
+      assert.equal(await page.js(`[${body}, ${full}, ${q('.mc-cards-dialog')}, ${q(list + '.mc-usage-guide')}]
+        .every(el => el.scrollWidth <= el.clientWidth + 1)`), true);
+      await click(list + '.mc-skill-excerpt summary');
+      assert.equal(await page.js(`${excerpt}.open`), false);
+    }
+    await click('[data-mc-skill-edit]');
+    await wait(q('[data-mc-skill-meta]'));
+    assert.equal(await page.js(`${q('[data-mc-skill-meta]')}.elements.description.value`), description);
+  });
+});
+
 test('Chromium: shared ZIP via /LumaVision/, personal folder, text, skill-only retry and isolation', {
   timeout: 45_000, skip: skipSkillsBrowser
 }, async t => {

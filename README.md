@@ -55,8 +55,22 @@ npm start
 管理员启用服务并配置可用账号后，从「Muse 对话」开始创作。原对话会继续使用绑定的 Muse 账号。账号暂时不可用时，可以等它恢复，也可以选择「带上下文续聊」。
 
 - 打开「技能库」导入 ZIP、技能文件夹或纯文本 `SKILL.md`。个人技能只有所属账号能查看和使用；管理员可发布、启停全站共享技能。普通用户只能从列表或 `/` 菜单选用已启用的共享技能，不能查看正文、预览文件、复制或下载原包。技能所有者和全站技能的管理员可预览、下载和替换相应技能包。共享技能调用时仍会发往 Muse，模型回复可能引用其中的内容，请勿放入机密。导入会把 `SKILL.md` 头部规范化为 `name`、`slug`、`category`、`description` 四项，其他扩展字段不会出现在下载副本里，请保留原包。
-- 发布全站共享技能前，请把标题和简介写成适合所有用户看到的内容，例如「分镜助手：把创意整理成逐镜头清单」。ZIP 或文件夹未指定技能名称时，首个一级标题可能会用作列表标题；不要在标题或简介中放入敏感信息。
-- 全站共享技能可另外填写公开的「使用说明」（最多 4,000 个字符，支持换行）。管理员在添加技能时勾选全站共享，或在已有共享技能的「编辑 / 重传更新」中填写后点「保存元数据」。建议写明使用场景、需要的素材和一句示例，例如「提供故事梗概和目标时长，试着说：把雨夜重逢拆成 3 个镜头，共 15 秒。」用户在技能库展开「使用说明」即可阅读。留空或清空后不显示。说明独立于短简介，不从文件自动提取，不写入技能包，也不随调用发给 Muse；替换技能内容时保留已保存的说明。
+- 技能简介来自 `description` 或手填内容，规范化成单行后最多 4,000 个 Unicode 码点；超限会提示修改，不会截断保存。`SKILL.md` 规范化前后都须符合 32,000 字符和 128 KiB 的限制。较长的简介默认收起，点「展开简介」可查看全文。旧版已截短的简介无法从下载副本找回，请在「编辑 / 重传更新」中回填原文并保存元数据，或用完整原包替换内容。
+- 发布或更新全站共享技能时，所有可用该技能的用户都能看到**完整简介**。请把标题和简介写成适合所有用户看到的内容，例如「分镜助手：把创意整理成逐镜头清单」。ZIP 或文件夹未指定技能名称时，首个一级标题可能会用作列表标题；不要在标题或简介中放入敏感信息。
+- 全站共享技能可另外填写公开的「使用说明」（最多 4,000 个 UTF-16 代码单元）。管理员在添加技能时勾选全站共享，或在已有共享技能的「编辑 / 重传更新」中填写后点「保存元数据」。建议写明使用场景、需要的素材和一句示例，例如「提供故事梗概和目标时长，试着说：把雨夜重逢拆成 3 个镜头，共 15 秒。」用户在技能库展开「使用说明」即可阅读。留空或清空后不显示。说明独立于技能简介，不从文件自动提取，不写入技能包，也不随调用发给 Muse；替换技能内容时保留已保存的说明。
+  保存前可展开「预览使用说明」查看排版。支持 Markdown 标题、加粗、行内代码和列表（`-` 或 `1.` 开头，缩进两格嵌套），不渲染原始 HTML：
+
+  ```markdown
+  ## 适用场景
+  - 给长片编写**分段提示词**。
+
+  ## 需要提供
+  - **必填**：剧情和目标时长。
+  - **可选**：
+    - 参考图
+    - 画幅比例，如 `16:9` 或 `9:16`
+  ```
+
 - 在输入框键入 `/` 查找快捷提示词和技能，也可输入 `/slug` 选择技能，或在库中点「本轮附带」。每轮最多 3 个技能；ZIP 与参考素材合计最多 10 个附件、100 MiB。原始消息正文最多 64,000 字符，实际发往 Muse 的文本（含技能指令等）最多 120,000 字符。
 - 发送时按当前技能版本保存本轮快照，之后编辑或删除不改变历史消息。技能指令和 ZIP 会发给 Muse，请勿上传密钥或私密资料；LumaVision 不在本机执行包内脚本，也不会因为导入技能放宽工具审批。
 - 快捷模板按站内账号保存在当前浏览器，用于快速填写消息；需要本轮附带的指令或参考文件统一在技能库管理。
@@ -102,7 +116,7 @@ npm start
 - `mail-config.mjs` / `mail.local.json`：启动时读取的本地私有发信配置；配置文件不公开且被 gitignore 忽略。
 - 存储根目录内的 `works/` 和 `media/` 保存作品与附件，`auth/` 保存用户和会话，`generations/` 和 `generated-media/` 保存私有生成记录与原件，`video-jobs/` 保存视频任务。备份时应保留整个存储根目录及其私有服务配置。
 - `tests/uploads.test.mjs`、`tests/account.test.mjs`、`tests/withdrawn.test.mjs`、`tests/studio.test.mjs`、`tests/email.test.mjs`、`tests/gmail.test.mjs`：隔离目录内的上传、注册/登录/改密、图形验证码、邮件发送、账号权限、审核、作品下架与生成投稿来源回归测试。
-- `muse-skills.mjs`、`muse-skills-zip.mjs`、`tests/muse-skills.test.mjs`：技能权限、不可变修订、ZIP 校验及回归测试；服务端技能随存储根目录内的 `muse-chat/skills/` 一并备份。
+- `muse-skills.mjs`、`muse-skills-zip.mjs`、`tests/muse-skills.test.mjs`、`tests/muse-skill-descriptions.test.mjs`：技能权限、不可变修订、ZIP 校验及回归测试；服务端技能随存储根目录内的 `muse-chat/skills/` 一并备份。
 - `scripts/`、`tools/media/`：维护与迁移脚本、可选 FFmpeg 工具及许可说明；`docs/` 中的部署验收记录仅本地保留，不随仓库分发。
 - `deploy/`：空数据起步的 Debian/systemd/Nginx 部署模板与验收步骤；模板不包含凭据、用户数据或线上服务器身份。
 
@@ -250,7 +264,7 @@ node server.mjs
 
 `npm run check` 检查模块语法，`npm test` 运行 Node 回归测试。Windows 下若并发文件写入导致测试不稳定，可用 `node --test --test-concurrency=1` 串行运行。管理后台和注册白名单的专项回归可用 `node --test --test-concurrency=1 tests/admin-users.test.mjs tests/account.test.mjs`。`tests/proxy-request.mjs` 模拟 Nginx 到 Node 的 HTTP 请求，以保留真实 Host 头；账号与邮件测试据此覆盖公网来源、Secure Cookie、名单管理员和演示验证码关闭行为，创作台测试覆盖卡片投稿来源。
 
-单独验证 Muse 可运行 `node --test --test-concurrency=1 tests/muse-accounts.test.mjs tests/muse-chat.test.mjs tests/muse-quota.test.mjs tests/muse-skills.test.mjs`。浏览器用例依赖可用的 Chromium、Chrome 或 Edge。请检查测试输出中的跳过数。测试使用临时存储和模拟上游，不需要真实 Muse 登录态。
+单独验证 Muse 可运行 `node --test --test-concurrency=1 tests/muse-accounts.test.mjs tests/muse-chat.test.mjs tests/muse-quota.test.mjs tests/muse-skills.test.mjs tests/muse-skill-descriptions.test.mjs`。浏览器用例依赖可用的 Chromium、Chrome 或 Edge。请检查测试输出中的跳过数。测试使用临时存储和模拟上游，不需要真实 Muse 登录态。
 
 以下日期记录保留当时的范围和结果；现行登录与部署方式以本页前文和本地部署记录为准。
 

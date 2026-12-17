@@ -199,7 +199,7 @@ function safeHttpUrl(raw) {
   }
 }
 
-function appendInlineNodes(parent, text) {
+function appendInlineNodes(parent, text, allowLinks = true) {
   const tokenRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[([^\]\n]+)\]\(([^)\s]+)\))/g;
   let lastIndex = 0;
   let match;
@@ -221,7 +221,7 @@ function appendInlineNodes(parent, text) {
       em.textContent = token.slice(1, -1);
       parent.append(em);
     } else if (token.startsWith('[')) {
-      const href = safeHttpUrl(match[3]);
+      const href = allowLinks && safeHttpUrl(match[3]);
       if (href) {
         const a = document.createElement('a');
         a.href = href;
@@ -238,6 +238,61 @@ function appendInlineNodes(parent, text) {
   if (lastIndex < text.length) {
     parent.append(document.createTextNode(text.slice(lastIndex)));
   }
+}
+
+// The public usage guide is display-only. Parse a small Markdown subset into
+// text nodes and semantic elements; do not turn pasted links or HTML into controls.
+function renderUsageGuide(text) {
+  const result = document.createDocumentFragment();
+  const stack = [];
+  let paragraph = null;
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) {
+      paragraph = null;
+      continue;
+    }
+    const item = /^(\s*)([-+*]|\d+[.)])\s+(.+)$/.exec(line);
+    if (item) {
+      paragraph = null;
+      const indent = item[1].replaceAll('\t', '    ').length;
+      const tag = /^\d/.test(item[2]) ? 'ol' : 'ul';
+      while (stack.length && stack.at(-1).indent > indent) stack.pop();
+      if (stack.at(-1)?.indent === indent && stack.at(-1).tag !== tag) stack.pop();
+      // Bound the layout depth even for increasingly indented input.
+      if (stack.at(-1)?.indent !== indent && stack.length < 4) {
+        const list = document.createElement(tag);
+        const start = parseInt(item[2], 10);
+        if (tag === 'ol' && start > 1 && start < 1000) list.start = start;
+        (stack.at(-1)?.list.lastElementChild || result).append(list);
+        stack.push({ indent, tag, list });
+      }
+      const li = document.createElement('li');
+      appendInlineNodes(li, item[3], false);
+      stack.at(-1).list.append(li);
+      continue;
+    }
+    if (stack.length && /^\s/.test(line)) {
+      const last = stack.at(-1).list.lastElementChild;
+      last.append('\n');
+      appendInlineNodes(last, line.trimStart(), false);
+      continue;
+    }
+    stack.length = 0;
+    const heading = /^(#{1,6})\s+(.+)$/.exec(line);
+    if (heading) {
+      const title = document.createElement(heading[1].length === 1 ? 'h4' : 'h5');
+      appendInlineNodes(title, heading[2], false);
+      result.append(title);
+      paragraph = null;
+    } else {
+      if (!paragraph) {
+        paragraph = document.createElement('p');
+        result.append(paragraph);
+      } else paragraph.append('\n');
+      appendInlineNodes(paragraph, line, false);
+    }
+  }
+  return result;
 }
 
 function renderInlineBlock(tag, text) {
@@ -1331,7 +1386,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     menu.innerHTML = slashItems.map((item, idx) => {
       const optId = `mc-slash-opt-${idx}`;
       const active = idx === slashActiveIdx;
-      return `<button type="button" id="${optId}" role="option" aria-selected="${active}" class="mc-slash-opt${active ? ' is-active' : ''}" data-mc-slash-idx="${idx}"><code>/${esc(item.slug)}</code><strong>${esc(item.title)}</strong><span>${esc((item.kind === 'skill' ? item.summary : item.content).slice(0, 60))}</span></button>`;
+      return `<button type="button" id="${optId}" role="option" aria-selected="${active}" class="mc-slash-opt${active ? ' is-active' : ''}" data-mc-slash-idx="${idx}"><code>/${esc(item.slug)}</code><strong>${esc(item.title)}</strong><span>${esc(item.kind === 'skill' ? [...item.summary].slice(0, 60).join('') : item.content.slice(0, 60))}</span></button>`;
     }).join('');
     ta.setAttribute('aria-activedescendant', `mc-slash-opt-${slashActiveIdx}`);
     menu.querySelector('.mc-slash-opt.is-active')?.scrollIntoView({ block: 'nearest' });
@@ -1496,17 +1551,26 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         <label class="field">标题<input name="title" maxlength="48" value="${esc(skill?.title || '')}" placeholder="从 SKILL.md 读取"></label>
         <label class="field">快捷指令<input name="slug" maxlength="28" value="${esc(skill?.slug || '')}" placeholder="如 storyboard"></label>
         <label class="field">分类<select name="category">${skill ? '' : '<option value="">自动识别</option>'}${categories(skill?.category)}</select></label>
-        <label class="field">简介<input name="description" maxlength="240" value="${esc(skill?.description || '')}" placeholder="用途或适用场景"></label>
+        <label class="field mc-description-field">简介（最多 4,000 字符）
+          <textarea name="description" rows="3" placeholder="用途或适用场景">${esc(skill?.description || '')}</textarea>
+        </label>
       </div>`;
     }
 
     function guideField(skill) {
-      return `<label class="field mc-guide-field" ${skill ? '' : 'hidden'}>
-        <span>使用说明（公开，选填）</span>
-        <span class="generation-help">向所有可用此技能的用户展示。最多 4,000 个字符，请勿填写私密指令或密钥。</span>
-        <textarea name="usageGuide" rows="5" maxlength="4000" ${skill ? '' : 'disabled'}
-          placeholder="适用场景：把故事拆成分镜。&#10;需要提供：剧情和目标时长。&#10;示例：把「雨夜重逢」拆成 3 个镜头，共 15 秒。">${esc(skill?.usageGuide || '')}</textarea>
-      </label>`;
+      return `<div class="mc-guide-field" ${skill ? '' : 'hidden'}>
+        <label class="field">
+          <span>使用说明（公开，选填）</span>
+          <span class="generation-help">完整简介和使用说明均公开。说明最多 4,000 个字符，请勿填写私密指令或密钥。</span>
+          <span class="generation-help">支持 Markdown：## 标题、**粗体**、&#96;行内代码&#96;、- 列表或 1. 编号。缩进两格可嵌套列表。</span>
+          <textarea name="usageGuide" rows="6" ${skill ? '' : 'disabled'}
+            placeholder="## 适用场景&#10;- 把故事拆成分镜&#10;## 需要提供&#10;- **必填**：剧情和目标时长&#10;- **可选**：&#10;  - 画幅比例，如 &#96;16:9&#96;">${esc(skill?.usageGuide || '')}</textarea>
+        </label>
+        <details class="mc-usage-guide mc-guide-preview">
+          <summary>预览使用说明</summary>
+          <div class="mc-guide-body mc-markdown"></div>
+        </details>
+      </div>`;
     }
 
     function renderSkillUploadPanel(skill = null) {
@@ -1526,10 +1590,24 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           <button type="button" data-mc-skill-tab="text">${skill ? '覆盖为纯文本' : '新建纯文本'}</button>
         </div>
         <div data-mc-skill-source></div>
-        ${!skill && isAdmin ? '<label class="mc-skill-publish"><input type="checkbox" name="global">发布为全站共享技能（普通用户仅可调用，不能查看或下载内容）</label>' : ''}
+        ${!skill && isAdmin ? '<label class="mc-skill-publish"><input type="checkbox" name="global">发布为全站共享技能（普通用户仅可调用，不能查看或下载技能原文件）</label>' : ''}
         ${!skill && isAdmin ? guideField() : ''}
+        ${skill?.scope === 'global' ? '<p class="generation-help">替换后，SKILL.md 中的完整简介将公开显示。请先核对内容。</p>' : ''}
         <div class="mc-card-item-actions"><button type="submit" class="button dark">${skill ? '替换内容' : '保存技能'}</button></div>
       </form>`;
+      const guide = upload.querySelector('[name=usageGuide]');
+      if (guide) {
+        const panel = upload.querySelector('.mc-guide-preview');
+        const update = () => {
+          if (!panel.open) return;
+          const text = guide.value.trim();
+          panel.querySelector('.mc-guide-body').replaceChildren(text.length > 4_000
+            ? '使用说明超过 4,000 个字符，请精简后再预览。'
+            : renderUsageGuide(text || '填写说明后即可预览。'));
+        };
+        panel.addEventListener('toggle', update);
+        guide.addEventListener('input', update);
+      }
       selectSource('zip');
     }
 
@@ -1553,7 +1631,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       } else if (mode === 'text') {
         source.innerHTML = `${editing?.hasBundle ? '<strong class="mc-skill-warning">保存纯文本将清除原有脚本与参考文件</strong>' : ''}
           ${editing ? '' : metadataFields()}
-          <label class="field">SKILL.md<textarea name="skillMd" rows="5" maxlength="32000" required placeholder="粘贴技能说明，可包含 YAML 头部">${esc(editing?.skillMd || '')}</textarea></label>`;
+          <label class="field">SKILL.md<textarea name="skillMd" rows="5" required placeholder="粘贴技能说明，可包含 YAML 头部">${esc(editing?.skillMd || '')}</textarea></label>`;
       } else {
         source.innerHTML = `<label class="mc-skill-dropzone">
           <strong>选择或拖入${mode === 'zip' ? ' ZIP 包' : '技能文件夹'}</strong>
@@ -1581,7 +1659,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       if (event.target.name === 'global') {
         const field = event.target.form.elements.usageGuide;
         field.disabled = !event.target.checked;
-        field.closest('label').hidden = field.disabled;
+        field.closest('.mc-guide-field').hidden = field.disabled;
         return;
       }
       if (busy || event.target.name !== 'files' || !event.target.files?.length) return;
@@ -1648,6 +1726,22 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       if (mounted && session().epoch === epoch) await loadServerSkills();
     }
 
+    function skillDescription(text) {
+      if (!text) return '';
+      const chars = [...text];
+      const full = `<p class="mc-skill-description">${esc(text)}</p>`;
+      if (chars.length <= 160) return full;
+      // Prefer a word boundary for prose; unspaced languages still get an excerpt.
+      const prefix = chars.slice(0, 160).join('');
+      const boundary = prefix.lastIndexOf(' ');
+      const brief = boundary > 100 ? prefix.slice(0, boundary) : prefix;
+      return `<details class="mc-skill-excerpt">
+        <summary><span class="mc-skill-description">${esc(brief.trimEnd())}…</span>
+          <span class="mc-expand-label">展开简介</span><span class="mc-collapse-label">收起简介</span></summary>
+        ${full}
+      </details>`;
+    }
+
     function renderServerSkillsSection() {
       const groups = [['personal', '我的技能'], ['global', '全站共享技能']];
       listing.innerHTML = groups.map(([scope, title]) => {
@@ -1660,10 +1754,10 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
             const attached = attachedSkillIds.has(s.id);
             return `<article class="mc-card-item">
               <div class="mc-card-item-head"><strong>${esc(s.title)}</strong><code>/${esc(s.slug)}</code></div>
-              ${s.description ? `<p class="mc-card-item-body">${esc(s.description)}</p>` : ''}
+              ${skillDescription(s.description)}
               ${global && s.usageGuide ? `<details class="mc-usage-guide">
                 <summary aria-label="使用说明：${esc(s.title)}">使用说明</summary>
-                <p>${esc(s.usageGuide)}</p>
+                <div class="mc-guide-body mc-markdown">${esc(s.usageGuide)}</div>
               </details>` : ''}
               <div class="mc-skill-badges">
                 <span class="mc-scope-tag is-${scope}">${global ? '全站' : '我的'}</span>
@@ -1682,6 +1776,9 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
             </article>`;
           }).join('') || `<p class="generation-help">${serverSkillsLoaded ? '暂无技能。' : '技能库尚未加载。'}</p>`}</div>`;
       }).join('') + '<button type="button" class="button soft" data-mc-skill-refresh>刷新技能库</button>';
+      for (const guide of listing.querySelectorAll('.mc-guide-body')) {
+        guide.replaceChildren(renderUsageGuide(guide.textContent));
+      }
     }
 
     function clearPreview() {

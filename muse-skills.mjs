@@ -10,6 +10,7 @@ export const SKILL_LIMITS = Object.freeze({
   maxBundleZipBytes: 20 * 1024 * 1024,
   maxUncompressedBytes: 40 * 1024 * 1024,
   maxFilesPerSkill: 100,
+  maxDescriptionChars: 4_000,
   maxUsageGuideChars: 4_000,
   maxSkillMdChars: 32_000,
   maxSkillMdBytes: 128 * 1024,
@@ -98,6 +99,20 @@ export function normalizeSkillEntries(rawEntries) {
   return entries;
 }
 
+// YAML emitters often wrap long scalars onto indented lines. Stop at the closing
+// quote (not an escaped quote), or before an ambiguous comment, mapping or list.
+function wrappedDescription(value, lines, start, end) {
+  const parts = [value];
+  for (let i = start; i < end && /^(?:[ \t]|$)/.test(lines[i]); i++) parts.push(lines[i].trim());
+  const raw = parts.join('\n').trim();
+  if (/^["']/.test(raw)) {
+    const quoted = /^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*')(?:[ \t]+#[^\n]*)?(?:\n|$)/s.exec(raw);
+    return quoted ? quoted[1].replace(/\n/g, ' ') : value;
+  }
+  const boundary = parts.findIndex((line, i) => i > 0 && /^(?:#|(?:-|[^:\s]+:)(?:\s|$))/.test(line));
+  return (boundary < 0 ? parts : parts.slice(0, boundary)).join(' ').trim();
+}
+
 // Deliberately limited to the scalar frontmatter used by SKILL.md. No YAML tags or aliases.
 function splitDocument(text) {
   const lines = text.replace(/\r\n?/g, '\n').split('\n');
@@ -105,10 +120,11 @@ function splitDocument(text) {
   const fields = {};
   if (end < 0) return { fields, body: text.trim() };
   for (let i = 1; i < end; i++) {
-    const match = /^(name|description|slug|category):\s*(.*)$/.exec(lines[i]);
+    const match = /^(name|description|slug|category):\s*(.*)$/s.exec(lines[i]);
     if (!match) continue;
     const key = match[1];
     let value = match[2].trim();
+    if (key === 'description' && !/^[>|]/.test(value)) value = wrappedDescription(value, lines, i + 1, end);
     if (key === 'description' && /^[>|][+-]?$/.test(value)) {
       const block = [];
       while (i + 1 < end && /^(?:\s|$)/.test(lines[i + 1])) block.push(lines[++i].trim());
@@ -124,11 +140,12 @@ function splitDocument(text) {
 }
 
 function singleLine(text, max) {
-  return [...text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, ' ').trim()].slice(0, max).join('');
+  const normalized = text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, ' ').trim();
+  return max === undefined ? normalized : [...normalized].slice(0, max).join('');
 }
 
 export function parseSkillDocument(rawMd, overrides = {}) {
-  check(typeof rawMd === 'string', '请提供 SKILL.md 文本。');
+  check(typeof rawMd === 'string' && rawMd.isWellFormed(), '请提供有效的 SKILL.md 文本。');
   const { fields, body } = splitDocument(readSkillText(Buffer.from(rawMd)));
   check(body, '技能 SKILL.md 正文不能为空。');
   const title = singleLine(overrides.title?.trim() || fields.name?.trim() ||
@@ -136,7 +153,11 @@ export function parseSkillDocument(rawMd, overrides = {}) {
   const slug = (overrides.slug?.trim() || fields.slug || title).toLowerCase()
     .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-').replace(/^-+/, '').slice(0, 28).replace(/-+$/, '') || 'skill';
   const category = CATEGORIES.has(overrides.category || fields.category) ? overrides.category || fields.category : 'custom';
-  const description = singleLine(overrides.description ?? fields.description ?? '', 240);
+  // This public field is also written into the canonical SKILL.md and ZIP. Never silently truncate it.
+  const rawDescription = overrides.description ?? fields.description ?? '';
+  check(typeof rawDescription === 'string' && rawDescription.isWellFormed() && !rawDescription.includes('\0'), '技能简介必须是有效文本。');
+  const description = singleLine(rawDescription);
+  check([...description].length <= SKILL_LIMITS.maxDescriptionChars, '技能简介最多 4,000 个字符，请缩短后重试。');
   const skillMd = ['---', 'name: ' + JSON.stringify(title), 'slug: ' + JSON.stringify(slug),
     'category: ' + category, 'description: ' + JSON.stringify(description), '---', '', body, ''].join('\n');
   readSkillText(Buffer.from(skillMd));
@@ -173,7 +194,7 @@ export async function prepareSkillArtifact(payload) {
     check(Array.isArray(payload.entries), '请上传技能文件夹。');
     raw = payload.entries;
   } else {
-    check(mode === 'text' && typeof payload.skillMd === 'string', '请提供 SKILL.md 文本。');
+    check(mode === 'text' && typeof payload.skillMd === 'string' && payload.skillMd.isWellFormed(), '请提供有效的 SKILL.md 文本。');
     raw = [{ path: 'SKILL.md', data: Buffer.from(payload.skillMd) }];
   }
 

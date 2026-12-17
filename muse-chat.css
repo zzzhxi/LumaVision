@@ -311,10 +311,32 @@
 .mc-skill-dropzone input{font:inherit;cursor:pointer}
 .mc-skill-dropzone [data-mc-file-selection]:empty{display:none}
 .mc-skill-publish{display:flex;align-items:center;gap:6px;font-size:12px;color:#3d4a60}
-.mc-guide-field textarea{resize:vertical;min-height:100px;line-height:1.6}
+.mc-description-field{grid-column:1/-1}
+.mc-description-field textarea,.mc-guide-field textarea{resize:vertical;line-height:1.6}
+.mc-guide-field textarea{min-height:120px}
+[data-mc-skills-section] .mc-cards-list{max-height:min(60vh,620px)}
+[data-mc-skills-section] .mc-card-item{flex:none;min-width:0}
+.mc-skill-description{color:#4d576e;font-size:13px;font-weight:400;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
+.mc-skill-excerpt>summary{display:block;list-style:none}
+.mc-skill-excerpt>summary::-webkit-details-marker{display:none}
+.mc-skill-excerpt[open] :is(.mc-expand-label,summary .mc-skill-description),.mc-skill-excerpt:not([open]) .mc-collapse-label{display:none}
+.mc-skill-excerpt summary:hover :is(.mc-expand-label,.mc-collapse-label){text-decoration:underline}
 .mc-usage-guide{min-width:0}
-.mc-usage-guide summary{width:fit-content;cursor:pointer;padding:6px 0;color:#35449b;font-size:13px;font-weight:600}
-.mc-usage-guide p{padding:10px 12px;border-radius:10px;background:#f5f7fb;color:#333e56;font-size:13px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}
+.mc-usage-guide summary,.mc-skill-excerpt summary{width:fit-content;cursor:pointer;padding:6px 0;color:#35449b;font-size:13px;font-weight:600;scroll-margin-top:72px}
+.mc-skill-excerpt summary{max-width:100%;line-height:1.65}
+.mc-skill-excerpt summary :is(.mc-expand-label,.mc-collapse-label){white-space:nowrap}
+.mc-usage-guide summary:focus-visible,.mc-skill-excerpt summary:focus-visible{outline:2px solid #5269bd;outline-offset:2px;border-radius:4px}
+.mc-guide-body{padding:14px 16px;border-radius:10px;background:#f5f7fb;color:#333e56;font-size:14px;line-height:1.75;overflow-wrap:anywhere}
+.mc-guide-body :is(h4,h5){font-size:15px;line-height:1.5;margin:18px 0 8px;color:#202b42}
+.mc-guide-body :is(p,li){white-space:pre-wrap}
+.mc-guide-body p+p{margin-top:10px}
+.mc-guide-body :is(ol,ul){padding-inline-start:1.5em;margin-block:6px}
+.mc-guide-body li+li{margin-top:5px}
+.mc-guide-body li::marker{color:#546485}
+.mc-guide-body strong{font-weight:700;color:#202b42}
+.mc-guide-body code{background:#e4e9f4;color:#344674;white-space:pre-wrap;overflow-wrap:anywhere}
+.mc-guide-body>:first-child{margin-top:0}
+.mc-guide-body>:last-child{margin-bottom:0}
 .mc-skill-warning{color:#ac331f;font-size:12px}
 .mc-skill-notice{position:sticky;bottom:6px;align-self:center;max-width:100%;padding:8px 14px;background:#222a3a;color:#fff;border-radius:12px;font-size:13px}
 .mc-skill-badges,.mc-msg-skills{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;color:#59657c}
@@ -339,8 +361,10 @@ button.mc-msg-skill-badge:hover{text-decoration:underline}
   .mc-cards-dialog .mc-admin-section{padding:12px}
   .mc-cards-dialog .mc-admin-row .field{flex-basis:100%}
   .mc-skill-preview,.mc-skill-fields{grid-template-columns:minmax(0,1fr)}
-  .mc-guide-field textarea{font-size:16px}
-  .mc-usage-guide summary{padding-block:12px}
+  .mc-guide-field textarea,.mc-description-field textarea{font-size:16px}
+  .mc-usage-guide summary,.mc-skill-excerpt summary{padding-block:12px}
+  .mc-guide-body{padding:12px}
+  .mc-guide-body :is(ol,ul){padding-inline-start:1.25em}
   .mc-skill-tree{max-height:165px}
   .mc-skill-preview pre{max-height:240px}
   .mc-skill-tabs button{min-height:40px}
