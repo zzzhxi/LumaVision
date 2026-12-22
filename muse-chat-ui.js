@@ -436,6 +436,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   let activeThread = null;
   let pendingFiles = []; // [{ id, file, url, type }]
   let sending = false;
+  let syncing = false;
   let renamingThreadId = null;
   let drawerOpen = false;
   let draftText = '';
@@ -888,7 +889,9 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       stateChip = '<span class="mc-chip warn">原账号已不可用</span>';
     }
     const hasMsgs = Boolean(activeThread?.messages?.length);
+    const canSync = Boolean(activeThread?.museThreadUrl && activeThread?.status !== 'running');
     const userBtns = [
+      activeThread?.museThreadUrl ? `<button type="button" class="button soft mc-head-btn" data-mc-sync ${!canSync || syncing ? 'disabled' : ''} title="从 Muse 同步最新消息与生成的图片/视频" aria-label="同步 Muse 最新消息">${mcIcon('refresh')}<span>${syncing ? '同步中…' : '同步'}</span></button>` : '',
       hasMsgs ? `<button type="button" class="button soft mc-head-btn" data-mc-handoff title="将最近上下文带到新对话">${mcIcon('arrowRight')}<span>续聊</span></button>` : '',
       hasMsgs ? `<button type="button" class="button soft mc-head-btn ${msgSearchOpen ? 'is-active' : ''}" data-mc-msg-search-toggle aria-pressed="${msgSearchOpen}">${mcIcon('search')}<span>查找</span></button>` : '',
       `<button type="button" class="button soft mc-head-btn ${notifyEnabled ? 'is-active' : ''}" data-mc-notify-toggle aria-pressed="${notifyEnabled}" title="后台完成时提醒">${mcIcon('bell')}<span>${notifyEnabled ? '通知已开' : '完成通知'}</span></button>`
@@ -1105,8 +1108,9 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         const note = document.createElement('div');
         note.className = 'mc-usage-note';
         const hasFiles = msg.attachments?.some(att => att.type === 'document');
-        note.textContent = parts.length ? `本轮消耗额度：${parts.join(' · ')}`
-          : hasFiles ? '文件下载不扣图片或视频额度' : '纯文字回复（不扣额度）';
+        const prefix = msg.synced ? '已从 Muse 同步 · ' : '';
+        note.textContent = prefix + (parts.length ? `本轮消耗额度：${parts.join(' · ')}`
+          : hasFiles ? '文件下载不扣图片或视频额度' : '纯文字回复（不扣额度）');
         bubble.append(note);
 
         const hiddenParts = [];
@@ -1985,6 +1989,46 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     }
   }
 
+  async function handleSync() {
+    if (syncing || sending || !activeThread?.museThreadUrl || activeThread.status === 'running') return;
+    const threadId = activeThread.id;
+    const startEpoch = session().epoch;
+    syncing = true;
+    renderHeader();
+    updateComposerControls();
+    try {
+      const data = await apiJson(`api/muse-chat/threads/${threadId}/sync`, { method: 'POST' });
+      if (!mounted || session().epoch !== startEpoch) return;
+      if (data.quota && statusData) {
+        statusData.quota = data.quota;
+        renderQuotaCard();
+      }
+      if (data.thread) {
+        upsertThreadSummary(data.thread);
+        renderThreadList();
+        if (activeThread?.id === threadId) {
+          activeThread = data.thread;
+          renderMessages({ preserveScroll: false });
+        }
+      }
+      if (data.added > 0) {
+        toast(data.mediaCount > 0 ? `已同步新消息（含 ${data.mediaCount} 个附件）` : '已同步 Muse 最新消息');
+      } else {
+        toast('暂无新的 Muse 消息或附件');
+      }
+    } catch (err) {
+      if (mounted && session().epoch === startEpoch) {
+        toast(err?.message || '同步失败，请稍后重试。');
+      }
+    } finally {
+      syncing = false;
+      if (mounted) {
+        renderHeader();
+        updateComposerControls();
+      }
+    }
+  }
+
   function updateComposerControls() {
     if (!hostEl) return;
     const bannerEl = hostEl.querySelector('[data-mc-banner]');
@@ -2041,10 +2085,10 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
 
     const blocked = isUnavailable || serviceBlocked || noAccount || bothZero;
     if (textarea) textarea.disabled = Boolean(isUnavailable || serviceBlocked);
-    if (attachBtn) attachBtn.disabled = Boolean(isRunning || blocked || sending);
+    if (attachBtn) attachBtn.disabled = Boolean(isRunning || blocked || sending || syncing);
     if (sendBtn) {
       sendBtn.hidden = Boolean(isRunning);
-      sendBtn.disabled = Boolean(sending || blocked || isRunning);
+      sendBtn.disabled = Boolean(sending || syncing || blocked || isRunning);
     }
     if (cancelBtn) {
       cancelBtn.hidden = !isRunning;
@@ -2162,7 +2206,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   }
 
   async function handleSend() {
-    if (sending || !hostEl) return;
+    if (sending || syncing || !hostEl) return;
     const textarea = hostEl.querySelector('[data-mc-input]');
     const rawText = textarea ? textarea.value : draftText;
     const usedSkillIds = [...attachedSkillIds];
@@ -2495,6 +2539,10 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           renderHeader();
           toast(notifyEnabled ? '已开启后台生成完成桌面通知' : '未获得浏览器通知权限，将仅在标签页标题提示');
         }
+        return;
+      }
+      if (btn.matches('[data-mc-sync]')) {
+        void handleSync();
         return;
       }
       if (btn.matches('[data-mc-handoff]')) {

@@ -6,6 +6,7 @@ import { HttpError } from './storage.mjs';
 const THREAD_RE = /^\/api\/muse-chat\/threads\/(mchat-[0-9a-f-]{36})$/;
 const THREAD_MSG_RE = /^\/api\/muse-chat\/threads\/(mchat-[0-9a-f-]{36})\/messages$/;
 const THREAD_CANCEL_RE = /^\/api\/muse-chat\/threads\/(mchat-[0-9a-f-]{36})\/cancel$/;
+const THREAD_SYNC_RE = /^\/api\/muse-chat\/threads\/(mchat-[0-9a-f-]{36})\/sync$/;
 const THREAD_SAVE_GEN_RE = /^\/api\/muse-chat\/threads\/(mchat-[0-9a-f-]{36})\/save-generation$/;
 const MEDIA_RE = /^\/api\/muse-chat\/media\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]{2,5})$/;
 const ADMIN_MEDIA_RE = /^\/api\/admin\/muse-chat\/media\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]{2,5})$/;
@@ -554,6 +555,12 @@ export async function serveMuseChat(req, res, {
   const cancelMatch = THREAD_CANCEL_RE.exec(path);
   if (cancelMatch && req.method === 'POST') {
     sendJson(res, 200, await museChat.cancelTurn(user, cancelMatch[1]));
+    return;
+  }
+
+  const syncMatch = THREAD_SYNC_RE.exec(path);
+  if (syncMatch && req.method === 'POST') {
+    sendJson(res, 200, await museChat.syncThread(user, syncMatch[1]));
     return;
   }
 

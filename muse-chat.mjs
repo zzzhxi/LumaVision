@@ -200,6 +200,7 @@ export function createMuseChat(storageRoot, {
   let configQueue = Promise.resolve();
   const threadLocks = new Map();
   const activeTurnByUser = new Map();
+  const activeSyncThreads = new Set();
   const pendingQuotaThreads = new Map(); // userId -> Set<threadId>
   const deletionJobs = new Map();
   const mediaOwners = new Map(); // fileName -> { authorId, mime, name, type, path }
@@ -518,6 +519,166 @@ export function createMuseChat(storageRoot, {
     return clean;
   }
 
+  function collectThreadMediaStats(thread) {
+    const priorMediaHashes = [];
+    const priorUploadHashes = [];
+    let expectedMediaCount = 0;
+    let expectedTotalMediaCount = 0;
+    for (const msg of thread?.messages || []) {
+      if (msg.role === 'user') {
+        for (const att of msg.attachments || []) {
+          if (att?.sha256 && !priorUploadHashes.includes(att.sha256)) {
+            priorUploadHashes.push(att.sha256);
+          }
+        }
+        continue;
+      }
+      if (msg.role !== 'assistant') continue;
+      for (const att of msg.attachments || []) {
+        if (att.type === 'image' || att.type === 'video') {
+          expectedMediaCount++;
+          expectedTotalMediaCount++;
+        } else if (att.type === 'document') {
+          expectedTotalMediaCount++;
+        }
+        if (att?.sha256 && !priorMediaHashes.includes(att.sha256)) {
+          priorMediaHashes.push(att.sha256);
+        }
+      }
+      expectedTotalMediaCount += Number(msg.usage?.hiddenImages || 0) + Number(msg.usage?.hiddenVideos || 0);
+    }
+    return { priorMediaHashes, priorUploadHashes, expectedMediaCount, expectedTotalMediaCount };
+  }
+
+  async function stageDeliveredMedia(items, quotaSnap, committedFiles) {
+    const deliveredAttachments = [];
+    let deliveredImages = 0;
+    let deliveredVideos = 0;
+    let hiddenImages = 0;
+    let hiddenVideos = 0;
+    let extraMissing = 0;
+    let extraMissingVideo = 0;
+    for (const item of items || []) {
+      const isVideoItem = item.type === 'video' || String(item.mime || '').toLowerCase().startsWith('video/');
+      const info = await stat(item.tempPath).catch(() => null);
+      if (!info?.isFile() || !info.size) {
+        extraMissing++;
+        if (isVideoItem) extraMissingVideo++;
+        continue;
+      }
+      const isFile = item.type === 'document';
+      let mime = isFile ? 'application/octet-stream' : String(item.mime || '').toLowerCase();
+      let isVideo = mime.startsWith('video/');
+      if (!isFile) {
+        const fh = await open(item.tempPath, 'r').catch(() => null);
+        let head = Buffer.alloc(0);
+        if (fh) {
+          try {
+            const buf = Buffer.allocUnsafe(Math.min(512, info.size));
+            const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+            head = buf.subarray(0, bytesRead);
+          } finally {
+            await fh.close();
+          }
+        }
+        const sniffed = sniffAttachmentMime(head, item.name || item.tempPath, mime);
+        if (!sniffed || (isVideo ? !sniffed.startsWith('video/') : !sniffed.startsWith('image/'))) {
+          extraMissing++;
+          if (isVideo || isVideoItem) extraMissingVideo++;
+          await unlink(item.tempPath).catch(() => {});
+          continue;
+        }
+        mime = sniffed;
+        isVideo = mime.startsWith('video/');
+      }
+      const allowed = isFile || (isVideo ? quotaSnap.allowVideoDelivery : quotaSnap.allowImageDelivery);
+      if (!allowed) {
+        if (isVideo) hiddenVideos++;
+        else hiddenImages++;
+        await unlink(item.tempPath).catch(() => {});
+        continue;
+      }
+      const rawExt = extname(item.tempPath).toLowerCase();
+      const ext = isFile
+        ? '.bin'
+        : MIME_TO_EXT[mime] || (/^\.[a-z0-9]{2,5}$/.test(rawExt) ? rawExt : (isVideo ? '.mp4' : '.png'));
+      const mediaName = `${randomUUID()}${ext}`;
+      const dstPath = join(mediaDir, mediaName);
+      await copyFile(item.tempPath, dstPath);
+      committedFiles.push({ mediaName, dstPath });
+      const sha256 = item.sha256 || createHash('sha256').update(await readFile(dstPath)).digest('hex');
+      let duration = null;
+      if (isVideo) {
+        duration = Number.isFinite(item.duration) && item.duration > 0 ? item.duration : null;
+        if (duration === null) {
+          duration = await readVideoDuration(dstPath, mime);
+        }
+        deliveredVideos += videoQuotaUnits(duration);
+      } else if (!isFile) {
+        deliveredImages++;
+      }
+      deliveredAttachments.push({
+        id: mediaName,
+        url: `/api/muse-chat/media/${mediaName}`,
+        type: isFile ? 'document' : isVideo ? 'video' : 'image',
+        mime: mime || EXT_TO_MIME[ext.toLowerCase()] || (isVideo ? 'video/mp4' : 'image/png'),
+        name: isFile ? referenceFileName(item.name) : String(item.name || `muse-${isVideo ? 'video' : 'image'}${ext}`).slice(0, 180),
+        size: info.size,
+        duration,
+        width: item.width ?? null,
+        height: item.height ?? null,
+        sha256,
+        savedGenerationId: null
+      });
+    }
+    return { deliveredAttachments, deliveredImages, deliveredVideos, hiddenImages, hiddenVideos, extraMissing, extraMissingVideo };
+  }
+
+  function buildSyncedMessage(catchUp, staged, ts) {
+    const totalMissing = (catchUp.missing || 0) + staged.extraMissing;
+    const msg = {
+      id: `msg-${randomUUID()}`,
+      turnId: `msync-${randomUUID()}`,
+      role: 'assistant',
+      synced: true,
+      text: catchUp.text || '',
+      attachments: staged.deliveredAttachments,
+      stage: 'completed',
+      usage: {
+        images: staged.deliveredImages,
+        videos: staged.deliveredVideos,
+        hiddenImages: staged.hiddenImages,
+        hiddenVideos: staged.hiddenVideos
+      },
+      error: totalMissing ? `有 ${totalMissing} 个 Muse 附件未能读取，已保留其余回复。` : null,
+      createdAt: ts,
+      updatedAt: ts
+    };
+    return msg;
+  }
+
+  function logMissingAttachments(label, turnId, source, extraMissing) {
+    if (!source?.missing && !extraMissing) return;
+    const stages = {};
+    for (const phase of ['file_control', 'file_editor', 'file_download', 'file_read', 'video_preview', 'media_source', 'media_download', 'media_validation']) {
+      const count = source?.missingByStage?.[phase];
+      if (Number.isSafeInteger(count) && count > 0) stages[phase] = count;
+    }
+    if (extraMissing) stages.delivery_validation = extraMissing;
+    console.warn(label, turnId, (source?.missing || 0) + extraMissing, JSON.stringify(stages));
+  }
+
+  function isSyncableCatchUp(catchUp, staged) {
+    if (!catchUp) return false;
+    return Boolean(
+      (catchUp.text || '').trim() ||
+      staged.deliveredAttachments.length ||
+      staged.hiddenImages ||
+      staged.hiddenVideos ||
+      (catchUp.missing || 0) + staged.extraMissing
+    );
+  }
+
   function creatorThreadView(thread) {
     if (!thread || typeof thread !== 'object') return thread;
     return {
@@ -705,6 +866,9 @@ export function createMuseChat(storageRoot, {
         if (thread.status === 'running') {
           throw httpError(409, '该对话正在运行中，请先停止后再删除。', 'thread_busy');
         }
+        if (activeSyncThreads.has(threadId)) {
+          throw httpError(409, '该对话正在同步最新消息，请稍后再删除。', 'thread_busy');
+        }
         await settleThreadQuota(thread);
         const candidateIds = new Set();
         for (const msg of thread.messages || []) {
@@ -791,6 +955,9 @@ export function createMuseChat(storageRoot, {
       }
 
       requireOpen();
+      if (activeSyncThreads.has(threadId)) {
+        throw httpError(409, '该对话正在同步最新消息，请稍后再发送。', 'thread_busy');
+      }
       if (activeTurnByUser.has(user.id)) {
         throw httpError(429, '你已有 Muse 对话正在进行中，请等待完成或先停止。', 'user_busy');
       }
@@ -982,17 +1149,7 @@ export function createMuseChat(storageRoot, {
       const triedAccountIds = new Set([initialAccount.id]);
       const failedProxyIds = new Set();
       const isNewConversation = !localThread.museThreadUrl;
-      const priorMediaHashes = [];
-      let expectedMediaCount = 0;
-      for (const msg of localThread.messages || []) {
-        if (msg.role !== 'assistant') continue;
-        for (const att of msg.attachments || []) {
-          if (att.type === 'image' || att.type === 'video') expectedMediaCount++;
-          if (att?.sha256 && !priorMediaHashes.includes(att.sha256)) {
-            priorMediaHashes.push(att.sha256);
-          }
-        }
-      }
+      const { priorMediaHashes, priorUploadHashes, expectedMediaCount, expectedTotalMediaCount } = collectThreadMediaStats(localThread);
       const engineAttachments = userAttachments.map(att => ({
         path: join(mediaDir, att.id),
         ext: extname(att.id),
@@ -1093,7 +1250,9 @@ export function createMuseChat(storageRoot, {
               threadUrl: localThread.museThreadUrl || null,
               expectedBubbleCount: localThread.museBubbleCount || 0,
               expectedMediaCount,
+              expectedTotalMediaCount,
               knownMediaHashes: priorMediaHashes,
+              knownUploadHashes: priorUploadHashes,
               prompt,
               attachments: engineAttachments,
               timeoutMs: config.turnTimeoutSec * 1000,
@@ -1200,89 +1359,27 @@ export function createMuseChat(storageRoot, {
         }
 
         const committedFiles = [];
-        const deliveredAttachments = [];
-        let deliveredImages = 0;
-        let deliveredVideos = 0;
+        let deliveredAttachments = [];
         let hiddenImages = 0;
         let hiddenVideos = 0;
         let extraMissing = 0;
         let extraMissingVideo = 0;
+        let syncMsg = null;
+        let catchUpStaged = null;
         let deliveryCommitted = false;
 
         try {
-          for (const item of result.media || []) {
-            const isVideoItem = item.type === 'video' || String(item.mime || '').toLowerCase().startsWith('video/');
-            const info = await stat(item.tempPath).catch(() => null);
-            if (!info?.isFile() || !info.size) {
-              extraMissing++;
-              if (isVideoItem) extraMissingVideo++;
-              continue;
-            }
-            const isFile = item.type === 'document';
-            let mime = isFile ? 'application/octet-stream' : String(item.mime || '').toLowerCase();
-            let isVideo = mime.startsWith('video/');
-            if (!isFile) {
-              const fh = await open(item.tempPath, 'r').catch(() => null);
-              let head = Buffer.alloc(0);
-              if (fh) {
-                try {
-                  const buf = Buffer.allocUnsafe(Math.min(512, info.size));
-                  const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
-                  head = buf.subarray(0, bytesRead);
-                } finally {
-                  await fh.close();
-                }
-              }
-              const sniffed = sniffAttachmentMime(head, item.name || item.tempPath, mime);
-              if (!sniffed || (isVideo ? !sniffed.startsWith('video/') : !sniffed.startsWith('image/'))) {
-                extraMissing++;
-                if (isVideo || isVideoItem) extraMissingVideo++;
-                await unlink(item.tempPath).catch(() => {});
-                continue;
-              }
-              mime = sniffed;
-              isVideo = mime.startsWith('video/');
-            }
-            const allowed = isFile || (isVideo ? quotaSnap.allowVideoDelivery : quotaSnap.allowImageDelivery);
-            if (!allowed) {
-              if (isVideo) hiddenVideos++;
-              else hiddenImages++;
-              await unlink(item.tempPath).catch(() => {});
-              continue;
-            }
-            const rawExt = extname(item.tempPath).toLowerCase();
-            const ext = isFile
-              ? '.bin'
-              : MIME_TO_EXT[mime] || (/^\.[a-z0-9]{2,5}$/.test(rawExt) ? rawExt : (isVideo ? '.mp4' : '.png'));
-            const mediaName = `${randomUUID()}${ext}`;
-            const dstPath = join(mediaDir, mediaName);
-            await copyFile(item.tempPath, dstPath);
-            committedFiles.push({ mediaName, dstPath });
-            const sha256 = item.sha256 || createHash('sha256').update(await readFile(dstPath)).digest('hex');
-            let duration = null;
-            if (isVideo) {
-              duration = Number.isFinite(item.duration) && item.duration > 0 ? item.duration : null;
-              if (duration === null) {
-                duration = await readVideoDuration(dstPath, mime);
-              }
-              deliveredVideos += videoQuotaUnits(duration);
-            } else if (!isFile) {
-              deliveredImages++;
-            }
-            deliveredAttachments.push({
-              id: mediaName,
-              url: `/api/muse-chat/media/${mediaName}`,
-              type: isFile ? 'document' : isVideo ? 'video' : 'image',
-              mime: mime || EXT_TO_MIME[ext.toLowerCase()] || (isVideo ? 'video/mp4' : 'image/png'),
-              name: isFile ? referenceFileName(item.name) : String(item.name || `muse-${isVideo ? 'video' : 'image'}${ext}`).slice(0, 180),
-              size: info.size,
-              duration,
-              width: item.width ?? null,
-              height: item.height ?? null,
-              sha256,
-              savedGenerationId: null
-            });
+          if (result.catchUp) {
+            catchUpStaged = await stageDeliveredMedia(result.catchUp.media || [], quotaSnap, committedFiles);
           }
+          const staged = await stageDeliveredMedia(result.media || [], quotaSnap, committedFiles);
+          deliveredAttachments = staged.deliveredAttachments;
+          const deliveredImages = staged.deliveredImages;
+          const deliveredVideos = staged.deliveredVideos;
+          hiddenImages = staged.hiddenImages;
+          hiddenVideos = staged.hiddenVideos;
+          extraMissing = staged.extraMissing;
+          extraMissingVideo = staged.extraMissingVideo;
 
           await withThreadLock(threadId, async () => {
             const t = await readThreadRaw(user.id, threadId);
@@ -1296,6 +1393,18 @@ export function createMuseChat(storageRoot, {
             }
             t.status = 'idle';
             t.activeTurnId = null;
+            const ts = now();
+            if (catchUpStaged && isSyncableCatchUp(result.catchUp, catchUpStaged)) {
+              syncMsg = buildSyncedMessage(result.catchUp, catchUpStaged, ts);
+              if (catchUpStaged.deliveredImages || catchUpStaged.deliveredVideos || catchUpStaged.hiddenImages || catchUpStaged.hiddenVideos) {
+                syncMsg.pendingQuotaDate = quotaSnap.acceptedDate;
+              }
+              const idx = t.messages.findIndex(m => m.id === assistantMessageId);
+              const insertAt = idx > 0 && t.messages[idx - 1]?.turnId === turnId && t.messages[idx - 1]?.role === 'user'
+                ? idx - 1
+                : (idx >= 0 ? idx : t.messages.length);
+              t.messages.splice(insertAt, 0, syncMsg);
+            }
             const msg = t.messages.find(m => m.id === assistantMessageId);
             if (msg) {
               msg.text = result.text || '';
@@ -1312,13 +1421,14 @@ export function createMuseChat(storageRoot, {
               }
               const totalMissing = (result.missing || 0) + extraMissing;
               msg.error = totalMissing ? `有 ${totalMissing} 个 Muse 附件未能读取，已保留其余回复。` : null;
-              msg.updatedAt = now();
+              msg.updatedAt = ts;
             }
             t.version = (t.version || 1) + 1;
-            t.updatedAt = now();
+            t.updatedAt = ts;
             await writeThread(t, msg);
+            if (syncMsg) await recordRun(t, syncMsg);
             deliveryCommitted = true;
-            if (msg?.pendingQuotaDate) {
+            if (msg?.pendingQuotaDate || syncMsg?.pendingQuotaDate) {
               addPendingQuotaThread(user.id, threadId);
               await settleThreadQuota(t);
             }
@@ -1346,14 +1456,17 @@ export function createMuseChat(storageRoot, {
             return;
           }
         }
-        if (result.missing || extraMissing) {
-          const stages = {};
-          for (const phase of ['file_control', 'file_editor', 'file_download', 'file_read', 'video_preview', 'media_source', 'media_download', 'media_validation']) {
-            const count = result.missingByStage?.[phase];
-            if (Number.isSafeInteger(count) && count > 0) stages[phase] = count;
-          }
-          if (extraMissing) stages.delivery_validation = extraMissing;
-          console.warn('Muse 附件读取未完成', turnId, (result.missing || 0) + extraMissing, JSON.stringify(stages));
+        if (syncMsg) {
+          logMissingAttachments('Muse 同步补拉附件未完成', syncMsg.turnId, result.catchUp, catchUpStaged?.extraMissing || 0);
+        }
+        logMissingAttachments('Muse 附件读取未完成', turnId, result, extraMissing);
+        if (!deliveredAttachments.length && (result.exitReason === 'grace_expired' || result.pendingKind)) {
+          console.info('Muse 回复等待结束未附带新媒体', turnId, JSON.stringify({
+            exitReason: result.exitReason || 'stable',
+            pendingKind: result.pendingKind || null,
+            rawAttCount: result.rawAttCount ?? 0,
+            missing: (result.missing || 0) + extraMissing
+          }));
         }
         const successCheck = {
           ok: true,
@@ -1424,6 +1537,187 @@ export function createMuseChat(storageRoot, {
           await rm(result.downloadDir, { recursive: true, force: true }).catch(() => {});
         }
         if (currentAccount) accounts.release(currentAccount.id);
+        schedulerLease?.();
+      }
+    },
+    async syncThread(user, threadId) {
+      await ready;
+      requireEnabledFor(user);
+      await settlePendingQuota(user.id);
+      const initial = await readThreadRaw(user.id, threadId);
+      if (initial.status === 'running') {
+        throw httpError(409, '该对话正在运行中，请等待当前回复完成。', 'thread_busy');
+      }
+      if (!initial.museThreadUrl || !initial.accountId) {
+        return {
+          synced: false,
+          added: 0,
+          mediaCount: 0,
+          thread: creatorThreadView(initial),
+          quota: await quota.status(user.id)
+        };
+      }
+      if (typeof engine.syncThread !== 'function') {
+        throw httpError(501, '当前驱动不支持同步会话。');
+      }
+      if (activeTurnByUser.has(user.id)) {
+        throw httpError(409, '你当前有正在进行的 Muse 对话，请稍后再同步。', 'user_busy');
+      }
+      if (activeSyncThreads.has(threadId)) {
+        throw httpError(409, '该对话正在同步最新消息，请稍候。', 'thread_busy');
+      }
+      activeSyncThreads.add(threadId);
+      const syncId = `msync-${randomUUID()}`;
+      const schedulerLease = (() => {
+        try {
+          return scheduler?.acquire('muse-chat-sync', user.id, syncId);
+        } catch (err) {
+          activeSyncThreads.delete(threadId);
+          throw err;
+        }
+      })();
+      let account = null;
+      let syncRes = null;
+      const committedFiles = [];
+      let deliveryCommitted = false;
+      try {
+        try {
+          account = await accounts.acquire({ accountId: initial.accountId });
+        } catch (err) {
+          if (err instanceof MuseAccountUnavailableError) {
+            throw httpError(409, '该对话绑定的 Muse 账号当前忙碌或暂不可用，请稍后重试。', 'account_busy');
+          }
+          if (isMuseProxyError(err)) {
+            throw httpError(503, PROXY_PUBLIC_MESSAGE, 'proxy_unavailable');
+          }
+          throw err;
+        }
+        const frozenRoute = account.route;
+        const { priorMediaHashes, priorUploadHashes, expectedMediaCount, expectedTotalMediaCount } = collectThreadMediaStats(initial);
+        const qStatus = await quota.status(user.id);
+        const quotaSnap = {
+          acceptedDate: qStatus.date,
+          exempt: Boolean(qStatus.exempt),
+          imageRemaining: qStatus.image?.remaining ?? null,
+          videoRemaining: qStatus.video?.remaining ?? null,
+          allowImageDelivery: Boolean(qStatus.exempt || (qStatus.image?.remaining ?? 0) > 0),
+          allowVideoDelivery: Boolean(qStatus.exempt || (qStatus.video?.remaining ?? 0) > 0)
+        };
+        try {
+          await accounts.renewSession(account.id, { wakeVm: true, route: frozenRoute });
+        } catch (renewErr) {
+          if (renewErr instanceof MuseAuthError || isMuseProxyError(renewErr)) throw renewErr;
+        }
+        const refreshed = await accounts.getInternal(account.id);
+        account = { ...refreshed, route: frozenRoute };
+
+        syncRes = await engine.syncThread({
+          account,
+          route: frozenRoute,
+          threadUrl: initial.museThreadUrl,
+          expectedBubbleCount: initial.museBubbleCount || 0,
+          expectedMediaCount,
+          expectedTotalMediaCount,
+          knownMediaHashes: priorMediaHashes,
+          knownUploadHashes: priorUploadHashes
+        });
+
+        let staged = null;
+        if (syncRes?.catchUp) {
+          staged = await stageDeliveredMedia(syncRes.catchUp.media || [], quotaSnap, committedFiles);
+        }
+
+        let added = 0;
+        let mediaCount = 0;
+        let syncMsg = null;
+        const savedThread = await withThreadLock(threadId, async () => {
+          const t = await readThreadRaw(user.id, threadId);
+          if (t.status === 'running') {
+            throw httpError(409, '该对话正在运行中，请等待当前回复完成。', 'thread_busy');
+          }
+          if (staged && isSyncableCatchUp(syncRes.catchUp, staged)) {
+            const ts = now();
+            syncMsg = buildSyncedMessage(syncRes.catchUp, staged, ts);
+            syncMsg.turnId = syncId;
+            if (staged.deliveredImages || staged.deliveredVideos || staged.hiddenImages || staged.hiddenVideos) {
+              syncMsg.pendingQuotaDate = quotaSnap.acceptedDate;
+            }
+            t.messages.push(syncMsg);
+            if (Number.isInteger(syncRes.museBubbleCount)) {
+              t.museBubbleCount = Math.max(t.museBubbleCount || 0, syncRes.museBubbleCount);
+            }
+            t.version = (t.version || 1) + 1;
+            t.updatedAt = ts;
+            await writeThread(t, syncMsg);
+            deliveryCommitted = true;
+            added = 1;
+            mediaCount = staged.deliveredAttachments.length;
+            if (syncMsg.pendingQuotaDate) {
+              addPendingQuotaThread(user.id, threadId);
+              await settleThreadQuota(t);
+            }
+          }
+          return t;
+        });
+
+        if (syncMsg) {
+          logMissingAttachments('Muse 手动同步附件未完成', syncMsg.turnId, syncRes.catchUp, staged?.extraMissing || 0);
+        }
+        const successCheck = {
+          ok: true,
+          category: 'ok',
+          checkedAt: Math.floor(now() / 1000),
+          routeSig: routeSignature(frozenRoute),
+          sessionGen: account.session_gen || 0
+        };
+        if (syncRes?.quota) {
+          await accounts.recordQuota(account.id, syncRes.quota, {
+            ok: true,
+            note: syncRes.quota.exhausted ? '官网额度已用尽' : '',
+            rotatedCookies: syncRes.rotatedCookies,
+            rotatedExpiries: syncRes.rotatedExpiries,
+            rotatedEntries: syncRes.rotatedEntries,
+            rotatedCookiesSnapshotKind: syncRes.rotatedCookiesSnapshotKind,
+            expectedCookieRev: account.cookie_rev ?? 0,
+            synced: true,
+            proxyCheck: successCheck
+          }).catch(() => {});
+        } else if (syncRes?.rotatedCookies && Object.keys(syncRes.rotatedCookies).length) {
+          await accounts.recordOutcome(account.id, {
+            ok: true,
+            rotatedCookies: syncRes.rotatedCookies,
+            rotatedExpiries: syncRes.rotatedExpiries,
+            rotatedEntries: syncRes.rotatedEntries,
+            rotatedCookiesSnapshotKind: syncRes.rotatedCookiesSnapshotKind,
+            expectedCookieRev: account.cookie_rev ?? 0,
+            synced: true,
+            proxyCheck: successCheck
+          }).catch(() => {});
+        }
+        return {
+          synced: true,
+          added,
+          mediaCount,
+          thread: creatorThreadView(savedThread),
+          quota: await quota.status(user.id)
+        };
+      } catch (err) {
+        if (!deliveryCommitted) {
+          await Promise.all(committedFiles.map(f => unlink(f.dstPath).catch(() => {})));
+        }
+        if (err instanceof MuseAuthError && account) {
+          await accounts.recordOutcome(account.id, { ok: false, note: err.message }).catch(() => {});
+        }
+        if (isMuseProxyError(err)) {
+          throw httpError(503, PROXY_PUBLIC_MESSAGE, 'proxy_unavailable');
+        }
+        throw err;
+      } finally {
+        if (syncRes?.downloadDir) {
+          await rm(syncRes.downloadDir, { recursive: true, force: true }).catch(() => {});
+        }
+        if (account) accounts.release(account.id);
+        activeSyncThreads.delete(threadId);
         schedulerLease?.();
       }
     },

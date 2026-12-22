@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../server.mjs';
 import { createMuseChat } from '../muse-chat.mjs';
 import { MuseAuthError } from '../muse-accounts.mjs';
-import { MuseCancelledError, MuseQuotaExhaustedError, attachMuseReferences, extractMuseReplyMedia, filterNewAttachments, museSideThreadUrl, parseMp4Duration, validateAttachment, waitForMuseReply } from '../muse-engine.mjs';
+import { MuseCancelledError, MuseQuotaExhaustedError, attachMuseReferences, classifyPendingMediaReply, extractMuseReplyMedia, filterNewAttachments, museSideThreadUrl, parseMp4Duration, validateAttachment, waitForMuseReply } from '../muse-engine.mjs';
 import { HttpError } from '../storage.mjs';
 
 const parent = resolve('test-results');
@@ -710,6 +710,105 @@ test('Muse waits for a delayed attachment after a resend, but completes ordinary
     const reply = await waitForMuseReply(page, { ...opts, timeoutMs: 15500 });
     assert.match(reply.lastText, /重新发一次/);
     assert.equal(reply.finalAtts.length, 1);
+  });
+});
+
+test('classifyPendingMediaReply distinguishes in-progress bubbles, artifact resends, and terminal replies', () => {
+  assert.equal(classifyPendingMediaReply('清晨海面这段我来生成，先确认一下可用的视频工具。'), 'in_progress');
+  assert.equal(classifyPendingMediaReply('正在为您生成这段海边日出短视频。'), 'in_progress');
+  assert.equal(classifyPendingMediaReply('直接为你生成这段 5 秒海边日出视频。'), 'in_progress');
+  assert.equal(classifyPendingMediaReply('好的，给你生成这段日出视频。'), 'in_progress');
+  assert.equal(classifyPendingMediaReply('正在为您生成，请稍等。'), 'in_progress');
+  assert.equal(classifyPendingMediaReply('好的，正在处理中。'), 'in_progress');
+  assert.equal(classifyPendingMediaReply("I'm generating the video for you now."), 'in_progress');
+  assert.equal(classifyPendingMediaReply('Let me check available video tools first.'), 'in_progress');
+  assert.equal(classifyPendingMediaReply('在这里，刚才那条可能没显示出来，我重新发一次。'), 'artifact_pending');
+  assert.equal(classifyPendingMediaReply('视频已经生成好了。'), 'artifact_pending');
+
+  // Terminal / refusal / ordinary / structured replies must not hold the reply open.
+  assert.equal(classifyPendingMediaReply('这是普通文字回复。'), null);
+  assert.equal(classifyPendingMediaReply('清晨海面这段我来生成，先确认一下可用的视频工具。\n\n抱歉，视频生成服务在您当前地区暂不可用。'), null);
+  assert.equal(classifyPendingMediaReply('您希望这段视频是什么风格和时长？'), null);
+  assert.equal(classifyPendingMediaReply('正在为您准备视频工具，请先提供画面描述。'), null);
+  assert.equal(classifyPendingMediaReply('我可以帮您生成视频和图片。'), null);
+  assert.equal(classifyPendingMediaReply('我可以帮你生成视频和图片。'), null);
+  assert.equal(classifyPendingMediaReply('直接为你生成这段视频的拍摄脚本。'), null);
+  assert.equal(classifyPendingMediaReply('- 正在生成视频：示例步骤\n- 导出成片'), null);
+  assert.equal(classifyPendingMediaReply('```js\n// generating video\n```'), null);
+  assert.equal(classifyPendingMediaReply('无法为您生成该视频，请检查参数。'), null);
+  assert.equal(classifyPendingMediaReply('根据这张 18 秒分镜，我来为你生成这支《黄昏便利店》短片 — 先确认生成方式，马上开做。'), 'in_progress');
+  assert.equal(classifyPendingMediaReply('好，这次我已经把你补齐的 **12 格分镜图、女主参考表、紫禁城雪景设定图** 一起提交生成了。\n\n会严格按 12 格顺序走。\n\n生成结果一回来我就发你；如果服务还是被地区限制拦下，我也会直接告诉你，不会再让你白等。'), 'in_progress');
+  assert.equal(classifyPendingMediaReply('在生成，还没结束。\n\n已经跑了大约 5 分钟，目前没有报错，也还没有成片返回。你不用一直等在这里，结果一出来我会直接把视频发到这个对话里。'), 'in_progress');
+  assert.equal(classifyPendingMediaReply('已经完成了 ✅ 就是上面那支 18 秒成片，我再发一次方便你打开。'), 'artifact_pending');
+  assert.equal(classifyPendingMediaReply('没有在运行了，已经生成完了。刚才那条可能没显示出来，我重新发你一次。\n\n这是封面。\n\n这是 45 秒成片，12 个镜头齐全，约 4.9 MB。\n\n这次能看到吗？'), 'artifact_pending');
+  assert.equal(classifyPendingMediaReply('抱歉，刚才那组图可能没正常显示。我重新转成 JPG 再发一次。\n\n这是 12 格分镜图。'), 'artifact_pending');
+});
+
+test('Muse waits through an in-progress media bubble until the clip arrives, and exits promptly on refusal', {
+  timeout: 30_000, skip: skipBrowser
+}, async t => {
+  const root = await mkdtemp(join(parent, 'muse-in-progress-bubble-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { MUSE_PAGE_INIT_JS } = await import('../muse-engine.mjs');
+  await withBrowser(root, 'http://127.0.0.1', 'luma_session=test', async page => {
+    await page.js(MUSE_PAGE_INIT_JS);
+    const setBubbles = texts => page.js(`(texts => {
+      const main = document.createElement('main');
+      const u = document.createElement('div');
+      u.className = 'hatch-chat-groupable-bubble chat-user-bubble';
+      u.textContent = '帮我生成一个海边日出短视频';
+      main.append(u);
+      for (const t of texts) {
+        const b = document.createElement('div');
+        b.className = 'hatch-chat-groupable-bubble hatch-agent-bubble-bg';
+        b.textContent = t;
+        main.append(b);
+      }
+      document.body.innerHTML = '';
+      document.body.append(main);
+    })(${JSON.stringify(texts)})`);
+
+    // 1. Intermediate Chinese bubble stays open past ordinary quiet window until 2nd bubble + mp4 appear.
+    await setBubbles(['清晨海面这段我来生成，先确认一下可用的视频工具。']);
+    await page.js(`setTimeout(() => {
+      const main = document.querySelector('main');
+      const b2 = document.createElement('div');
+      b2.className = 'hatch-chat-groupable-bubble hatch-agent-bubble-bg';
+      b2.textContent = '海边日出短视频已完成。';
+      main.append(b2);
+      const box = document.createElement('span');
+      box.dataset.testid = 'hatch-chat-attachment-presentation-file';
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob(['1234ftypisom']));
+      a.download = 'sunrise.mp4';
+      a.textContent = 'sunrise';
+      box.append(a);
+      main.append(box);
+    }, 6200)`);
+    const reply = await waitForMuseReply(page, {
+      baseUserCount: 0, baseAgentCount: 0, baselineSrcs: new Set(), timeoutMs: 15_500
+    });
+    assert.match(reply.lastText, /先确认一下可用的视频工具/);
+    assert.match(reply.lastText, /已完成/);
+    assert.equal(reply.finalAtts.length, 1);
+
+    // 2. If a refusal bubble follows an in-progress bubble, exit immediately on the normal stable window.
+    await setBubbles(['正在为您生成这段海边日出短视频。']);
+    await page.js(`setTimeout(() => {
+      const b2 = document.createElement('div');
+      b2.className = 'hatch-chat-groupable-bubble hatch-agent-bubble-bg';
+      b2.textContent = '抱歉，视频生成服务在您当前地区暂不可用。';
+      document.querySelector('main').append(b2);
+    }, 1000)`);
+    const startedAt = Date.now();
+    const refused = await waitForMuseReply(page, {
+      baseUserCount: 0, baseAgentCount: 0, baselineSrcs: new Set(),
+      timeoutMs: 12_000, inProgressMediaGraceMs: 120_000
+    });
+    const elapsedMs = Date.now() - startedAt;
+    assert.match(refused.lastText, /暂不可用/);
+    assert.equal(refused.finalAtts.length, 0);
+    assert.ok(elapsedMs < 11_000, `expected refusal to finish promptly, took ${elapsedMs}ms`);
   });
 });
 
@@ -4606,4 +4705,188 @@ test('review-10 NEW-09: slow tool confirmation is clicked once and a distinct ca
     assert.equal((await wait()).lastText, 'Reply.');
     assert.deepEqual(await page.js('clicks'), ['first', 'second']);
   });
+});
+
+test('POLL_STATE_JS preserves inline link cards, relative links, and media buttons without leaking UI controls', {
+  timeout: 25_000, skip: skipBrowser
+}, async t => {
+  const { POLL_STATE_JS } = await import('../muse-engine.mjs');
+  const root = await mkdtemp(join(parent, 'muse-inline-links-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await withBrowser(root, 'http://127.0.0.1', 'luma_session=test', async page => {
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble chat-user-bubble" data-luma-baseline>old</div>
+          <div class="hatch-chat-groupable-bubble chat-user-bubble">没看到</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">
+            <p>点这个链接试试：<span data-testid="hatch-chat-attachment-presentation-link"><a href="https://example.invalid/video.mp4">成片链接</a></span></p>
+            <p>站内链接：<a href="/library/clip-1"></a></p>
+            <p>带文案站内链接：<a href="/library/clip-2">打开成片</a></p>
+            <p>如果还是看不到，点这里打开：<button>打开视频</button><button>复制</button><button>Allow once</button></p>
+          </div>
+        </main>
+      \`;
+    `);
+    const st = JSON.parse(await page.js(`${POLL_STATE_JS}(0, 1, [], [])`));
+    assert.match(st.text, /点这个链接试试：\[成片链接\]\(https:\/\/example\.invalid\/video\.mp4\)/);
+    assert.match(st.text, /站内链接：【Muse 站内链接（仅在 Muse 官网可用）】/);
+    assert.match(st.text, /带文案站内链接：打开成片（仅在 Muse 官网可用）/);
+    assert.match(st.text, /如果还是看不到，点这里打开：【Muse 站内按钮：打开视频（需在 Muse 官网打开）】/);
+    assert.doesNotMatch(st.text, /复制/);
+    assert.doesNotMatch(st.text, /Allow once/);
+  });
+});
+
+test('COLLECT_UNSYNCED_JS captures async bubbles and new media without re-scanning delivered items', {
+  timeout: 25_000, skip: skipBrowser
+}, async t => {
+  const { COLLECT_UNSYNCED_JS } = await import('../muse-engine.mjs');
+  const root = await mkdtemp(join(parent, 'muse-collect-unsynced-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await withBrowser(root, 'http://127.0.0.1', 'luma_session=test', async page => {
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble chat-user-bubble">生成短片</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">我来为你生成短片。</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">
+            <p>生成好了。</p>
+            <div data-testid="hatch-chat-attachment-presentation-image"><img src="data:image/png;base64,${PNG_BYTES.toString('base64')}"></div>
+          </div>
+        </main>
+      \`;
+    `);
+    const snap = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(1, 0)`));
+    assert.equal(snap.totalBubbles, 2);
+    assert.equal(snap.newBubbleCount, 1);
+    assert.equal(snap.text, '生成好了。');
+    assert.equal(snap.attachments.length, 1);
+    assert.equal(snap.scanAllFallback, false);
+
+    // When bubble count is already synced and total media matches, nothing is returned.
+    const empty = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(2, 1)`));
+    assert.equal(empty.newBubbleCount, 0);
+    assert.equal(empty.text, '');
+    assert.equal(empty.attachments.length, 0);
+
+    // When a media card appears without adding a bubble, fallback returns it.
+    const fallback = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(2, 0)`));
+    assert.equal(fallback.scanAllFallback, true);
+    assert.equal(fallback.attachments.length, 1);
+  });
+});
+
+test('POST /api/muse-chat/threads/:id/sync and runTurn catchUp deliver missed async media with quota enforcement', async t => {
+  const stageDir = await mkdtemp(join(parent, 'muse-sync-stage-'));
+  t.after(() => rm(stageDir, { recursive: true, force: true }));
+  const img1 = join(stageDir, 'async1.png');
+  const img2 = join(stageDir, 'async2.png');
+  await writeFile(img1, PNG_BYTES);
+  await writeFile(img2, PNG_BYTES);
+  const sha = createHash('sha256').update(PNG_BYTES).digest('hex');
+
+  let syncCallCount = 0;
+  let syncPayload = null;
+  let catchUpPayload = null;
+  const driver = {
+    async runTurn({ expectedBubbleCount, threadUrl, prompt }) {
+      const cu = catchUpPayload;
+      catchUpPayload = null;
+      return {
+        threadUrl: threadUrl || 'https://muse.ai/thread/11111111-2222-3333-4444-555555555555',
+        text: `reply:${prompt}`,
+        museBubbleCount: (expectedBubbleCount || 0) + (cu ? 2 : 1),
+        catchUp: cu,
+        media: [],
+        missing: 0,
+        missingVideo: 0,
+        missingByStage: {}
+      };
+    },
+    async syncThread({ expectedBubbleCount, knownMediaHashes, knownUploadHashes }) {
+      syncCallCount++;
+      const payload = syncPayload;
+      syncPayload = null;
+      return {
+        threadUrl: 'https://muse.ai/thread/11111111-2222-3333-4444-555555555555',
+        museBubbleCount: payload?.museBubbleCount ?? expectedBubbleCount,
+        catchUp: payload ? { ...payload, seenMedia: knownMediaHashes.length, seenUploads: knownUploadHashes.length } : null
+      };
+    },
+    async close() {}
+  };
+
+  const env = await setup(t, driver);
+  await env.http('/api/admin/muse-chat/config', { method: 'PUT', body: { enabled: true } });
+  const imported = await env.http('/api/admin/muse-chat/accounts', {
+    method: 'POST',
+    body: { mode: 'batch', batchText: 'acct-sync | hatch_sess=sess-sync' }
+  });
+  assert.equal(imported.status, 201);
+  await env.http(`/api/admin/muse-chat/quota/${env.users.member.id}`, {
+    method: 'PUT',
+    body: { imageDaily: 1, videoDaily: 1 }
+  });
+
+  const created = (await env.http('/api/muse-chat/threads', { method: 'POST', body: {}, actor: 'member' })).body.thread;
+  await env.http(`/api/muse-chat/threads/${created.id}/messages`, {
+    method: 'POST',
+    body: { text: '生成图' },
+    actor: 'member'
+  });
+  let state = (await waitTurnIdle(env, created.id, 'member')).thread;
+  assert.equal(state.museBubbleCount, 1);
+
+  // Other users cannot sync someone else's thread.
+  const denied = await env.http(`/api/muse-chat/threads/${created.id}/sync`, { method: 'POST', actor: 'other' });
+  assert.equal(denied.status, 404);
+
+  // Manual sync with nothing new returns added: 0.
+  const emptySync = await env.http(`/api/muse-chat/threads/${created.id}/sync`, { method: 'POST', actor: 'member' });
+  assert.equal(emptySync.status, 200);
+  assert.equal(emptySync.body.added, 0);
+  assert.equal(syncCallCount, 1);
+
+  // Manual sync delivers missed async text + image and consumes 1 image quota.
+  syncPayload = {
+    text: '异步图片好了。',
+    museBubbleCount: 2,
+    media: [{ tempPath: img1, mime: 'image/png', name: 'muse-image.png', width: 1, height: 1, sha256: sha }],
+    missing: 0,
+    missingVideo: 0,
+    missingByStage: {}
+  };
+  const filledSync = await env.http(`/api/muse-chat/threads/${created.id}/sync`, { method: 'POST', actor: 'member' });
+  assert.equal(filledSync.status, 200);
+  assert.equal(filledSync.body.added, 1);
+  assert.equal(filledSync.body.mediaCount, 1);
+  assert.equal(filledSync.body.thread.museBubbleCount, 2);
+  const syncedMsg = filledSync.body.thread.messages.at(-1);
+  assert.equal(syncedMsg.synced, true);
+  assert.equal(syncedMsg.text, '异步图片好了。');
+  assert.equal(syncedMsg.attachments.length, 1);
+  assert.equal(filledSync.body.quota.image.remaining, 0);
+
+  // Next send auto-inserts catchUp BEFORE the new user message, and enforces 0 remaining image quota (hiding image).
+  catchUpPayload = {
+    text: '第二张异步图片。',
+    museBubbleCount: 3,
+    media: [{ tempPath: img2, mime: 'image/png', name: 'muse-image-2.png', width: 1, height: 1, sha256: 'deadbeef' }],
+    missing: 0,
+    missingVideo: 0,
+    missingByStage: {}
+  };
+  await env.http(`/api/muse-chat/threads/${created.id}/messages`, {
+    method: 'POST',
+    body: { text: '进度' },
+    actor: 'member'
+  });
+  state = (await waitTurnIdle(env, created.id, 'member')).thread;
+  const roles = state.messages.map(m => `${m.role}${m.synced ? ':sync' : ''}`);
+  assert.deepEqual(roles, ['user', 'assistant', 'assistant:sync', 'assistant:sync', 'user', 'assistant']);
+  const hiddenCatchUp = state.messages[3];
+  assert.equal(hiddenCatchUp.text, '第二张异步图片。');
+  assert.equal(hiddenCatchUp.attachments.length, 0);
+  assert.equal(hiddenCatchUp.usage.hiddenImages, 1);
 });
