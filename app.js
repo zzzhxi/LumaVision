@@ -1270,7 +1270,7 @@ function renderAdminPage(){
     <div><h3 class="block-title">生成来源</h3><p class="profile-hint">统一管理图片与视频来源：地址、密钥、模型别称、分类与能力；同名模型可来自不同厂家。</p></div>
     <button class="button dark" data-action="generation-settings">${icon('layers')}打开生成来源</button>
   </section><section class="card-block admin-generation-card">
-    <div><h3 class="block-title">额度与并发管理</h3><p class="profile-hint">设置全局默认额度、用户单独额度与生成并发，并处理待对账预占。</p></div>
+    <div><h3 class="block-title">额度与并发管理</h3><p class="profile-hint">按模型分类设置全局和用户每日额度，管理生成并发与待对账预占。</p></div>
     <button type="button" class="button dark" data-action="admin-generation-access" aria-haspopup="dialog">${icon('key')}打开额度面板</button>
   </section>`);
   finishAdminRender(host);

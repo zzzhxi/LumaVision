@@ -157,6 +157,23 @@ async function serveFile(req,res,file,size,mtimeMs,{cacheInMemory=false,mime:exp
   if(req.method==='HEAD'||!size){res.end();return;}
   const stream=openStream({start,end});stream.on('error',()=>res.destroy());res.on('close',()=>stream.destroy());stream.pipe(res);
 }
+async function recoverQuotaCategory(storageRoot, { kind, jobId, userId }) {
+  if (!/^(generation|video)-[0-9a-f-]{36}$/.test(jobId)) return;
+  const directories = kind === 'video' ? ['video-jobs'] : ['image-tasks', 'generations', 'image-jobs'];
+  for (const directory of directories) {
+    let task;
+    try { task = JSON.parse(await readFile(join(storageRoot, directory, jobId + '.json'), 'utf8')); }
+    catch (error) {
+      if (error.code === 'ENOENT') continue;
+      throw error;
+    }
+    if (task.id === jobId && (task.authorId ?? task.author?.id) === userId) {
+      const model = task.record?.model ?? task.model;
+      if (model) return model;
+    }
+  }
+}
+
 export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,sendAuthCode,ffmpeg,generationFetch,generationTimeoutMs,imagePollMs,videoFetch,videoPollMs,videoWaitMs,museChatDriver,museSessionFetch,captchaFactory,authClock,registrationEmailDomains}={}){
   let publicSite;
   if(publicOrigin!==undefined&&URL.canParse(publicOrigin))publicSite=new URL(publicOrigin);
@@ -180,9 +197,15 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
   });
   const generations=createGenerationStore(storageRoot);
   const isActiveUser=async id=>{const user=await auth.userById(id);return user&&!user.disabledAt&&!user.deletedAt?user:null;};
-  const access=createApiAccess(storageRoot,{isActiveUser});
   const scheduler=createGenerationScheduler(storageRoot);
   const sources=createGenerationSources(storageRoot);
+  const access=createApiAccess(storageRoot,{
+    isActiveUser,
+    recoverCategory: job => recoverQuotaCategory(storageRoot, job),
+    categories: async manage => (await sources.all()).flatMap(source => source.models
+      .filter(model => manage || (source.enabled && model.enabled))
+      .map(model => ({ kind: source.kind, category: model.category })))
+  });
   const generationService=createGenerationService(storageRoot,generations,{fetchImpl:generationFetch,timeoutMs:generationTimeoutMs,pollMs:imagePollMs,access,scheduler,sources});
   const videos=createVideoGeneration(storageRoot,generations,{fetchImpl:videoFetch,pollMs:videoPollMs,waitMs:videoWaitMs,access,scheduler,sources});
   const museChat=createMuseChat(storageRoot,{generations,scheduler,isActiveUser,driver:museChatDriver,sessionFetch:museSessionFetch});
@@ -258,7 +281,7 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
         const actor=await requireAdmin(req);json(res,200,await access.settings(actor.id));return;
       }
       if(path==='/api/admin/access/defaults'&&req.method==='PUT'){
-        sameOrigin(req);const actor=await requireAdmin(req);const input=await readJson(req);
+        sameOrigin(req);const actor=await requireAdmin(req);const input=await readJson(req,256*1024);
         await auth.assertActiveAdmin(actor.id);
         json(res,200,await auth.withAuthLock(()=>access.saveDefaults(actor.id,input)));return;
       }
@@ -305,16 +328,18 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
       }
       const adminAccess=/^\/api\/admin\/access\/(user-[0-9a-f-]{36})$/.exec(path);
       if(adminAccess&&req.method==='GET'){
-        await requireAdmin(req);json(res,200,await access.status(adminAccess[1]));return;
+        await requireAdmin(req);json(res,200,await access.status(adminAccess[1],{manage:true}));return;
       }
       if(adminAccess&&req.method==='PUT'){
-        sameOrigin(req);const actor=await requireAdmin(req);const input=await readJson(req);
+        sameOrigin(req);const actor=await requireAdmin(req);const input=await readJson(req,256*1024);
         await auth.assertActiveAdmin(actor.id);
         json(res,200,await auth.withAuthLock(()=>access.setLimits(actor.id,adminAccess[1],input)));return;
       }
       if(adminAccess&&req.method==='DELETE'){
-        sameOrigin(req);const actor=await requireAdmin(req);await auth.assertActiveAdmin(actor.id);
-        json(res,200,await auth.withAuthLock(()=>access.resetLimits(actor.id,adminAccess[1])));return;
+        sameOrigin(req);const actor=await requireAdmin(req);
+        const {expectedRevision}=Number(req.headers['content-length'])||req.headers['transfer-encoding']?await readJson(req):{};
+        await auth.assertActiveAdmin(actor.id);
+        json(res,200,await auth.withAuthLock(()=>access.resetLimits(actor.id,adminAccess[1],{manage:true,expectedRevision})));return;
       }
       // ---- 账号与个人资料 ----
       if(path==='/api/admin/generation-sources'&&req.method==='GET'){

@@ -10,7 +10,7 @@ const userId = 'alice';
 const otherId = 'bob';
 const hasStatus = status => error => error instanceof HttpError && error.status === status;
 
-async function setup(t) {
+async function setup(t, categories = []) {
   const parent = resolve('test-results');
   await mkdir(parent, { recursive: true });
   const root = await mkdtemp(join(parent, 'api-access-'));
@@ -23,6 +23,7 @@ async function setup(t) {
   const activeChecks = [];
   let timestamp = Date.parse('2026-12-04T15:59:59.999Z');
   const options = {
+    categories: () => categories,
     now: () => timestamp,
     isActiveUser: async id => {
       activeChecks.push(id);
@@ -34,6 +35,91 @@ async function setup(t) {
   await access.ready;
   return { access, open, root, users, activeChecks, setTime: date => { timestamp = Date.parse(date); } };
 }
+
+test('分类预占隔离、部分结算、并发竞争和重启后仍绑定原分类', async t => {
+  const gpt = { kind: 'image', category: 'GPT Image' };
+  const agnes = { kind: 'image', category: 'Agnes Image' };
+  const video = { ...gpt, kind: 'video' };
+  const { access, open } = await setup(t, [gpt, gpt, agnes, video]);
+  await access.setLimits(adminId, userId, { imageDaily: 2, videoDaily: 1 });
+  const results = await Promise.allSettled([
+    access.reserve(userId, 'image', 2, 'gpt26', gpt),
+    access.reserve(userId, 'image', 1, 'gpt20', gpt),
+    access.reserve(userId, 'image', 2, 'agnes', agnes),
+    access.reserve(userId, 'video', 1, 'video', video)
+  ]);
+  assert.deepEqual(results.map(r => r.status), ['fulfilled', 'rejected', 'fulfilled', 'fulfilled']);
+  assert.equal(results[1].reason.status, 429);
+  await assert.rejects(access.reserve(userId, 'image', 2, 'gpt26', agnes), hasStatus(409));
+  const retry = { ...agnes, retryUnsent: true };
+  await assert.rejects(access.reserve(userId, 'image', 2, 'gpt26', retry), hasStatus(409));
+  await access.settle(userId, 'image', 'gpt26', 1);
+  await assert.rejects(access.reserve(userId, 'image', 2, 'gpt26', retry), hasStatus(409));
+  const resumed = open();
+  const status = await resumed.status(userId);
+  assert.deepEqual(status.categories, [
+    { ...gpt, limit: 2, used: 1, reserved: 0, remaining: 1 },
+    { ...agnes, limit: 2, used: 0, reserved: 2, remaining: 0 },
+    { ...video, limit: 1, used: 0, reserved: 1, remaining: 0 }
+  ]);
+  assert.equal(status.image.used, 1);
+  assert.equal(status.image.remaining, null);
+  await resumed.release(userId, 'image', 'agnes');
+  await assert.rejects(resumed.reserve(userId, 'image', 2, 'agnes', gpt), hasStatus(409));
+  await assert.rejects(resumed.reserve(userId, 'image', 1, 'agnes', { ...gpt, retryUnsent: true }), hasStatus(409));
+  await resumed.reserve(userId, 'image', 1, 'gpt20', gpt);
+  assert.deepEqual((await resumed.status(userId)).categories.map(row => row.remaining), [0, 2, 0]);
+});
+
+test('分类全局额度次日生效，个人可单独覆盖一个分类、设零或恢复继承', async t => {
+  const gpt = { kind: 'image', category: 'GPT Image' };
+  const agnes = { kind: 'image', category: 'Agnes Image' };
+  const { access, open, setTime } = await setup(t, [gpt, agnes]);
+  const limits = { imageDaily: 5, videoDaily: 1, categoryLimits: [{ ...gpt, limit: 3 }] };
+  const values = async service => (await service.status(userId)).categories.map(row => row.limit);
+  await access.saveDefaults(adminId, { ...limits, expectedRevision: 0 });
+  assert.deepEqual(await values(access), [20, 20]);
+  assert.deepEqual((await access.settings(adminId)).categoryLimits, limits.categoryLimits);
+  setTime('2026-12-04T16:00:00Z');
+  const resumed = open();
+  assert.deepEqual(await values(resumed), [3, 5]);
+  const saved = await resumed.saveDefaults(adminId, { ...limits, expectedRevision: 1, categoryLimits: [{ ...gpt, limit: 7 }] });
+  await resumed.saveDefaults(adminId, { ...limits, expectedRevision: saved.revision, categoryLimits: [{ ...gpt, limit: 0 }] });
+  assert.deepEqual(await values(resumed), [3, 5]);
+  await resumed.setLimits(adminId, userId, { expectedRevision: 0, imageDaily: null, videoDaily: null, categoryLimits: [{ ...agnes, limit: 0 }] });
+  assert.deepEqual(await values(resumed), [3, 0]);
+  await assert.rejects(resumed.reserve(userId, 'image', 1, 'blocked', agnes), hasStatus(429));
+  await resumed.reserve(userId, 'image', 1, 'before-midnight', gpt);
+  setTime('2026-12-05T16:00:00Z');
+  const next = open();
+  await next.settle(userId, 'image', 'before-midnight', 1);
+  assert.deepEqual(await values(next), [0, 0]);
+  assert.equal((await next.status(userId)).categories[0].used, 0);
+  await next.resetLimits(adminId, userId, { expectedRevision: 1 });
+  assert.deepEqual(await values(next), [0, 5]);
+  await assert.rejects(next.reserve(userId, 'image', 1, 'blocked-gpt', gpt), hasStatus(429));
+  await next.setLimits(adminId, otherId, { imageDaily: 2, videoDaily: 1 });
+  await next.reserve(otherId, 'image', 2, 'personal-default', gpt);
+  assert.equal((await next.status(otherId)).categories[0].remaining, 0);
+  await next.reserve(adminId, 'image', 1, 'exempt', gpt);
+  assert.equal((await next.status(adminId)).categories[0].remaining, null);
+});
+
+test('分类验证拒绝重复、无效上限和错误类型，无法归类的旧用量只保留到当天结束', async t => {
+  const row = { kind: 'image', category: 'GPT Image', limit: 3 };
+  const { access, setTime } = await setup(t, [row]);
+  for (const categoryLimits of [null, {}, [row, row], [{ ...row, limit: -1 }], [{ ...row, limit: 1.5 }],
+    [{ ...row, kind: 'text' }], [{ ...row, category: ' ' }], [{ ...row, category: 'x'.repeat(31) }]]) {
+    await assert.rejects(access.saveDefaults(adminId, { expectedRevision: 0, imageDaily: 2, videoDaily: 3, categoryLimits }), hasStatus(400));
+  }
+  await access.reserve(userId, 'image', 20, 'legacy');
+  await access.settle(userId, 'image', 'legacy', 20);
+  assert.equal((await access.status(userId)).hasUnclassified, true);
+  await assert.rejects(access.reserve(userId, 'image', 1, 'new', row), hasStatus(429));
+  setTime('2026-12-04T16:00:00Z');
+  assert.equal((await access.status(userId)).hasUnclassified, false);
+  await access.reserve(userId, 'image', 1, 'new', row);
+});
 
 test('concurrent reservations share quota without exceeding the daily limit', async t => {
   const { access } = await setup(t);
@@ -164,12 +250,12 @@ test('only administrators manage limits and administrators bypass the daily cap'
 test('global defaults apply from the next Beijing day and keep the current day unchanged', async t => {
   const { access, setTime, users } = await setup(t);
   assert.deepEqual(await access.settings(adminId),
-    { imageDaily: 20, videoDaily: 5, effectiveDate: null, pendingImageDaily: null, pendingVideoDaily: null });
+    { revision: 0, imageDaily: 20, videoDaily: 5, effectiveDate: null, pendingImageDaily: null, pendingVideoDaily: null });
   const saved = await access.saveDefaults(adminId, { imageDaily: 8, videoDaily: 2 });
-  assert.deepEqual(saved, { imageDaily: 8, videoDaily: 2, effectiveDate: '2026-12-05',
+  assert.deepEqual(saved, { revision: 1, imageDaily: 8, videoDaily: 2, effectiveDate: '2026-12-05',
     currentImageDaily: 20, currentVideoDaily: 5 });
   assert.deepEqual(await access.settings(adminId),
-    { imageDaily: 20, videoDaily: 5, effectiveDate: '2026-12-05', pendingImageDaily: 8, pendingVideoDaily: 2 });
+    { revision: 1, imageDaily: 20, videoDaily: 5, effectiveDate: '2026-12-05', pendingImageDaily: 8, pendingVideoDaily: 2 });
   assert.deepEqual((await access.status(userId)).image, { limit: 20, used: 0, reserved: 0, remaining: 20 });
   await access.reserve(userId, 'image', 20, 'today-full');
   setTime('2026-12-04T16:00:00.000Z');

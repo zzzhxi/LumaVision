@@ -77,7 +77,7 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
       const status = job.status === 'pending' ? `预占 ${escape(job.amount)} ${unit}`
         : job.status === 'released' ? `已释放 ${escape(job.amount)} ${unit}` : `已用 ${escape(job.actual)} ${unit}`;
       return `<li><div>
-        <div class="access-job-main"><strong>${label} · ${status}</strong></div>
+        <div class="access-job-main"><strong>${label} · ${escape(job.category || '历史任务')} · ${status}</strong></div>
         ${canRelease ? `<span>用户 ID <code>${escape(job.userId)}</code></span>` : ''}
         <span class="access-job-id"${canRelease ? ` id="access-job-${globalIndex}"` : ''}>任务 ID <code>${escape(job.jobId)}</code> <span class="access-job-date">${escape(job.acceptedDate)}</span></span>
       </div>${canRelease ? `<button type="button" class="button soft" data-release-index="${globalIndex}" aria-describedby="access-job-${globalIndex}">${job.canReconcile ? '核对生图结果' : '释放预占'}</button>` : ''}</li>`;
@@ -173,7 +173,7 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
           <h3 id="access-quota-title">每日额度</h3>
           <button type="button" class="button soft" data-access-refresh>刷新个人额度</button>
         </div>
-        <p class="generation-help">每日北京时间 0 点重置，仅成功生成并保存的结果计入已用额度。管理员不占用每日额度。</p>
+        <p class="generation-help">同一模型分类的不同版本和来源共享额度，生图和视频分开计算。仅成功保存的结果计入已用，每日北京时间 0 点重置。</p>
         <div data-access-quota></div>
         <p class="access-feedback" role="status" data-access-personal-status></p>
       </section>
@@ -188,11 +188,8 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
         <h3 id="access-admin-title" tabindex="-1"${manage ? ' autofocus' : ''}>额度与并发管理</h3>
         <form class="access-section" data-access-defaults>
           <h4>全局默认额度</h4>
-          <p class="generation-help" id="access-defaults-help">未单独设置额度的普通用户使用此默认值。保存后当天仍按原额度计算，次日北京时间 0 点起生效。</p>
-          <div class="access-fields">
-            <label class="field">每日生图（张）<input name="imageDaily" type="number" required min="0" max="9007199254740991" step="1" disabled aria-describedby="access-defaults-help"></label>
-            <label class="field">每日视频（次）<input name="videoDaily" type="number" required min="0" max="9007199254740991" step="1" disabled aria-describedby="access-defaults-help"></label>
-          </div>
+          <p class="generation-help" id="access-defaults-help">每个分类独立计数。分类留空时使用对应的默认值。填 0 仅限制跟随该全局设置的用户，个人额度优先。保存后次日北京时间 0 点生效。</p>
+          <div class="access-fields" data-limit-fields></div>
           <div class="access-actions">
             <button type="submit" class="button dark" disabled>保存全局默认额度</button>
             <button type="button" class="button soft" data-access-defaults-refresh>读取全局默认</button>
@@ -203,13 +200,11 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
           <h4>用户单独额度</h4>
           <label class="field">用户 ID<input name="userId" type="text" required autocomplete="off" spellcheck="false"
             aria-describedby="access-user-help" pattern="user-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"></label>
-          <p class="generation-help" id="access-user-help">输入用户管理中的完整用户 ID。额度设为 0 表示禁止对应类型的新生成；恢复默认后跟随全局配置。</p>
-          <div class="access-fields">
-            <label class="field">每日生图（张）<input name="imageDaily" type="number" required min="0" max="9007199254740991" step="1"></label>
-            <label class="field">每日视频（次）<input name="videoDaily" type="number" required min="0" max="9007199254740991" step="1"></label>
-          </div>
+          <p class="generation-help" id="access-user-help">先读取用户额度。个人分类设置优先，其次为个人默认值，两项都留空则跟随全局设置。填 0 禁止生成，保存后立即生效。</p>
+          <div class="access-fields" data-limit-fields></div>
           <div class="access-actions">
-            <button type="submit" class="button dark">保存用户额度</button>
+            <button type="button" class="button soft" data-access-user-load>读取用户额度</button>
+            <button type="submit" class="button dark" disabled>保存用户额度</button>
             <button type="button" class="button soft" data-access-reset>恢复默认额度</button>
           </div>
           <p class="access-feedback" role="status"></p>
@@ -246,6 +241,9 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
     const run = async (status, button, activity, action, fallback) => {
       if (!current() || busy.has(status)) return;
       busy.add(status);
+      // 回填可能重建整组额度输入框，等待期间阻止编辑，失败时保留原值。
+      const limitInputs = button.form?.querySelectorAll('[data-limit-fields] input:enabled, input[name="userId"]:enabled') ?? [];
+      for (const input of limitInputs) input.disabled = true;
       button.setAttribute('aria-disabled', 'true');
       status.classList.remove('auth-error');
       status.textContent = activity;
@@ -258,6 +256,7 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
           status.textContent = fallback || error.message;
         }
       } finally {
+        for (const input of limitInputs) input.disabled = false;
         busy.delete(status);
         button.removeAttribute('aria-disabled');
       }
@@ -270,52 +269,81 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
       const data = await request(accessPath);
       if (!current()) return '';
       const exempt = data.exempt === true;
-      query('[data-access-quota]').innerHTML = `<table class="access-quota">
+      const rows = data.categories;
+      query('[data-access-quota]').innerHTML = rows.length ? `<table class="access-quota">
         <caption>${escape(data.date)} · 北京时间</caption>
-        <thead><tr><th scope="col">额度</th><th scope="col">生图（张）</th><th scope="col">视频（次）</th></tr></thead>
-        <tbody>${[['limit', '上限', true], ['used', '已用', false], ['reserved', '预占', false], ['remaining', '剩余', true]].map(([field, label, unlimited]) =>
-          `<tr><th scope="row">${label}</th><td>${exempt && unlimited ? '不限' : escape(data.image[field] ?? '—')}</td><td>${exempt && unlimited ? '不限' : escape(data.video[field] ?? '—')}</td></tr>`).join('')}</tbody>
-      </table>`;
+        <thead><tr><th scope="col">模型分类</th><th scope="col">上限</th><th scope="col">已用</th><th scope="col">预占</th><th scope="col">剩余</th></tr></thead>
+        <tbody>${rows.map(row => `<tr><th scope="row">${escape(row.category)}<small>${row.kind === 'image' ? '生图（张）' : '视频（次）'}</small></th>
+          <td>${exempt ? '不限' : escape(row.limit)}</td><td>${escape(row.used)}</td><td>${escape(row.reserved)}</td><td>${exempt ? '不限' : escape(row.remaining)}</td></tr>`).join('')}</tbody>
+      </table>` : '<p class="generation-help">暂无可用的模型分类。</p>';
       pendingList.setJobs(data.pending);
       recordsList.setJobs(data.records);
+      if (data.hasUnclassified && !exempt) return '今天有旧任务无法确认模型分类，其用量和预占暂计入同类型的每个分类，明天重置。';
       return exempt ? '管理员不占用每日额度。' : '每日额度已更新。';
     });
     refreshPersonal.addEventListener('click', loadPersonal);
 
     if (user.role === 'admin') {
+      function showLimits(form, data, personal) {
+        const limits = personal ? data.customLimits : data;
+        const container = form.querySelector('[data-limit-fields]');
+        const rows = data.categories ?? [];
+        const input = 'type="number" min="0" max="9007199254740991" step="1"';
+        const help = personal ? 'access-user-help' : 'access-defaults-help';
+        const base = (name, label, pending, fallback) => `<label class="field">${label}
+          <input name="${name}" ${input} ${personal ? '' : 'required'} aria-describedby="${help}"
+            value="${escape(pending ?? limits?.[name] ?? '')}" placeholder="全局 ${escape(fallback)}"></label>`;
+        container.innerHTML = base('imageDaily', '每个生图分类默认（张）', data.pendingImageDaily, data.defaultImageDaily)
+          + base('videoDaily', '每个视频分类默认（次）', data.pendingVideoDaily, data.defaultVideoDaily)
+          + rows.map(({ kind, category, limit, defaultLimit }, index) => {
+            const override = limits?.categoryLimits?.find(row => row.kind === kind && row.category === category);
+            return `<label class="field"><span>${escape(category)} · ${kind === 'image' ? '生图（张）' : '视频（次）'}</span>
+              <input ${input} data-limit-index="${index}" aria-describedby="${help}" value="${escape(override?.limit ?? '')}">
+              <small>当前上限 ${escape(limit)}${personal ? ' · 全局 ' + escape(defaultLimit) : ''}</small></label>`;
+          }).join('');
+        const fields = [...container.querySelectorAll('[data-limit-index]')];
+        const updateHints = () => fields.forEach((field, index) => {
+          const row = rows[index];
+          const value = form.elements[row.kind + 'Daily'].value;
+          field.placeholder = value ? '默认 ' + value : personal ? '全局 ' + row.defaultLimit : '使用默认值';
+        });
+        container.oninput = updateHints;
+        updateHints();
+        form.querySelector('[type="submit"]').disabled = false;
+        return () => ({
+          imageDaily: form.elements.imageDaily.value === '' ? null : form.elements.imageDaily.valueAsNumber,
+          videoDaily: form.elements.videoDaily.value === '' ? null : form.elements.videoDaily.valueAsNumber,
+          categoryLimits: fields.flatMap((field, index) => {
+            const { kind, category } = rows[index];
+            return field.value === '' ? [] : [{ kind, category, limit: field.valueAsNumber }];
+          })
+        });
+      }
+
       const defaultsForm = query('[data-access-defaults]');
-      const defaultsFields = defaultsForm.elements;
       const defaultsStatus = defaultsForm.querySelector('[role="status"]');
       const saveDefaults = defaultsForm.querySelector('[type="submit"]');
       const refreshDefaults = query('[data-access-defaults-refresh]');
-      const showDefaults = ({ imageDaily, videoDaily, effectiveDate, pendingImageDaily, pendingVideoDaily, currentImageDaily, currentVideoDaily }) => {
-        const pending = effectiveDate && pendingImageDaily !== null && pendingImageDaily !== undefined;
-        // 有次日待生效的新值时，输入框显示新值，避免误以为保存失败。
-        defaultsFields.imageDaily.value = pending ? pendingImageDaily : imageDaily;
-        defaultsFields.videoDaily.value = pending ? pendingVideoDaily : videoDaily;
-        defaultsFields.imageDaily.disabled = defaultsFields.videoDaily.disabled = saveDefaults.disabled = false;
-        const activeImage = currentImageDaily ?? imageDaily;
-        const activeVideo = currentVideoDaily ?? videoDaily;
-        const message = pending
-          ? `待生效：${effectiveDate}（北京时间 0 点）起生图 ${pendingImageDaily} 张、视频 ${pendingVideoDaily} 次；当前仍为生图 ${activeImage} 张、视频 ${activeVideo} 次。`
-          : `当前生效：生图 ${activeImage} 张、视频 ${activeVideo} 次。`;
-        defaultsStatus.textContent = message;
-        return message;
-      };
+      let readDefaults;
+      let defaultsRevision;
       const loadDefaults = () => run(defaultsStatus, refreshDefaults, '正在读取全局默认额度…', async () => {
         const data = await request(`${adminAccessPath}/defaults`);
         if (!current()) return '';
-        return showDefaults(data);
+        readDefaults = showLimits(defaultsForm, data, false);
+        defaultsRevision = data.revision;
+        return data.effectiveDate
+          ? `输入框显示 ${data.effectiveDate} 起的设置。今天每个分类默认生图 ${data.imageDaily} 张、视频 ${data.videoDaily} 次。`
+          : '已读取当前生效的全局额度。';
       });
       refreshDefaults.addEventListener('click', loadDefaults);
       defaultsForm.addEventListener('submit', event => {
         event.preventDefault();
-        const body = { imageDaily: defaultsFields.imageDaily.valueAsNumber, videoDaily: defaultsFields.videoDaily.valueAsNumber };
+        if (!readDefaults) return;
         run(defaultsStatus, saveDefaults, '正在保存全局默认额度…', async () => {
+          const body = { ...readDefaults(), expectedRevision: defaultsRevision };
           const data = await request(`${adminAccessPath}/defaults`, { method: 'PUT', body });
-          if (current()) showDefaults({ ...data, imageDaily: data.currentImageDaily, videoDaily: data.currentVideoDaily, pendingImageDaily: data.imageDaily, pendingVideoDaily: data.videoDaily });
-          loadPersonal();
-          return `已保存全局默认额度：${data.effectiveDate} 起生图 ${data.imageDaily} 张、视频 ${data.videoDaily} 次；今天仍为生图 ${data.currentImageDaily} 张、视频 ${data.currentVideoDaily} 次。`;
+          defaultsRevision = data.revision;
+          return `已保存，${data.effectiveDate} 北京时间 0 点生效。今天的额度保持不变。`;
         });
       });
 
@@ -323,27 +351,61 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
       const userFields = userForm.elements;
       const userStatus = userForm.querySelector('[role="status"]');
       const saveQuota = userForm.querySelector('[type="submit"]');
+      const loadQuota = query('[data-access-user-load]');
       const resetLimits = query('[data-access-reset]');
       const userPath = id => `${adminAccessPath}/${encodeURIComponent(id)}`;
+      let readUserLimits;
+      let loadedId;
+      let userRevision;
+      const showUser = data => {
+        loadedId = data.userId;
+        userRevision = data.revision;
+        readUserLimits = showLimits(userForm, data, true);
+      };
+      userFields.userId.addEventListener('input', () => {
+        loadedId = null;
+        userRevision = undefined;
+        readUserLimits = null;
+        saveQuota.disabled = true;
+        userForm.querySelector('[data-limit-fields]').replaceChildren();
+        userStatus.textContent = '';
+      });
+      loadQuota.addEventListener('click', () => {
+        if (!userFields.userId.reportValidity()) return;
+        const id = userFields.userId.value;
+        run(userStatus, loadQuota, '正在读取用户额度…', async () => {
+          const data = await request(userPath(id));
+          if (!current() || userFields.userId.value !== id) return '';
+          showUser(data);
+          return data.exempt ? '此用户是管理员，不受每日额度限制。' : '已读取用户额度。';
+        });
+      });
       userForm.addEventListener('submit', event => {
         event.preventDefault();
         const id = userFields.userId.value;
-        const body = { imageDaily: userFields.imageDaily.valueAsNumber, videoDaily: userFields.videoDaily.valueAsNumber };
+        if (!readUserLimits || id !== loadedId) return;
         run(userStatus, saveQuota, '正在保存用户额度…', async () => {
+          const body = { ...readUserLimits(), expectedRevision: userRevision };
           const data = await request(userPath(id), { method: 'PUT', body });
           if (id === user.id) loadPersonal();
-          return `已保存 ${id} 的每日额度（生图 ${data.imageDaily} 张、视频 ${data.videoDaily} 次）。`;
+          if (!current() || userFields.userId.value !== id) return '';
+          showUser(data);
+          return '已保存用户额度。';
         });
       });
       resetLimits.addEventListener('click', () => {
         if (!userFields.userId.reportValidity()) return;
         const id = userFields.userId.value;
-        run(userStatus, resetLimits, '', async () => {
-          if (!await confirmAction({ title: '恢复默认额度', description: `用户 ${id} 将改为跟随全局默认额度。`, label: '确认恢复' }) || !current()) return '';
+        run(userStatus, resetLimits, '正在核对用户额度…', async () => {
+          const expectedRevision = loadedId === id ? userRevision : (await request(userPath(id))).revision;
+          if (!current() || userFields.userId.value !== id) return '';
+          if (!await confirmAction({ title: '恢复默认额度', description: `用户 ${id} 的全部分类将改为跟随全局默认额度。`, label: '确认恢复' }) || !current()) return '';
           userStatus.textContent = '正在恢复默认额度…';
-          await request(userPath(id), { method: 'DELETE' });
-          if (current() && id === user.id) loadPersonal();
-          return `已将 ${id} 恢复为跟随全局默认额度。`;
+          const data = await request(userPath(id), { method: 'DELETE', body: { expectedRevision } });
+          if (id === user.id) loadPersonal();
+          if (!current() || userFields.userId.value !== id) return '';
+          showUser(data);
+          return '已恢复为跟随全局默认额度。';
         });
       });
 
@@ -535,7 +597,7 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
     dialog.innerHTML = `<div class="mini-form generation-form">
       <button type="button" class="icon-button close" data-close="generation-settings" aria-label="关闭生成来源管理">${svgIcon('x')}</button>
       <h2 id="generation-settings-title">生成来源</h2>
-      <p class="generation-help">每个来源保存自己的地址、密钥和模型能力。同名模型可以来自不同厂家，创作台按「来源 · 模型」区分。密钥只保存在服务端，留空表示保留原密钥。</p>
+      <p class="generation-help">创作台按「来源 · 模型」区分。同类型模型的「模型分类」名称相同时共享每日额度，修改分类只影响新任务。密钥只保存在服务端，留空表示保留原密钥。</p>
       <p class="access-feedback" role="status" data-source-status></p>
       <div data-source-view></div>
       <div class="mini-form-actions"><button type="button" class="button soft" data-close="generation-settings">关闭</button></div>

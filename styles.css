@@ -579,6 +579,13 @@ body{min-height:100dvh;display:flex;flex-direction:column}body>main{flex:1;displ
 .access-quota{width:100%;table-layout:fixed;border-collapse:collapse;text-align:left;font-size:13px}
 .access-quota caption{text-align:left;color:var(--muted);padding-bottom:4px}
 .access-quota :is(td,th){border-bottom:1px solid var(--line);padding:6px 4px;overflow-wrap:anywhere}
+.access-quota th:first-child{width:37%}
+.access-quota td,.access-quota thead th:not(:first-child){text-align:center;font-variant-numeric:tabular-nums}
+.access-quota td:last-child{font-weight:700}
+.access-quota small,[data-limit-fields] small{display:block;font-size:12px;font-weight:400;color:var(--muted)}
+[data-limit-fields]:empty{display:none}
+[data-limit-fields]{align-items:end}
+[data-limit-fields] .field,.access-job-main strong{min-width:0;overflow-wrap:anywhere}
 .access-jobs{list-style:none;margin:0;padding:0;font-size:13px}
 .access-jobs li{padding:8px 0;border-bottom:1px solid var(--line)}
 .access-jobs li > div{min-width:0}

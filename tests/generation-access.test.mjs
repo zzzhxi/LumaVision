@@ -79,6 +79,110 @@ test('个人 Key 已移除，额度由管理员接口设置并可恢复默认', 
   assert.equal(JSON.stringify(saved).includes('keyHash'), false);
 });
 
+test('全局和个人额度分别校验版本，拒绝旧表单覆盖、清空或恢复其他页面的新设置', async t => {
+  const env = await setup(t);
+  const global = '/api/admin/access/defaults';
+  const personal = '/api/admin/access/' + env.users.member.id;
+  const put = (path, expectedRevision, category) => env.http(path, { method: 'PUT', body: {
+    expectedRevision, imageDaily: 20, videoDaily: 5, categoryLimits: [{ kind: 'image', category, limit: 0 }]
+  } });
+  for (const path of [global, personal]) {
+    const first = (await env.http(path)).body;
+    const second = (await env.http(path)).body;
+    const saved = await put(path, first.revision, 'GPT Image');
+    assert.equal(saved.status, 200);
+    const stale = await put(path, second.revision, 'Agnes Image');
+    assert.equal(stale.status, 409);
+    assert.match(stale.body.error, /重新读取/);
+    assert.equal((await put(path, undefined, 'Agnes Image')).status, 400);
+    const latest = (await env.http(path)).body;
+    assert.equal(latest.revision, saved.body.revision);
+    assert.deepEqual((latest.customLimits ?? latest).categoryLimits, [{ kind: 'image', category: 'GPT Image', limit: 0 }]);
+  }
+  const snapshot = (await env.http(personal)).body;
+  await env.app.access.reserve(env.users.member.id, 'image', 1, 'revision-test', { category: 'Agnes Image' });
+  await env.app.access.settle(env.users.member.id, 'image', 'revision-test', 1);
+  await env.restart();
+  const reset = expectedRevision => env.http(personal, { method: 'DELETE', body: { expectedRevision } });
+  assert.equal((await reset(0)).status, 409);
+  assert.equal((await reset(undefined)).status, 400);
+  const restored = await reset(snapshot.revision);
+  assert.equal(restored.status, 200);
+  assert.equal(restored.body.customLimits, null);
+  assert.equal(restored.body.image.used, 1);
+  assert.equal((await put(personal, snapshot.revision, 'Agnes Image')).status, 409);
+  assert.equal((await put(personal, restored.body.revision, 'Agnes Image')).status, 200);
+  assert.equal((await env.http('/api/access', { actor: 'member' })).body.revision, undefined);
+});
+
+test('新版保存后拒绝旧页面无版本的默认值和恢复请求，未迁移用户仍兼容旧页面', async t => {
+  const env = await setup(t);
+  const global = '/api/admin/access/defaults';
+  const personal = '/api/admin/access/' + env.users.member.id;
+  const other = '/api/admin/access/' + env.users.other.id;
+  const oldPut = path => env.http(path, { method: 'PUT', body: { imageDaily: 20, videoDaily: 5 } });
+  const oldReset = path => env.http(path, { method: 'DELETE' });
+  for (const path of [global, personal]) {
+    assert.equal((await oldPut(path)).status, 200);
+    const snapshot = (await env.http(path)).body;
+    const body = path === global
+      ? { imageDaily: 0, videoDaily: 1, categoryLimits: [] }
+      : { imageDaily: null, videoDaily: null, categoryLimits: [{ kind: 'image', category: 'Agnes Image', limit: 3 }] };
+    const saved = await env.http(path, { method: 'PUT', body: { ...body, expectedRevision: snapshot.revision } });
+    assert.equal(saved.status, 200);
+  }
+  await env.restart();
+  for (const path of [global, personal]) {
+    const before = (await env.http(path)).body;
+    assert.equal((await oldPut(path)).status, 400);
+    assert.deepEqual((await env.http(path)).body, before);
+  }
+  const snapshot = (await env.http(personal)).body;
+  const saved = await env.http(personal, { method: 'PUT', body: {
+    expectedRevision: snapshot.revision, imageDaily: 2, videoDaily: 1, categoryLimits: []
+  } });
+  assert.equal(saved.status, 200);
+  assert.equal((await oldReset(personal)).status, 400);
+  assert.equal((await env.http(personal)).body.imageDaily, 2);
+  const reset = await env.http(personal, { method: 'DELETE', body: { expectedRevision: saved.body.revision } });
+  assert.equal(reset.status, 200);
+  assert.equal((await oldPut(personal)).status, 400);
+  assert.equal((await oldPut(other)).status, 200);
+  assert.equal((await oldReset(other)).status, 200);
+});
+
+test('视频按来源模型分类独立限额，提交结果未知只占本分类且重启后保留', async t => {
+  const env = await setup(t);
+  const first = await env.addSource();
+  const second = (await env.http(sourcesPath, { method: 'POST', body: {
+    name: '第二视频来源', kind: 'video', baseUrl: 'http://generic.test/v1', apiKey: key, enabled: true,
+    models: [{ id: 'other-video', category: 'Seedance' }]
+  } })).body.source;
+  const path = '/api/admin/access/' + env.users.member.id;
+  const body = { expectedRevision: 0, imageDaily: null, videoDaily: 0, categoryLimits: [
+    { kind: 'video', category: 'Kling', limit: 1 }, { kind: 'video', category: 'Seedance', limit: 2 }
+  ] };
+  assert.equal((await env.http(path, { method: 'PUT', body })).status, 200);
+  videoOutcome = 'unknown500';
+  const job = await env.submit(env.metadata(first, { category: 'Seedance' }), 'member');
+  assert.equal(job.status, 202);
+  for (let i = 0; i < 100; i++) {
+    const state = await env.http('/api/video-jobs/' + job.body.job.id, { actor: 'member' });
+    if (state.body.job.status === 'submission_unknown') break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  await env.restart();
+  assert.equal((await env.submit(env.metadata(first), 'member')).status, 429);
+  videoOutcome = 'ok';
+  assert.equal((await env.submit(env.metadata(second), 'member')).status, 202);
+  const status = async () => (await env.http('/api/access', { actor: 'member' })).body;
+  for (let i = 0; i < 100 && !(await status()).video.used; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual((await status()).categories, [
+    { kind: 'video', category: 'Kling', limit: 1, reserved: 1, used: 0, remaining: 0 },
+    { kind: 'video', category: 'Seedance', limit: 2, reserved: 0, used: 1, remaining: 1 }
+  ]);
+});
+
 test('网站视频使用每日额度，失败释放且待对账可人工释放；启用 Muse 对话后分类目录包含 Muse 分类', async t => {
   const env = await setup(t);
   const source = await env.addSource();

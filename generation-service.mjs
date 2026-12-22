@@ -426,7 +426,7 @@ export function createGenerationService(storageRoot, generations, {
         continue;
       }
       if (access && !(await access.lookupJob(job.author.id, job.id))) {
-        try { await access.reserve(job.author.id, 'image', job.record.count || 1, job.id); }
+        try { await access.reserve(job.author.id, 'image', job.record.count || 1, job.id, { category: job.record.model }); }
         catch (error) { job.error = jsonError(error); job.status = 'failed'; job.sourceSnapshot = stripSnapshotKey(job.sourceSnapshot); await persist(job); continue; }
       }
       jobs.set(job.id, job);
@@ -548,7 +548,7 @@ export function createGenerationService(storageRoot, generations, {
         error: null
       };
       if (access) {
-        const reservation = await access.reserve(author.id, 'image', input.count, id, { retryUnsent: true });
+        const reservation = await access.reserve(author.id, 'image', input.count, id, { retryUnsent: true, category: selected.model.category });
         assert(reservation.status === 'pending', '该请求已结算，请重新生成。', 409);
       }
       try { await persist(job); }

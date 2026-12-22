@@ -159,7 +159,7 @@ export function createVideoGeneration(storageRoot, generations, { fetchImpl = fe
         else if (active.has(job.status) && job.status !== 'submitting' && access) {
           const reserved = await access.lookupJob(job.authorId, job.quotaJobId || job.id);
           if (!reserved) {
-            try { await access.reserve(job.authorId, 'video', 1, job.quotaJobId || job.id); job.quotaJobId = job.quotaJobId || job.id; job.quotaSettled = true; }
+            try { await access.reserve(job.authorId, 'video', 1, job.quotaJobId || job.id, { category: job.model }); job.quotaJobId = job.quotaJobId || job.id; job.quotaSettled = true; }
             catch (error) { await finish(job, 'failed', error.message); continue; }
           } else job.quotaSettled = true;
         }
@@ -388,7 +388,7 @@ export function createVideoGeneration(storageRoot, generations, { fetchImpl = fe
           capabilities: selected.model, ...params, references, status: 'accepted', progress: 0, created: Date.now() };
         try {
           if (access) {
-            await access.reserve(author.id, 'video', 1, job.id);
+            await access.reserve(author.id, 'video', 1, job.id, { category: job.model });
             job.quotaJobId = job.id;
             job.quotaSettled = true;
           }

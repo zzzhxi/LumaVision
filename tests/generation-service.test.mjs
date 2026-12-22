@@ -8,6 +8,7 @@ import { createApp } from '../server.mjs';
 import { createApiAccess } from '../api-access.mjs';
 import { HttpError } from '../storage.mjs';
 import { legacySources, modelKey } from '../generation-sources.mjs';
+import { skipBrowser, withBrowser } from './browser-fixture.mjs';
 
 const parent = resolve('test-results');
 await mkdir(parent, { recursive: true });
@@ -124,7 +125,7 @@ async function setup(t, { timeoutMs = 1000 } = {}) {
     policy(body, type) { policyBody = body; policyType = type; }, delay(value) { delay = value; },
     inflightDelay(value) { inflightDelay = value; }, maxInflight() { return maxInflight; },
     // 保留调用记录并记下重启基线：其他用例要判断重启前后是否重新派发。
-    async restart(onStopped) { await stop(); epoch++; maxInflight = 0; restartCallCount = calls.length; onStopped?.(); app = await createApp(options); await listen(); },
+    async restart(onStopped) { await stop(); epoch++; maxInflight = 0; restartCallCount = calls.length; await onStopped?.(); app = await createApp(options); await listen(); },
     callsSinceRestart() { return calls.slice(restartCallCount); } };
 }
 
@@ -207,6 +208,181 @@ test('排队中的通用生图任务在重启后按任务快照续传，且停�
   assert.equal(done.status, 200);
   assert.equal(done.body.generation.sourceId, source.id);
   assert.equal(env.callsSinceRestart().some(call => call.url.startsWith('http://127.0.0.1:19999')), false);
+});
+
+test('GPT 跨来源与版本共享额度，Agnes 独立，客户端分类不可改写归属，旧账本可恢复', async t => {
+  const env = await setup(t);
+  const first = await env.addSource({ models: [{ id: 'gpt-2.6', category: 'GPT Image' }] });
+  const second = await env.addSource({ models: [
+    { id: 'gpt-2.0', category: 'GPT Image' }, { id: 'agnes', category: 'Agnes Image' },
+    { id: 'hidden', category: '停用', enabled: false }
+  ] });
+  const path = '/api/admin/access/' + env.users.member.id;
+  const body = { expectedRevision: 0, imageDaily: 1, videoDaily: 2, categoryLimits: [{ kind: 'image', category: 'Agnes Image', limit: 2 }] };
+  assert.equal((await env.api(path, { method: 'PUT', body })).status, 200);
+  const gpt = payload({ modelId: modelKey(first.id, 'gpt-2.6'), modelCategory: 'Agnes Image', category: '其他' });
+  const oldVersion = payload({ modelId: modelKey(second.id, 'gpt-2.0') });
+  assert.equal((await env.generate(gpt)).status, 202);
+  assert.equal((await env.waitFor(gpt.requestId)).status, 200);
+  const denied = await env.generate(oldVersion);
+  assert.equal(denied.status, 429);
+  assert.match(denied.body.error, /GPT Image.*额度不足/);
+  const agnes = payload({ modelId: modelKey(second.id, 'agnes') });
+  assert.equal((await env.generate(agnes)).status, 202);
+  assert.equal((await env.waitFor(agnes.requestId)).status, 200);
+  const quota = async () => (await env.api('/api/access', { actor: 'member' })).body;
+  const before = await quota();
+  assert.deepEqual(before.categories.map(row => [row.category, row.used, row.remaining]), [['GPT Image', 1, 0], ['Agnes Image', 1, 1]]);
+  assert.equal(before.customLimits, undefined);
+  assert.equal((await env.api(path)).body.categories.length, 3);
+  assert.equal(env.calls.length, 2);
+  const ledger = join(env.dir, 'api-access.json');
+  await env.restart(async () => {
+    const saved = JSON.parse(await readFile(ledger, 'utf8'));
+    for (const job of Object.values(saved.users[env.users.member.id].jobs)) delete job.category;
+    await writeFile(ledger, JSON.stringify(saved));
+  });
+  assert.deepEqual((await quota()).categories, before.categories);
+  assert.equal((await quota()).hasUnclassified, false);
+  assert.equal((await env.generate(oldVersion)).status, 429);
+  assert.equal(env.callsSinceRestart().length, 0);
+});
+
+test('额度表单冲突保留编辑，重新读取后可连续保存，用户查询失败后可以切换账号', { skip: skipBrowser, timeout: 30000 }, async t => {
+  const env = await setup(t);
+  await env.app.auth.completeOnboarding(env.users.admin.id, { accountType: 'personal' });
+  await env.addSource({ models: [{ id: 'gpt', category: 'GPT Image' }, { id: 'agnes', category: 'Agnes Image' }] });
+  await withBrowser(env.dir, env.url(), env.cookies.admin, async (page, until) => {
+    const wait = expression => until(() => page.js(expression).catch(() => false), expression);
+    await page.send('Page.navigate', { url: env.url() + '/#admin/generation' });
+    await wait(`!!document.querySelector('[data-action="admin-generation-access"]')`);
+    await page.js(`document.querySelector('[data-action="admin-generation-access"]').click()`);
+    await wait('document.querySelectorAll("[data-access-defaults] [data-limit-index]").length === 2');
+    assert.match(await page.js('document.querySelector("#access-defaults-help").textContent'), /仅限制跟随该全局设置的用户/);
+    const loadUser = id => page.js(`{
+      const field = document.querySelector('[data-access-user-form] [name=userId]');
+      field.value = '${id}';
+      field.dispatchEvent(new Event('input'));
+      document.querySelector('[data-access-user-load]').click();
+    }`);
+    await loadUser('user-' + randomUUID());
+    await wait('!!document.querySelector("[data-access-user-form] .auth-error")');
+    assert.equal(await page.js('document.querySelector("[data-access-user-form] [name=userId]").disabled'), false);
+    await loadUser(env.users.member.id);
+    await wait('document.querySelectorAll("[data-access-user-form] [data-limit-index]").length === 2');
+    assert.equal(await page.js('!!document.querySelector("[data-access-user-form] .auth-error")'), false);
+    for (const [selector, target, refresh] of [
+      ['[data-access-defaults]', 'defaults', '[data-access-defaults-refresh]'],
+      ['[data-access-user-form]', env.users.member.id, '[data-access-user-load]']
+    ]) {
+      const path = '/api/admin/access/' + target;
+      const write = await env.api(path, { method: 'PUT', body: {
+        expectedRevision: 0, imageDaily: 20, videoDaily: 5,
+        categoryLimits: [{ kind: 'image', category: 'GPT Image', limit: 0 }]
+      } });
+      assert.equal(write.status, 200);
+      const form = `document.querySelector('${selector}')`;
+      const field = index => `${form}.querySelector('[data-limit-index="${index}"]')`;
+      const submit = value => page.js(`${field(1)}.value = '${value}'; ${form}.requestSubmit()`);
+      await submit(7);
+      await wait(`${form}.querySelector('[role=status]').textContent.includes('重新读取')`);
+      assert.equal(await page.js(`${field(1)}.value`), '7');
+      await page.js(`document.querySelector('${refresh}').click()`);
+      await wait(`${field(0)}.value === '0'`);
+      for (const value of [7, 8]) {
+        await submit(value);
+        await wait(`${form}.querySelector('[role=status]').textContent.includes('已保存')`);
+      }
+      const latest = (await env.api(path)).body;
+      assert.deepEqual((latest.customLimits ?? latest).categoryLimits.map(row => row.limit), [0, 8]);
+    }
+  });
+});
+
+test('桌面和窄屏额度面板按分类展示，支持保存全局与单用户设置', { skip: skipBrowser, timeout: 30000 }, async t => {
+  const env = await setup(t);
+  await env.app.auth.completeOnboarding(env.users.admin.id, { accountType: 'personal' });
+  await env.addSource({ models: [
+    { id: 'gpt-2.6', category: 'GPT Image' }, { id: 'gpt-2.0', category: 'GPT Image' },
+    { id: 'agnes', category: 'Agnes Image' }
+  ] });
+  await withBrowser(env.dir, env.url(), env.cookies.admin, async (page, until) => {
+    const wait = expression => until(() => page.js(expression).catch(() => false), expression);
+    for (const width of [1280, 390]) {
+      await page.send('Emulation.setDeviceMetricsOverride', { width, height: 850, deviceScaleFactor: 1, mobile: false });
+      await page.send('Page.navigate', { url: env.url() + '/?width=' + width + '#admin/generation' });
+      await wait(`!!document.querySelector('[data-action="admin-generation-access"]')`);
+      await page.js(`document.querySelector('[data-action="admin-generation-access"]').click()`);
+      await wait('document.querySelectorAll("[data-access-defaults] [data-limit-index]").length === 2 && document.querySelectorAll(".access-quota tbody tr").length === 2');
+      assert.match(await page.js('document.querySelector(".access-quota").innerText'), /GPT Image[\s\S]*Agnes Image/);
+      await page.js(`document.querySelector('[data-access-defaults] [data-limit-index="0"]').value = '6';
+        document.querySelector('[data-access-defaults]').requestSubmit()`);
+      await wait('document.querySelector("[data-access-defaults] [role=status]").textContent.includes("已保存")');
+      assert.equal((await env.api('/api/admin/access/defaults')).body.categoryLimits[0].limit, 6);
+      assert.equal(await page.js(`(() => {
+        const id = document.querySelector('[data-access-user-form] [name=userId]');
+        id.value = '${env.users.member.id}';
+        document.querySelector('[data-access-user-load]').click();
+        return id.disabled;
+      })()`), true);
+      await wait('document.querySelectorAll("[data-access-user-form] [data-limit-index]").length === 2');
+      assert.equal(await page.js('document.querySelector("[data-access-user-form] [name=userId]").disabled'), false);
+      assert.ok(await page.js('document.querySelector("#generation-settings").scrollWidth <= document.querySelector("#generation-settings").clientWidth'));
+      // 暂停响应回填，覆盖管理员在请求尚未结束时继续编辑的窗口。
+      await page.js(`{
+        const original = window.fetch;
+        let failFirstSave = true;
+        window.fetch = async (url, options) => {
+          if (String(url).endsWith('/api/admin/access/${env.users.member.id}') && ['PUT', 'DELETE'].includes(options?.method)) {
+            await new Promise(resolve => { window.resumeQuota = resolve; });
+            if (options.method === 'PUT' && failFirstSave) {
+              failFirstSave = false;
+              return Response.json({ error: '模拟保存失败' }, { status: 503 });
+            }
+          }
+          return original(url, options);
+        };
+      }`);
+      const checkPending = async () => {
+        await wait('typeof window.resumeQuota === "function"');
+        assert.ok(await page.js('document.querySelector("[data-access-user-form] [name=userId]").disabled'));
+        assert.equal(await page.js('document.querySelectorAll("[data-access-user-form] [data-limit-fields] input:disabled").length'), 4);
+        await page.js('window.resumeQuota(); delete window.resumeQuota');
+        await wait('document.querySelectorAll("[data-access-user-form] [data-limit-fields] input:enabled").length === 4');
+        assert.equal(await page.js('document.querySelector("[data-access-user-form] [name=userId]").disabled'), false);
+      };
+      await page.js(`document.querySelector('[data-access-user-form] [data-limit-index="1"]').value = '7';
+        document.querySelector('[data-access-user-form]').requestSubmit()`);
+      await checkPending();
+      await wait('document.querySelector("[data-access-user-form] [role=status]").textContent.includes("模拟保存失败")');
+      assert.equal(await page.js(`document.querySelector('[data-access-user-form] [data-limit-index="1"]').value`), '7');
+      await page.js(`document.querySelector('[data-access-reset]').click();
+        document.querySelector('#confirm form').requestSubmit()`);
+      await checkPending();
+      await wait('document.querySelector("[data-access-user-form] [role=status]").textContent.includes("已恢复")');
+      assert.equal(await page.js(`document.querySelector('[data-access-user-form] [data-limit-index="1"]').value`), '');
+      await page.js(`document.querySelector('[data-access-user-form] [data-limit-index="1"]').value = '0';
+        document.querySelector('[data-access-user-form]').requestSubmit()`);
+      await checkPending();
+      await wait('document.querySelector("[data-access-user-form] [role=status]").textContent.includes("已保存")');
+      const quota = (await env.api('/api/access', { actor: 'member' })).body;
+      assert.deepEqual(quota.categories.map(row => row.limit), [20, 0]);
+      await page.js(`document.querySelector('[data-access-user-form] [name=userId]').dispatchEvent(new Event('input'))`);
+      assert.equal(await page.js('document.querySelector("[data-access-user-form] [type=submit]").disabled'), true);
+    }
+  });
+  await env.app.auth.completeOnboarding(env.users.member.id, { accountType: 'personal' });
+  await env.app.access.reserve(env.users.member.id, 'image', 2, 'fixture', { category: 'GPT Image' });
+  await withBrowser(env.dir, env.url(), env.cookies.member, async (page, until) => {
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 850, deviceScaleFactor: 1, mobile: false });
+    await page.send('Page.navigate', { url: env.url() + '/#profile' });
+    await until(() => page.js(`!!document.querySelector('[data-action="generation-access"]')`).catch(() => false), '每日额度入口');
+    await page.js(`document.querySelector('[data-action="generation-access"]').click()`);
+    await until(() => page.js('document.querySelectorAll(".access-quota tbody tr").length === 2'), '个人额度表');
+    assert.deepEqual(await page.js(`[...document.querySelectorAll('.access-quota tbody tr')].map(row =>
+      [...row.querySelectorAll('td')].map(cell => cell.innerText))`), [['20', '0', '2', '18'], ['0', '0', '0', '0']]);
+    assert.equal(await page.js('!!document.querySelector("[data-access-defaults]")'), false);
+  });
 });
 
 test('普通生图统一为持久化异步任务，落盘后重启可续查且不重复扣费', async t => {
@@ -612,6 +788,46 @@ test('首次任务写入失败回滚，同请求重试须重新检查余额', as
   assert.equal((await env.generate(input)).status, 202);
   assert.ok((await env.waitFor(input.requestId)).body.generation);
   assert.equal((await env.app.access.status(env.users.member.id)).image.used, 1);
+  assert.equal(env.calls.length, 1);
+});
+
+test('首次任务写入失败回滚后修改分类，同请求重试按新分类核算且只派发一次', async t => {
+  const env = await setup(t);
+  const source = await env.addSource();
+  const input = payload({ modelId: modelKey(source.id, modelId), modelCategory: 'GPT Image' });
+  const dir = join(env.dir, 'image-tasks');
+  const { access } = env.app;
+  const reserve = access.reserve;
+  access.reserve = async (...args) => {
+    const result = await reserve(...args);
+    await writeFile(dir, '模拟预占成功后首次写入失败', { flag: 'wx' });
+    return result;
+  };
+  assert.equal((await env.generate(input)).status, 500);
+  access.reserve = reserve;
+  await unlink(dir);
+  const userId = env.users.member.id;
+  const [rolledBack] = await access.records(userId);
+  assert.equal(rolledBack.status, 'released');
+  assert.equal(rolledBack.category, 'GPT Image');
+  const category = 'Agnes Image';
+  const updated = await env.api('/api/admin/generation-sources/' + source.id, {
+    method: 'PUT', body: { models: [{ id: modelId, category }] }
+  });
+  assert.equal(updated.status, 200);
+  const limits = (limit, expectedRevision) => access.setLimits(env.users.admin.id, userId, {
+    expectedRevision, imageDaily: 10, videoDaily: 1, categoryLimits: [{ kind: 'image', category, limit }]
+  });
+  const disabled = await limits(0, 0);
+  assert.equal((await env.generate(input)).status, 429);
+  assert.deepEqual(await access.lookupJob(userId, rolledBack.jobId), rolledBack);
+  assert.equal(env.calls.length, 0);
+  await limits(1, disabled.revision);
+  assert.equal((await env.generate(input)).status, 202);
+  assert.equal((await env.waitFor(input.requestId)).body.generation.model, category);
+  const settled = await access.lookupJob(userId, rolledBack.jobId);
+  assert.equal(settled.category, category);
+  assert.equal(settled.actual, 1);
   assert.equal(env.calls.length, 1);
 });
 
