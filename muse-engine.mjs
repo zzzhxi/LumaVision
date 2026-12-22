@@ -6,6 +6,7 @@ import { basename, extname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { connectCdp } from './muse-cdp.mjs';
 import { MuseAuthError, isMuseAllowedCookieDomain, mapMuseSubscriptionObject } from './muse-accounts.mjs';
+import { MuseProxyError, classifyChromiumProxyError } from './muse-proxy.mjs';
 import { HttpError, identify } from './storage.mjs';
 
 export const MAX_ATTACHMENTS = 10;
@@ -1391,6 +1392,20 @@ function replyQuotaExhausted(text) {
     /^(?:[您你]的?)?(?:当前)?(?:账[号户]的?)?(?:额度不足|积分不足|(?:额度|积分|用量|使用量)?已?达到上限)$/.test(notice);
 }
 
+const VIDEO_SUBJECT_RE = /(?:视频生成|生成视频|制作视频|视频创作|视频功能|video\s+generat\w*|generat(?:e|ing)\s+(?:a\s+)?videos?|creat(?:e|ing)\s+(?:a\s+)?videos?|muse\s+video)/i;
+const REGION_BLOCKED_RE = /(?:(?:在)?(?:您|你)?(?:当前|所在)?(?:地区|区域|国家)暂?(?:不可用|不支持|无法使用|未开放)|受(?:所在)?地区限制|地区限制|(?:not|no\s+longer)\s+(?:yet\s+)?(?:available|supported)\s+in\s+your\s+(?:region|country|area|location)|unavailable\s+in\s+your\s+(?:region|country|area|location)|geo[- ]?restricted|regional\s+restrictions?)/i;
+const META_DISCUSSION_RE = /(?:例如|比如|举例|意思是|for\s+example|if\s+you\s+see|means\s+that|when\s+a\s+user)/i;
+
+export function isVideoRegionBlockedReply(text) {
+  if (!text || typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 600) return false;
+  if (trimmed.includes('```') || /(?:^|\n)\s*>/.test(trimmed)) return false;
+  if (/[?？]\s*$/.test(trimmed)) return false;
+  if (META_DISCUSSION_RE.test(trimmed)) return false;
+  return VIDEO_SUBJECT_RE.test(trimmed) && REGION_BLOCKED_RE.test(trimmed);
+}
+
 export const POLL_STATE_JS = `(function(baseAgentCount, baseUserCount, extraStopSelectors, extraDangerKeywords){
   ${TURN_SCOPE_JS}
   ${FILE_CARDS_JS}
@@ -1757,12 +1772,17 @@ export function buildCdpCookiesForAccount(account, nowSec = Math.floor(Date.now(
   return params;
 }
 
-export function createMuseEngine(storageRoot) {
+export function createMuseEngine(storageRoot, {
+  chromiumExtraArgs = [],
+  testProxyBypassList = null,
+  museOrigin = 'https://muse.ai'
+} = {}) {
   const museDir = join(storageRoot, 'muse');
   const homeDir = join(museDir, 'home');
   const profileDir = join(museDir, 'profile');
   const downloadsDir = join(museDir, 'downloads');
   const overridesPath = join(museDir, 'adapter-overrides.json');
+  const cleanOrigin = String(museOrigin || 'https://muse.ai').replace(/\/+$/, '');
 
   let spawnedProc = null;
   let browserCdp = null;
@@ -1818,6 +1838,10 @@ export function createMuseEngine(storageRoot) {
         XDG_CACHE_HOME: join(homeDir, '.cache'),
         XDG_DATA_HOME: join(homeDir, '.local', 'share')
       };
+      // Isolate Chromium from implicit process-level proxy env vars so "direct" matches Node fetch.
+      for (const proxyEnv of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy']) {
+        delete env[proxyEnv];
+      }
       const binary = findChromiumBinary();
       const args = [
         '--headless=new',
@@ -1825,6 +1849,8 @@ export function createMuseEngine(storageRoot) {
         '--disable-gpu',
         '--disable-dev-shm-usage',
         '--disable-background-networking',
+        '--disable-quic',
+        '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
         '--no-first-run',
         '--no-default-browser-check',
         '--autoplay-policy=no-user-gesture-required',
@@ -1832,6 +1858,7 @@ export function createMuseEngine(storageRoot) {
         `--remote-debugging-port=${Number.isInteger(debugPort) ? debugPort : 0}`,
         '--remote-debugging-address=127.0.0.1',
         `--user-data-dir=${profileDir}`,
+        ...(Array.isArray(chromiumExtraArgs) ? chromiumExtraArgs : []),
         'about:blank'
       ];
       const proc = spawn(binary, args, { env, stdio: 'ignore', windowsHide: true });
@@ -1912,7 +1939,10 @@ export function createMuseEngine(storageRoot) {
     }
   }
 
-  async function openIsolatedPage(turnDownloadDir, overrides = {}) {
+  async function openIsolatedPage(turnDownloadDir, overrides = {}, { route = null } = {}) {
+    if (route?.mode === 'proxy' && !route.valid) {
+      throw new MuseProxyError(route.errorCode || 'proxy_missing', route.errorMessage, { proxyId: route.proxyId });
+    }
     const browser = await ensureBrowser();
     let cdpPort = cachedCdpPort || (process.env.LUMA_MUSE_CDP_PORT || '').trim();
     if (!cdpPort) {
@@ -1920,7 +1950,13 @@ export function createMuseEngine(storageRoot) {
       cdpPort = raw.trim().split(/\r?\n/)[0].trim();
       cachedCdpPort = cdpPort;
     }
-    const ctxRes = await browser.send('Target.createBrowserContext');
+    const ctxParams = route?.mode === 'proxy'
+      ? {
+        proxyServer: route.server,
+        ...(testProxyBypassList ? { proxyBypassList: testProxyBypassList } : {})
+      }
+      : { proxyServer: 'direct://' };
+    const ctxRes = await browser.send('Target.createBrowserContext', ctxParams);
     const contextId = ctxRes?.result?.browserContextId;
     if (!contextId) throw new MuseGenerationError('Chromium 未能创建独立会话上下文。');
     activeContexts.add(contextId);
@@ -1930,6 +1966,8 @@ export function createMuseEngine(storageRoot) {
       const targetId = targetRes?.result?.targetId;
       if (!targetId) throw new MuseGenerationError('Chromium 未能创建独立标签页。');
       page = await connectCdp(`ws://127.0.0.1:${cdpPort}/devtools/page/${targetId}`, { timeoutMs: 120_000 });
+      let pageProxyError = null;
+      page.getProxyError = () => pageProxyError;
       await page.send('Network.enable');
       await page.send('Page.enable');
       await page.send('Runtime.enable');
@@ -1939,6 +1977,9 @@ export function createMuseEngine(storageRoot) {
       page.onEvent(ev => {
         if (ev.method === 'Page.javascriptDialogOpening') {
           void page.send('Page.handleJavaScriptDialog', { accept: false }).catch(() => {});
+        } else if (ev.method === 'Network.loadingFailed' && ev.params?.errorText && !pageProxyError) {
+          const pe = classifyChromiumProxyError(ev.params.errorText, route);
+          if (pe) pageProxyError = pe;
         }
       });
       if (turnDownloadDir) {
@@ -1957,6 +1998,18 @@ export function createMuseEngine(storageRoot) {
       activeContexts.delete(contextId);
       throw err;
     }
+  }
+
+  async function navigatePage(page, url, { route = null, timeoutMs = 20_000 } = {}) {
+    const nav = await page.send('Page.navigate', { url }, timeoutMs);
+    if (nav?.result?.errorText) {
+      const pe = classifyChromiumProxyError(nav.result.errorText, route);
+      if (pe) throw pe;
+      throw new MuseGatewayError(`Muse 页面无法打开 (${nav.result.errorText})。`);
+    }
+    const lateProxyErr = page.getProxyError?.();
+    if (lateProxyErr) throw lateProxyErr;
+    return nav;
   }
 
   async function closeIsolatedPage(browser, contextId, page) {
@@ -2039,6 +2092,8 @@ export function createMuseEngine(storageRoot) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new MuseCancelledError();
+      const proxyErr = page.getProxyError?.();
+      if (proxyErr) throw proxyErr;
       const st = await page.js(`(function(){
         if (window.__lumaAuthInvalid) return 'auth-invalid';
         if (/^\\/(?:login|signin|sign-in|auth\\/login|passport)\\b/i.test(location.pathname || '')) return 'login-url';
@@ -2199,15 +2254,45 @@ export function createMuseEngine(storageRoot) {
   }
 
   return {
-    async deleteThread({ account, threadUrl }) {
+    async probeEgress({ route = null, probeUrl, timeoutMs = 10_000 } = {}) {
+      if (route?.mode === 'proxy' && !route.valid) {
+        throw new MuseProxyError(route.errorCode || 'proxy_missing', route.errorMessage, { proxyId: route.proxyId });
+      }
+      const { browser, contextId, page } = await openIsolatedPage(null, {}, { route });
+      let docStatus = 0;
+      const unlisten = page.onEvent(ev => {
+        if (ev.method === 'Network.responseReceived' && ev.params?.type === 'Document' && !docStatus) {
+          docStatus = Number(ev.params?.response?.status || 0);
+        }
+      });
+      try {
+        await navigatePage(page, probeUrl, { route, timeoutMs });
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          const proxyErr = page.getProxyError?.();
+          if (proxyErr) throw proxyErr;
+          const state = await page.js('document.readyState', { timeoutMs: 2000 }).catch(() => '');
+          if (state === 'complete') break;
+          await delay(100);
+        }
+        const proxyErr = page.getProxyError?.();
+        if (proxyErr) throw proxyErr;
+        const body = await page.js('(document.body?.innerText || document.documentElement?.textContent || "").slice(0, 16384)', { timeoutMs: 3000 }).catch(() => '');
+        return { status: docStatus, body: String(body || '') };
+      } finally {
+        unlisten();
+        await closeIsolatedPage(browser, contextId, page);
+      }
+    },
+    async deleteThread({ account, threadUrl, route = null }) {
       const target = museSideThreadUrl(threadUrl);
       if (!target) throw threadDeletionError('invalid_target');
+      const frozenRoute = route ?? account?.route ?? null;
       const overrides = await loadAdapterOverrides();
-      const { browser, contextId, page } = await openIsolatedPage(null, overrides);
+      const { browser, contextId, page } = await openIsolatedPage(null, overrides, { route: frozenRoute });
       try {
         await applyCookies(page, account);
-        const navigation = await page.send('Page.navigate', { url: target.href }, 15_000);
-        if (navigation.result?.errorText) throw new MuseGatewayError('Muse 官网会话页无法打开。');
+        await navigatePage(page, target.href, { route: frozenRoute, timeoutMs: 15_000 });
         await waitWsReady(page, 25_000);
         const path = target.pathname;
         const row = await waitForDeletionAction(page, path, 'row', 'thread_unavailable', 35_000);
@@ -2223,18 +2308,23 @@ export function createMuseEngine(storageRoot) {
         await waitForDeletionAction(page, path, 'removed', 'delete_not_verified', 15_000);
         await page.js('window.__lumaMuseDeletionBeforeNavigation = true', { timeoutMs: 4000 });
         const verification = await page.send('Page.navigate', { url: target.href }, 15_000);
-        if (verification.result?.errorText) throw threadDeletionError('delete_not_verified');
+        if (verification.result?.errorText) {
+          const pe = classifyChromiumProxyError(verification.result.errorText, frozenRoute);
+          if (pe) throw pe;
+          throw threadDeletionError('delete_not_verified');
+        }
         await waitForDeletionAction(page, path, 'verified', 'delete_not_verified', 20_000);
       } finally {
         await closeIsolatedPage(browser, contextId, page);
       }
     },
-    async testAccount({ account }) {
+    async testAccount({ account, route = null }) {
+      const frozenRoute = route ?? account?.route ?? null;
       const overrides = await loadAdapterOverrides();
-      const { browser, contextId, page } = await openIsolatedPage(null, overrides);
+      const { browser, contextId, page } = await openIsolatedPage(null, overrides, { route: frozenRoute });
       try {
         await applyCookies(page, account);
-        await page.send('Page.navigate', { url: 'https://muse.ai/thread/new' });
+        await navigatePage(page, `${cleanOrigin}/thread/new`, { route: frozenRoute });
         await waitWsReady(page, 25_000);
         const detectedName = await readDetectedNameFromPage(page);
         let quota = await readQuotaFromTurbopack(page);
@@ -2264,12 +2354,13 @@ export function createMuseEngine(storageRoot) {
         await closeIsolatedPage(browser, contextId, page);
       }
     },
-    async checkQuota({ account }) {
+    async checkQuota({ account, route = null }) {
+      const frozenRoute = route ?? account?.route ?? null;
       const overrides = await loadAdapterOverrides();
-      const { browser, contextId, page } = await openIsolatedPage(null, overrides);
+      const { browser, contextId, page } = await openIsolatedPage(null, overrides, { route: frozenRoute });
       try {
         await applyCookies(page, account);
-        await page.send('Page.navigate', { url: 'https://muse.ai/thread/new' });
+        await navigatePage(page, `${cleanOrigin}/thread/new`, { route: frozenRoute });
         await waitWsReady(page, 25_000);
         const quota = (await readQuotaFromTurbopack(page)) || (await readQuotaFromPage(page));
         const { cookies, expiries, entries, snapshotKind } = await readCookies(page);
@@ -2287,6 +2378,7 @@ export function createMuseEngine(storageRoot) {
     },
     async runTurn({
       account,
+      route = null,
       threadUrl,
       expectedBubbleCount = 0,
       expectedMediaCount = 0,
@@ -2301,13 +2393,14 @@ export function createMuseEngine(storageRoot) {
       const turnKey = randomUUID();
       const turnDownloadDir = join(downloadsDir, turnKey);
       const refsDir = join(profileDir, `refs-${turnKey}`);
+      const frozenRoute = route ?? account?.route ?? null;
       const overrides = await loadAdapterOverrides();
-      const { browser, contextId, page } = await openIsolatedPage(turnDownloadDir, overrides);
+      const { browser, contextId, page } = await openIsolatedPage(turnDownloadDir, overrides, { route: frozenRoute });
       let promptSent = false;
 
       try {
         await applyCookies(page, account);
-        await page.send('Page.navigate', { url: threadUrl || 'https://muse.ai/thread/new' });
+        await navigatePage(page, threadUrl || `${cleanOrigin}/thread/new`, { route: frozenRoute });
         await waitWsReady(page, 30_000, signal);
 
         if (!threadUrl) {
@@ -2404,7 +2497,7 @@ export function createMuseEngine(storageRoot) {
         });
 
         onProgress?.({ stage: 'downloading', text: lastText });
-        const { media, missing, missingByStage } = await extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
+        const { media, missing, missingVideo, missingByStage } = await extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
           uploadHashes, knownHashSet, baseUserCount, signal
         });
 
@@ -2415,6 +2508,7 @@ export function createMuseEngine(storageRoot) {
           text: lastText,
           museBubbleCount: totalBubbles,
           missing,
+          missingVideo,
           missingByStage,
           media,
           quota,
@@ -2901,6 +2995,7 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
   const media = [];
   const deliveredMediaByHash = new Map();
   let missing = 0;
+  let missingVideo = 0;
   const missingByStage = {};
   for (const att of finalAtts) {
     if (signal?.aborted) throw new MuseCancelledError();
@@ -2916,6 +3011,7 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
     }
     if (!extracted) {
       missing++;
+      if (isVideo) missingVideo++;
       missingByStage[stage] = (missingByStage[stage] || 0) + 1;
       continue;
     }
@@ -2938,5 +3034,5 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
     }
     media.push(extracted);
   }
-  return { media, missing, missingByStage };
+  return { media, missing, missingVideo, missingByStage };
 }

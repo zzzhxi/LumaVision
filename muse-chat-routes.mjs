@@ -310,10 +310,47 @@ export async function serveMuseChat(req, res, {
       }
     }
 
+    if (path === '/api/admin/muse-chat/proxies' && req.method === 'GET') {
+      res.setHeader('Cache-Control', 'private, no-store');
+      sendJson(res, 200, await museChat.getProxyState());
+      return;
+    }
+
+    if (path === '/api/admin/muse-chat/proxy-settings' && req.method === 'PUT') {
+      const input = await readJson(req, 4096);
+      try {
+        const settings = await writeAsAdmin(() => museChat.saveProxySettings(input));
+        sendJson(res, 200, { settings });
+      } catch (err) {
+        if (err?.code === 'revision_conflict') {
+          sendJson(res, 409, { error: err.message, code: 'revision_conflict', settings: err.settings });
+          return;
+        }
+        throw err;
+      }
+      return;
+    }
+
+    if (path === '/api/admin/muse-chat/proxies/probe' && req.method === 'POST') {
+      const input = await readJson(req, 2048);
+      res.setHeader('Cache-Control', 'private, no-store');
+      sendJson(res, 200, await museChat.probeProxy(input));
+      return;
+    }
+
     if (path === '/api/admin/muse-chat/accounts') {
       if (req.method === 'GET') {
-        const list = await museChat.accounts.list();
-        sendJson(res, 200, { ...list, maintenance: museChat.maintenanceStatus() });
+        const [list, proxyState] = await Promise.all([
+          museChat.accounts.list(),
+          museChat.getProxyState()
+        ]);
+        sendJson(res, 200, {
+          ...list,
+          maintenance: museChat.maintenanceStatus(),
+          proxies: proxyState.proxies,
+          proxySettings: proxyState.settings,
+          probeConfigured: proxyState.probeConfigured
+        });
         return;
       }
       if (req.method === 'POST') {
@@ -355,8 +392,16 @@ export async function serveMuseChat(req, res, {
     if (accDetail) {
       if (req.method === 'PATCH') {
         const input = await readJson(req, 65536);
-        const account = await writeAsAdmin(() => museChat.accounts.updateAccount(accDetail[1], input));
-        sendJson(res, 200, { account });
+        try {
+          const account = await writeAsAdmin(() => museChat.accounts.updateAccount(accDetail[1], input));
+          sendJson(res, 200, { account });
+        } catch (err) {
+          if (err?.code === 'revision_conflict') {
+            sendJson(res, 409, { error: err.message, code: 'revision_conflict', account: err.account });
+            return;
+          }
+          throw err;
+        }
         return;
       }
       if (req.method === 'DELETE') {

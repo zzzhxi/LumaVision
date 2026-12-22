@@ -174,7 +174,7 @@ async function recoverQuotaCategory(storageRoot, { kind, jobId, userId }) {
   }
 }
 
-export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,sendAuthCode,ffmpeg,generationFetch,generationTimeoutMs,imagePollMs,videoFetch,videoPollMs,videoWaitMs,museChatDriver,museSessionFetch,captchaFactory,authClock,registrationEmailDomains}={}){
+export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,sendAuthCode,ffmpeg,generationFetch,generationTimeoutMs,imagePollMs,videoFetch,videoPollMs,videoWaitMs,museChatDriver,museSessionFetch,museProxyOptions,museEngineOptions,captchaFactory,authClock,registrationEmailDomains}={}){
   let publicSite;
   if(publicOrigin!==undefined&&URL.canParse(publicOrigin))publicSite=new URL(publicOrigin);
   if(publicOrigin!==undefined&&(!publicSite||publicSite.protocol!=='https:'||
@@ -208,7 +208,7 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
   });
   const generationService=createGenerationService(storageRoot,generations,{fetchImpl:generationFetch,timeoutMs:generationTimeoutMs,pollMs:imagePollMs,access,scheduler,sources});
   const videos=createVideoGeneration(storageRoot,generations,{fetchImpl:videoFetch,pollMs:videoPollMs,waitMs:videoWaitMs,access,scheduler,sources});
-  const museChat=createMuseChat(storageRoot,{generations,scheduler,isActiveUser,driver:museChatDriver,sessionFetch:museSessionFetch});
+  const museChat=createMuseChat(storageRoot,{generations,scheduler,isActiveUser,driver:museChatDriver,sessionFetch:museSessionFetch,proxyOptions:museProxyOptions,engineOptions:museEngineOptions});
   const derivatives=createDerivatives(storageRoot,{ffmpeg});
   let activeUploads=0,uploadBytes=0;
   await Promise.all([store.ready,auth.ready,generations.ready,derivatives.ready,sources.ready,generationService.ready,videos.ready,access.ready,scheduler.ready,museChat.ready]);

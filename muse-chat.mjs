@@ -15,11 +15,22 @@ import {
   MuseGatewayError,
   MuseQuotaExhaustedError,
   createMuseEngine,
+  isVideoRegionBlockedReply,
   readVideoDuration,
   referenceFileName,
   sniffAttachmentMime,
   validateAttachment
 } from './muse-engine.mjs';
+import {
+  MuseProxyError,
+  PROXY_PUBLIC_MESSAGE,
+  createHttpConnectFetch,
+  createMuseProxyStore,
+  isMuseProxyError,
+  parseEgressProbeBody,
+  publicRouteView,
+  routeSignature
+} from './muse-proxy.mjs';
 import { createMuseQuota, videoQuotaUnits } from './muse-quota.mjs';
 import { createMuseSkills, SKILL_LIMITS } from './muse-skills.mjs';
 import { createMuseOperations, MUSE_MEDIA_NAME_RE } from './muse-operations.mjs';
@@ -33,12 +44,32 @@ const MEMORY_ISOLATION_PREFIX = '[以下为临时独立对话，请仅服务当�
 const DELETION_FAILURES = {
   account_busy: '绑定的 Muse 账号正忙，请管理员核对官网会话。',
   missing_account: '绑定的 Muse 账号已停用、移除或缺少登录会话。',
+  proxy_auth_failed: '绑定的 Muse 账号代理认证失败，请检查代理配置。',
+  proxy_connect_failed: '绑定的 Muse 账号代理连接失败，请检查代理服务状态。',
+  proxy_missing: '绑定的 Muse 账号所用代理线路已缺失。',
+  proxy_disabled: '绑定的 Muse 账号所用代理线路已停用。',
   invalid_target: '保存的地址无法确认为 Muse 旁支会话。',
   thread_unavailable: '无法在 Muse 官网定位该会话。',
   delete_control_unavailable: 'Muse 官网未显示可识别的会话删除入口。',
   delete_confirmation_unavailable: 'Muse 官网未显示可识别的删除确认框。',
   delete_not_verified: 'Muse 官网的删除结果无法确认，请管理员核对。'
 };
+
+const PROXY_BACKOFF_STEPS_SEC = [300, 900, 1800, 3600, 7200];
+const MAX_CONCURRENT_PROBES = 2;
+const PROBE_ALLOWED_KEYS = new Set(['mode', 'proxyId']);
+
+function failureKindForError(err) {
+  if (err instanceof MuseAuthError) return 'auth';
+  if (err instanceof MuseQuotaExhaustedError || err?.code === 'muse_quota_exhausted') return 'quota';
+  if (err?.code === 'proxy_auth_failed') return 'proxy_auth';
+  if (err?.code === 'proxy_connect_failed') return 'proxy_connect';
+  if (err?.code === 'proxy_missing' || err?.code === 'proxy_disabled' || err?.code === 'proxy_unavailable') {
+    return 'proxy_unavailable';
+  }
+  if (err instanceof MuseGatewayError) return 'gateway';
+  return 'generation';
+}
 
 function httpError(status, message, code) {
   const err = new HttpError(status, message);
@@ -118,7 +149,7 @@ export function buildSkillUpstreamPayload(resolvedSkills, rawText, { reservedNam
 
 function canRetryUnstartedConversation(thread) {
   const replies = (thread.messages || []).filter(message => message.role === 'assistant');
-  return replies.some(message => ['quota', 'auth', 'gateway', 'generation'].includes(message.failureKind)) &&
+  return replies.some(message => ['quota', 'auth', 'gateway', 'generation', 'proxy_auth', 'proxy_connect', 'proxy_unavailable'].includes(message.failureKind)) &&
     !replies.some(message => message.stage === 'completed');
 }
 
@@ -128,6 +159,8 @@ export function createMuseChat(storageRoot, {
   isActiveUser,
   driver,
   sessionFetch,
+  proxyOptions,
+  engineOptions,
   now = Date.now,
   keepaliveIntervalMs = 30 * 60 * 1000,
   quotaPollIntervalMs = 5 * 60 * 1000,
@@ -144,10 +177,17 @@ export function createMuseChat(storageRoot, {
   const mediaDir = join(chatDir, 'media');
   const turnSkillsRoot = join(chatDir, 'turn-skills');
 
-  const accounts = createMuseAccounts(storageRoot, { fetchImpl: sessionFetch, now });
+  const proxyStore = createMuseProxyStore(storageRoot, { ...(proxyOptions || {}), now });
+  const accounts = createMuseAccounts(storageRoot, {
+    fetchImpl: sessionFetch,
+    proxyStore,
+    proxyFetchFactory: proxyOptions?.proxyFetchFactory || null,
+    proxyTlsCa: proxyOptions?.proxyTlsCa || null,
+    now
+  });
   const quota = createMuseQuota(storageRoot, { isActiveUser, now });
   const skills = createMuseSkills(storageRoot, { now, isActiveUser });
-  const engine = driver || createMuseEngine(storageRoot);
+  const engine = driver || createMuseEngine(storageRoot, engineOptions || {});
   const operations = createMuseOperations(chatDir, mediaDir, writeJsonAtomic);
 
   let config = {
@@ -193,6 +233,30 @@ export function createMuseChat(storageRoot, {
   let lastAutoQuotaCheckAt = null;
   let lastAutoQuotaSummary = null;
   const lastQuotaAttemptAt = new Map();
+  let activeProbes = 0;
+  const proxyBackoff = new Map(); // aid -> { failures, nextTryAt, routeSig }
+
+  function recordProxyBackoff(aid, routeSig, nowSec = Math.floor(now() / 1000)) {
+    if (!aid) return;
+    const prev = proxyBackoff.get(aid);
+    const failures = (prev && prev.routeSig === routeSig) ? prev.failures + 1 : 1;
+    const step = PROXY_BACKOFF_STEPS_SEC[Math.min(failures - 1, PROXY_BACKOFF_STEPS_SEC.length - 1)];
+    proxyBackoff.set(aid, { failures, nextTryAt: nowSec + step, routeSig });
+  }
+
+  function clearProxyBackoff(aid) {
+    if (aid) proxyBackoff.delete(aid);
+  }
+
+  function isProxyBackedOff(aid, routeSig, nowSec = Math.floor(now() / 1000)) {
+    const entry = proxyBackoff.get(aid);
+    if (!entry) return false;
+    if (entry.routeSig !== routeSig) {
+      proxyBackoff.delete(aid);
+      return false;
+    }
+    return entry.nextTryAt > nowSec;
+  }
 
   function withThreadLock(threadId, fn) {
     const prev = threadLocks.get(threadId) || Promise.resolve();
@@ -304,7 +368,10 @@ export function createMuseChat(storageRoot, {
         if (!job.accountId) throw httpError(404, '', 'missing_account');
         await accounts.withAccountLease(job.accountId, account => {
           if (account.enabled === false || !account.cookies?.hatch_sess) throw httpError(404, '', 'missing_account');
-          return engine.deleteThread({ account, threadUrl: job.threadUrl });
+          if (!account.route?.valid) {
+            throw new MuseProxyError(account.route?.errorCode || 'proxy_missing', account.route?.errorMessage, { proxyId: account.route?.proxyId });
+          }
+          return engine.deleteThread({ account, route: account.route, threadUrl: job.threadUrl });
         });
       } catch (error) {
         let reason = '无法连接 Muse 官网或确认删除结果。';
@@ -352,6 +419,7 @@ export function createMuseChat(storageRoot, {
       mkdir(threadsRoot, { recursive: true, mode: 0o700 }),
       mkdir(mediaDir, { recursive: true, mode: 0o700 }),
       clearTurnSkills(turnSkillsRoot),
+      proxyStore.ready,
       skills.ready,
       accounts.ready,
       quota.ready,
@@ -872,6 +940,9 @@ export function createMuseChat(storageRoot, {
           schedulerLease?.();
           finishTurn();
         }
+        if (isMuseProxyError(err)) {
+          throw httpError(503, '当前对话所在服务线路暂不可用，请稍后重试或新开对话。', 'proxy_unavailable');
+        }
         throw err;
       }
 
@@ -909,6 +980,7 @@ export function createMuseChat(storageRoot, {
     }) {
       let currentAccount = initialAccount;
       const triedAccountIds = new Set([initialAccount.id]);
+      const failedProxyIds = new Set();
       const isNewConversation = !localThread.museThreadUrl;
       const priorMediaHashes = [];
       let expectedMediaCount = 0;
@@ -973,7 +1045,10 @@ export function createMuseChat(storageRoot, {
             accounts.release(currentAccount.id);
             currentAccount = null;
             try {
-              currentAccount = await accounts.acquire({ excludeIds: [...triedAccountIds] });
+              currentAccount = await accounts.acquire({
+                excludeIds: [...triedAccountIds],
+                excludeProxyIds: [...failedProxyIds]
+              });
               triedAccountIds.add(currentAccount.id);
               await withThreadLock(threadId, async () => {
                 const t = await readThreadRaw(user.id, threadId);
@@ -996,21 +1071,25 @@ export function createMuseChat(storageRoot, {
           }
 
           let acceptingProgress = true;
+          const frozenRoute = currentAccount.route;
+          const frozenRouteSig = routeSignature(frozenRoute);
           try {
             try {
-              await accounts.renewSession(currentAccount.id, { wakeVm: true, force: attempt > 0 });
+              await accounts.renewSession(currentAccount.id, { wakeVm: true, force: attempt > 0, route: frozenRoute });
             } catch (renewErr) {
-              if (renewErr instanceof MuseAuthError) {
+              if (renewErr instanceof MuseAuthError || isMuseProxyError(renewErr)) {
                 throw renewErr;
               }
-              // Non-auth network/5xx error during pre-renew still lets browser try once.
+              // Non-auth, non-proxy network/5xx error during pre-renew still lets browser try once.
             }
-            currentAccount = await accounts.getInternal(currentAccount.id);
+            const refreshed = await accounts.getInternal(currentAccount.id);
+            currentAccount = { ...refreshed, route: frozenRoute };
             if (controller.signal.aborted) throw new MuseCancelledError();
             const attemptAccount = currentAccount;
 
             result = await engine.runTurn({
               account: currentAccount,
+              route: frozenRoute,
               threadUrl: localThread.museThreadUrl || null,
               expectedBubbleCount: localThread.museBubbleCount || 0,
               expectedMediaCount,
@@ -1036,6 +1115,23 @@ export function createMuseChat(storageRoot, {
                 await accounts.recordOutcome(currentAccount.id, { ok: false, note: err.message });
               } else if (err instanceof MuseQuotaExhaustedError) {
                 await accounts.markQuotaExhausted(currentAccount.id, { note: err.message || '官网额度已用尽' });
+              } else if (isMuseProxyError(err)) {
+                const errProxyId = err.proxyId || frozenRoute?.proxyId || null;
+                if (errProxyId) {
+                  failedProxyIds.add(errProxyId);
+                  accounts.markProxyCooldown?.(errProxyId);
+                }
+                recordProxyBackoff(currentAccount.id, frozenRouteSig, Math.floor(now() / 1000));
+                await accounts.recordOutcome(currentAccount.id, {
+                  note: err.message,
+                  proxyCheck: {
+                    ok: false,
+                    category: err.code,
+                    checkedAt: Math.floor(now() / 1000),
+                    routeSig: frozenRouteSig,
+                    sessionGen: currentAccount.session_gen || 0
+                  }
+                });
               } else {
                 if (err instanceof MuseGatewayError) accounts.markGatewayCooldown?.(currentAccount.id);
                 await accounts.recordOutcome(currentAccount.id, { note: String(finalError.message || finalError).slice(0, 200) });
@@ -1047,7 +1143,7 @@ export function createMuseChat(storageRoot, {
             }
             const retryable = isNewConversation && (
               err instanceof MuseQuotaExhaustedError ||
-              (!err.promptSent && (err instanceof MuseAuthError || err instanceof MuseGatewayError))
+              (!err.promptSent && (err instanceof MuseAuthError || err instanceof MuseGatewayError || isMuseProxyError(err)))
             );
             if (!retryable) break;
           } finally {
@@ -1078,7 +1174,8 @@ export function createMuseChat(storageRoot, {
 
         if (finalError || !result) {
           const err = finalError || new HttpError(502, 'Muse 对话失败。');
-          const unavailable = !isNewConversation &&
+          const isProxyErr = isMuseProxyError(err) || err.code === 'proxy_unavailable';
+          const unavailable = !isNewConversation && !isProxyErr &&
             (err instanceof MuseAuthError || err instanceof MuseQuotaExhaustedError);
           const unavailableReason = err instanceof MuseQuotaExhaustedError
             ? '该对话绑定的 Muse 账号官网额度已用尽，请新开对话以自动切换到其他有额度的账号。'
@@ -1091,10 +1188,8 @@ export function createMuseChat(storageRoot, {
             const msg = t.messages.find(m => m.id === assistantMessageId);
             if (msg) {
               msg.stage = 'failed';
-              msg.error = err.message || 'Muse 对话失败。';
-              msg.failureKind = err instanceof MuseAuthError ? 'auth'
-                : err instanceof MuseQuotaExhaustedError || err.code === 'muse_quota_exhausted' ? 'quota'
-                : err instanceof MuseGatewayError ? 'gateway' : 'generation';
+              msg.error = isProxyErr ? PROXY_PUBLIC_MESSAGE : (err.message || 'Muse 对话失败。');
+              msg.failureKind = failureKindForError(err);
               msg.updatedAt = now();
             }
             t.version = (t.version || 1) + 1;
@@ -1111,13 +1206,16 @@ export function createMuseChat(storageRoot, {
         let hiddenImages = 0;
         let hiddenVideos = 0;
         let extraMissing = 0;
+        let extraMissingVideo = 0;
         let deliveryCommitted = false;
 
         try {
           for (const item of result.media || []) {
+            const isVideoItem = item.type === 'video' || String(item.mime || '').toLowerCase().startsWith('video/');
             const info = await stat(item.tempPath).catch(() => null);
             if (!info?.isFile() || !info.size) {
               extraMissing++;
+              if (isVideoItem) extraMissingVideo++;
               continue;
             }
             const isFile = item.type === 'document';
@@ -1138,6 +1236,7 @@ export function createMuseChat(storageRoot, {
               const sniffed = sniffAttachmentMime(head, item.name || item.tempPath, mime);
               if (!sniffed || (isVideo ? !sniffed.startsWith('video/') : !sniffed.startsWith('image/'))) {
                 extraMissing++;
+                if (isVideo || isVideoItem) extraMissingVideo++;
                 await unlink(item.tempPath).catch(() => {});
                 continue;
               }
@@ -1256,6 +1355,15 @@ export function createMuseChat(storageRoot, {
           if (extraMissing) stages.delivery_validation = extraMissing;
           console.warn('Muse 附件读取未完成', turnId, (result.missing || 0) + extraMissing, JSON.stringify(stages));
         }
+        const successCheck = {
+          ok: true,
+          category: 'ok',
+          checkedAt: Math.floor(now() / 1000),
+          routeSig: routeSignature(currentAccount.route),
+          sessionGen: currentAccount.session_gen || 0
+        };
+        clearProxyBackoff(currentAccount.id);
+        if (currentAccount.route?.proxyId) accounts.clearProxyCooldown?.(currentAccount.route.proxyId);
         if (result.quota) {
           await accounts.recordQuota(currentAccount.id, result.quota, {
             ok: true,
@@ -1267,7 +1375,8 @@ export function createMuseChat(storageRoot, {
             rotatedOps: result.rotatedOps,
             rotatedCookiesSnapshotKind: result.rotatedCookiesSnapshotKind,
             expectedCookieRev: currentAccount.cookie_rev ?? 0,
-            synced: true
+            synced: true,
+            proxyCheck: successCheck
           }).catch(error => console.error('Muse 账号运行状态保存失败', error.code || error.name));
         } else {
           await accounts.recordOutcome(currentAccount.id, {
@@ -1281,8 +1390,33 @@ export function createMuseChat(storageRoot, {
             rotatedCookiesSnapshotKind: result.rotatedCookiesSnapshotKind,
             expectedCookieRev: currentAccount.cookie_rev ?? 0,
             synced: true,
-            clearQuotaExhausted: true
+            clearQuotaExhausted: true,
+            proxyCheck: successCheck
           }).catch(error => console.error('Muse 账号运行状态保存失败', error.code || error.name));
+        }
+        const hasVideoDelivered = deliveredAttachments.some(a => a.type === 'video') || hiddenVideos > 0;
+        const hasVideoError = (result.missingVideo || 0) > 0 || extraMissingVideo > 0 || (result.missingByStage?.video_preview || 0) > 0;
+        if (hasVideoDelivered) {
+          await accounts.recordVideoOutcome(currentAccount.id, {
+            state: 'delivered',
+            note: hiddenVideos > 0 ? '上游已交付视频（因本地额度已隐藏）' : '本轮已交付有效视频',
+            route: currentAccount.route,
+            sessionGen: currentAccount.session_gen || 0
+          }).catch(() => {});
+        } else if (hasVideoError) {
+          await accounts.recordVideoOutcome(currentAccount.id, {
+            state: 'delivery_error',
+            note: '检测到视频附件但读取或校验失败',
+            route: currentAccount.route,
+            sessionGen: currentAccount.session_gen || 0
+          }).catch(() => {});
+        } else if (isVideoRegionBlockedReply(result.text)) {
+          await accounts.recordVideoOutcome(currentAccount.id, {
+            state: 'region_blocked',
+            note: 'Muse 回复提示视频生成受地区限制',
+            route: currentAccount.route,
+            sessionGen: currentAccount.session_gen || 0
+          }).catch(() => {});
         }
       } finally {
         await clearTurnSkills(turnSkillDir);
@@ -1436,11 +1570,140 @@ export function createMuseChat(storageRoot, {
         await operations.removeMedia(id);
       });
     },
+    async getProxyState() {
+      await ready;
+      await proxyStore.refresh();
+      return {
+        proxies: proxyStore.listPublicProxies(),
+        settings: proxyStore.getSettings(),
+        probeConfigured: Boolean(proxyStore.getProbeUrl())
+      };
+    },
+    async saveProxySettings(input) {
+      await ready;
+      return proxyStore.saveSettings(input);
+    },
+    async probeProxy(input = {}) {
+      await ready;
+      if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        throw httpError(400, '出口探测参数格式不正确。');
+      }
+      for (const key of Object.keys(input)) {
+        if (!PROBE_ALLOWED_KEYS.has(key)) {
+          throw httpError(400, `不允许提交探测参数：${key}。`);
+        }
+      }
+      await proxyStore.refresh();
+      const probeUrl = proxyStore.getProbeUrl();
+      if (!probeUrl) {
+        throw httpError(400, '服务端尚未配置受控 HTTPS 出口探测地址（probeUrl）。', 'probe_not_configured');
+      }
+      let mode = input.mode;
+      const rawProxyId = typeof input.proxyId === 'string' && input.proxyId.trim() ? input.proxyId.trim().toLowerCase() : null;
+      if (mode === undefined) {
+        mode = rawProxyId ? 'proxy' : 'direct';
+      }
+      if (!['inherit', 'direct', 'proxy'].includes(mode)) {
+        throw httpError(400, '探测模式必须是 inherit、direct 或 proxy。');
+      }
+      const route = proxyStore.resolveRouteSync({ proxy_mode: mode, proxy_id: mode === 'proxy' ? rawProxyId : null });
+      if (!route.valid) {
+        throw httpError(400, route.errorMessage, route.errorCode);
+      }
+      if (activeProbes >= MAX_CONCURRENT_PROBES) {
+        throw httpError(429, '已有出口探测正在进行，请稍后再试。', 'probe_busy');
+      }
+      activeProbes++;
+      try {
+        const runNodeProbe = async () => {
+          const startedAt = Date.now();
+          const reqFetch = route.mode === 'direct'
+            ? (sessionFetch || fetch)
+            : (proxyOptions?.proxyFetchFactory
+              ? proxyOptions.proxyFetchFactory(route)
+              : createHttpConnectFetch(route, { maxBodyBytes: 16 * 1024, ca: proxyOptions?.proxyTlsCa || null }));
+          try {
+            const res = await reqFetch(probeUrl, {
+              method: 'GET',
+              headers: { Accept: 'application/json,text/plain;q=0.9,*/*;q=0.1' },
+              redirect: 'manual',
+              signal: AbortSignal.timeout(10_000)
+            });
+            if (res.status < 200 || res.status >= 300) {
+              await res.body?.cancel?.().catch(() => {});
+              return { ok: false, errorCode: 'proxy_egress_error', error: `探测端点返回 HTTP ${res.status}`, durationMs: Date.now() - startedAt };
+            }
+            const text = (await res.text()).slice(0, 16 * 1024);
+            const parsed = parseEgressProbeBody(text);
+            return { ...parsed, durationMs: Date.now() - startedAt };
+          } catch (err) {
+            return {
+              ok: false,
+              errorCode: isMuseProxyError(err) ? err.code : 'proxy_connect_failed',
+              error: isMuseProxyError(err) ? err.message : `Node 探测失败 (${err?.name || 'Error'})`,
+              durationMs: Date.now() - startedAt
+            };
+          }
+        };
+
+        const runBrowserProbe = async () => {
+          const startedAt = Date.now();
+          if (typeof engine.probeEgress !== 'function') {
+            return { ok: false, errorCode: 'proxy_egress_error', error: '当前驱动不支持浏览器出口探测。', durationMs: 0 };
+          }
+          try {
+            const res = await engine.probeEgress({ route, probeUrl, timeoutMs: 10_000 });
+            if (res?.status && (res.status < 200 || res.status >= 300)) {
+              return { ok: false, errorCode: 'proxy_egress_error', error: `探测端点返回 HTTP ${res.status}`, durationMs: Date.now() - startedAt };
+            }
+            const parsed = parseEgressProbeBody(res?.body || '');
+            return { ...parsed, durationMs: Date.now() - startedAt };
+          } catch (err) {
+            return {
+              ok: false,
+              errorCode: isMuseProxyError(err) ? err.code : 'proxy_connect_failed',
+              error: isMuseProxyError(err) ? err.message : `浏览器探测失败 (${err?.name || 'Error'})`,
+              durationMs: Date.now() - startedAt
+            };
+          }
+        };
+
+        const [nodeRaw, browserRaw] = await Promise.all([runNodeProbe(), runBrowserProbe()]);
+        const consistent = Boolean(nodeRaw.ok && browserRaw.ok && nodeRaw.ipHash && nodeRaw.ipHash === browserRaw.ipHash);
+        const stripHash = ({ ipHash, maskedIp, ...rest }) => rest;
+        return {
+          ok: Boolean(nodeRaw.ok && browserRaw.ok && consistent),
+          consistent,
+          route: publicRouteView(route),
+          node: stripHash(nodeRaw),
+          browser: stripHash(browserRaw),
+          checkedAt: Math.floor(now() / 1000)
+        };
+      } finally {
+        activeProbes--;
+      }
+    },
     async testAccount(aid) {
       await ready;
       return accounts.withAccountLease(aid, async acc => {
+        const frozenRoute = acc.route;
+        const routeSig = routeSignature(frozenRoute);
+        const curGen = Number(acc.session_gen || 0);
+        const nowSec = Math.floor(now() / 1000);
+        if (!frozenRoute?.valid) {
+          const code = frozenRoute?.errorCode || 'proxy_missing';
+          const msg = frozenRoute?.errorMessage || PROXY_PUBLIC_MESSAGE;
+          await accounts.recordOutcome(aid, {
+            note: msg,
+            proxyCheck: { ok: false, category: code, checkedAt: nowSec, routeSig, sessionGen: curGen }
+          });
+          return { ok: false, errorCode: code, note: msg, quota: null, account: await accounts.getPublic(aid) };
+        }
         try {
-          const res = await engine.testAccount({ account: acc });
+          const res = await engine.testAccount({ account: acc, route: frozenRoute });
+          clearProxyBackoff(aid);
+          if (frozenRoute.proxyId) accounts.clearProxyCooldown?.(frozenRoute.proxyId);
+          const proxyCheck = { ok: true, category: 'ok', checkedAt: Math.floor(now() / 1000), routeSig, sessionGen: curGen };
           if (res.quota) {
             await accounts.recordQuota(aid, res.quota, {
               ok: true,
@@ -1453,7 +1716,8 @@ export function createMuseChat(storageRoot, {
               rotatedOps: res.rotatedOps,
               rotatedCookiesSnapshotKind: res.rotatedCookiesSnapshotKind,
               expectedCookieRev: acc.cookie_rev ?? 0,
-              synced: true
+              synced: true,
+              proxyCheck
             });
           } else {
             await accounts.recordOutcome(aid, {
@@ -1467,7 +1731,8 @@ export function createMuseChat(storageRoot, {
               rotatedOps: res.rotatedOps,
               rotatedCookiesSnapshotKind: res.rotatedCookiesSnapshotKind,
               expectedCookieRev: acc.cookie_rev ?? 0,
-              synced: true
+              synced: true,
+              proxyCheck
             });
           }
           return {
@@ -1481,10 +1746,17 @@ export function createMuseChat(storageRoot, {
         } catch (err) {
           if (err instanceof MuseAuthError) {
             await accounts.recordOutcome(aid, { ok: false, note: err.message });
+          } else if (isMuseProxyError(err)) {
+            if (err.proxyId || frozenRoute.proxyId) accounts.markProxyCooldown?.(err.proxyId || frozenRoute.proxyId);
+            recordProxyBackoff(aid, routeSig, Math.floor(now() / 1000));
+            await accounts.recordOutcome(aid, {
+              note: err.message,
+              proxyCheck: { ok: false, category: err.code, checkedAt: Math.floor(now() / 1000), routeSig, sessionGen: curGen }
+            });
           } else {
             await accounts.recordOutcome(aid, { note: String(err.message || err).slice(0, 200) });
           }
-          return { ok: false, note: err.message, quota: null, account: await accounts.getPublic(aid) };
+          return { ok: false, ...(isMuseProxyError(err) ? { errorCode: err.code } : {}), note: err.message, quota: null, account: await accounts.getPublic(aid) };
         }
       });
     },
@@ -1497,12 +1769,18 @@ export function createMuseChat(storageRoot, {
       }
       lastQuotaAttemptAt.set(aid, Math.floor(now() / 1000));
       return accounts.withAccountLease(aid, async acc => {
+        const frozenRoute = acc.route;
+        const routeSig = routeSignature(frozenRoute);
+        const curGen = Number(acc.session_gen || 0);
         try {
+          if (!frozenRoute?.valid) {
+            throw new MuseProxyError(frozenRoute?.errorCode || 'proxy_missing', frozenRoute?.errorMessage, { proxyId: frozenRoute?.proxyId });
+          }
           let accountForBrowser = acc;
           let res = null;
           let fromBrowser = false;
           if (canHttp) {
-            const httpRes = await accounts.fetchQuotaHttp(aid);
+            const httpRes = await accounts.fetchQuotaHttp(aid, { route: frozenRoute });
             const hasHttpRotation = Boolean(
               httpRes?.rotatedOps?.length ||
               httpRes?.rotatedEntries?.length ||
@@ -1518,7 +1796,8 @@ export function createMuseChat(storageRoot, {
                     : { rotatedCookies: httpRes.rotatedCookies, rotatedExpiries: httpRes.rotatedExpiries })),
                 expectedCookieRev: accountForBrowser.cookie_rev ?? 0
               });
-              accountForBrowser = await accounts.getInternal(aid);
+              const refreshed = await accounts.getInternal(aid);
+              accountForBrowser = { ...refreshed, route: frozenRoute };
             }
             if (httpRes?.ok && httpRes.quota) {
               res = httpRes;
@@ -1527,15 +1806,18 @@ export function createMuseChat(storageRoot, {
           if (!res) {
             if (!canBrowser) throw httpError(502, 'HTTP 额度探测未返回有效结构，且未配置浏览器驱动。');
             fromBrowser = true;
-            res = await engine.checkQuota({ account: accountForBrowser });
+            res = await engine.checkQuota({ account: accountForBrowser, route: frozenRoute });
           }
           const q = res?.quota || null;
           const pctText = q && typeof q.weeklyUsedPct === 'number'
             ? (q.unlimited ? '无限额度' : `周额度已用 ${q.weeklyUsedPct}%${q.exhausted ? '（已耗尽）' : ''}`)
             : '额度检测完成';
+          clearProxyBackoff(aid);
+          if (frozenRoute.proxyId) accounts.clearProxyCooldown?.(frozenRoute.proxyId);
           await accounts.recordQuota(aid, q, {
             ok: true,
             note: q?.exhausted ? '官网额度已用尽' : '',
+            proxyCheck: { ok: true, category: 'ok', checkedAt: Math.floor(now() / 1000), routeSig, sessionGen: curGen },
             ...(fromBrowser ? {
               rotatedCookies: res?.rotatedCookies,
               rotatedExpiries: res?.rotatedExpiries,
@@ -1553,10 +1835,17 @@ export function createMuseChat(storageRoot, {
           lastQuotaAttemptAt.set(aid, Math.floor(now() / 1000));
           if (err instanceof MuseAuthError) {
             await accounts.recordOutcome(aid, { ok: false, note: err.message });
+          } else if (isMuseProxyError(err)) {
+            if (err.proxyId || frozenRoute?.proxyId) accounts.markProxyCooldown?.(err.proxyId || frozenRoute.proxyId);
+            recordProxyBackoff(aid, routeSig, Math.floor(now() / 1000));
+            await accounts.recordOutcome(aid, {
+              note: err.message,
+              proxyCheck: { ok: false, category: err.code, checkedAt: Math.floor(now() / 1000), routeSig, sessionGen: curGen }
+            });
           } else {
             await accounts.recordOutcome(aid, { note: String(err.message || err).slice(0, 200) });
           }
-          return { ok: false, note: err.message, quota: null, account: await accounts.getPublic(aid) };
+          return { ok: false, ...(isMuseProxyError(err) ? { errorCode: err.code } : {}), note: err.message, quota: null, account: await accounts.getPublic(aid) };
         }
       });
     },
@@ -1566,16 +1855,19 @@ export function createMuseChat(storageRoot, {
       const targets = list.accounts.filter(acc => acc.enabled !== false).map(acc => acc.id);
       const results = [];
       for (const id of targets) {
+        const acc = list.accounts.find(a => a.id === id);
         if (accounts.isBusy(id)) {
-          const acc = list.accounts.find(a => a.id === id);
           results.push({ id, label: acc?.label || id, ok: null, skipped: 'busy', note: '账号正在执行任务，已跳过' });
+          continue;
+        }
+        if (acc?.effectiveRoute && !acc.effectiveRoute.valid) {
+          results.push({ id, label: acc.label || id, ok: null, skipped: 'proxy_unavailable', note: acc.effectiveRoute.errorMessage });
           continue;
         }
         try {
           const res = await this.checkAccountQuota(id);
           results.push({ id, label: res.account?.label || id, ok: res.ok, quota: res.quota, note: res.note });
         } catch (err) {
-          const acc = list.accounts.find(a => a.id === id);
           results.push({ id, label: acc?.label || id, ok: false, note: err.message });
         }
       }
@@ -1599,6 +1891,15 @@ export function createMuseChat(storageRoot, {
             skipped++;
             continue;
           }
+          if (acc.effectiveRoute && !acc.effectiveRoute.valid) {
+            skipped++;
+            continue;
+          }
+          const sig = routeSignature(acc.effectiveRoute);
+          if (isProxyBackedOff(acc.id, sig, nowSec)) {
+            skipped++;
+            continue;
+          }
           if (acc.ok === false) {
             const lastChecked = Number(acc.checkedAt || 0);
             if (!lastChecked || (nowSec - lastChecked) < deadRetryIntervalSec) {
@@ -1616,9 +1917,16 @@ export function createMuseChat(storageRoot, {
           }
           try {
             const res = await accounts.keepaliveOne(acc.id);
-            if (res?.ok === false) failed++;
-            else ok++;
-          } catch {
+            if (res?.ok === false) {
+              failed++;
+            } else {
+              clearProxyBackoff(acc.id);
+              ok++;
+            }
+          } catch (err) {
+            if (isMuseProxyError(err)) {
+              recordProxyBackoff(acc.id, sig, nowSec);
+            }
             failed++;
           }
         }
@@ -1644,6 +1952,15 @@ export function createMuseChat(storageRoot, {
         const due = [];
         for (const acc of list.accounts) {
           if (acc.enabled === false || !acc.essentialOk || acc.ok === false || accounts.isBusy(acc.id)) {
+            continue;
+          }
+          if (acc.effectiveRoute && !acc.effectiveRoute.valid) {
+            skipped++;
+            continue;
+          }
+          const sig = routeSignature(acc.effectiveRoute);
+          if (isProxyBackedOff(acc.id, sig, nowSec)) {
+            skipped++;
             continue;
           }
           const lastTry = Number(lastQuotaAttemptAt.get(acc.id) || 0);

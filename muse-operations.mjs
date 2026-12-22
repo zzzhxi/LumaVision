@@ -11,6 +11,9 @@ const reasons = {
   auth: 'Muse 账号会话失效',
   quota: 'Muse 官网额度已用尽',
   gateway: 'Muse 工作区连接失败或超时',
+  proxy_auth: '代理线路认证失败',
+  proxy_connect: '代理线路连接失败',
+  proxy_unavailable: '代理线路缺失或已停用',
   storage: '生成结果保存失败',
   restart: '站点重启中断本轮对话',
   generation: 'Muse 对话未完成'
