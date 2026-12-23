@@ -13,6 +13,7 @@ export const PROXY_ERROR_CODES = new Set([
   'proxy_connect_failed',
   'proxy_missing',
   'proxy_disabled',
+  'proxy_settings_invalid',
   'proxy_egress_error'
 ]);
 
@@ -20,13 +21,13 @@ export const PROXY_PUBLIC_MESSAGE = 'Muse 服务线路暂时不可用，请稍�
 
 const PROXY_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const RESERVED_PROXY_IDS = new Set(['direct', 'inherit']);
-const SETTINGS_ALLOWED_KEYS = new Set(['defaultMode', 'defaultProxyId', 'expectedRevision']);
+const SETTINGS_ALLOWED_KEYS = new Set(['defaultMode', 'defaultProxyId', 'expectedRevision', 'reset']);
 const DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024;
 const PROBE_MAX_BODY_BYTES = 16 * 1024;
 
 export class MuseProxyError extends HttpError {
   constructor(code, message, { proxyId = null, status } = {}) {
-    const resolvedStatus = status ?? (['proxy_missing', 'proxy_disabled'].includes(code) ? 503 : 502);
+    const resolvedStatus = status ?? (['proxy_missing', 'proxy_disabled', 'proxy_settings_invalid'].includes(code) ? 503 : 502);
     super(resolvedStatus, message || PROXY_PUBLIC_MESSAGE);
     this.name = 'MuseProxyError';
     this.code = code;
@@ -169,7 +170,7 @@ export function resolveDirectRoute(bindingMode = 'direct') {
   });
 }
 
-export function resolveAccountRoute(binding, catalogue, settings) {
+export function resolveAccountRoute(binding, catalogue, settings, settingsError = null) {
   const rawMode = binding?.proxy_mode;
   const bindingMode = rawMode === 'direct' || rawMode === 'proxy' || rawMode === 'inherit' ? rawMode : 'inherit';
 
@@ -177,6 +178,21 @@ export function resolveAccountRoute(binding, catalogue, settings) {
 
   let targetId = null;
   if (bindingMode === 'inherit') {
+    if (settingsError) {
+      return Object.freeze({
+        mode: 'proxy',
+        bindingMode,
+        proxyId: null,
+        proxyName: '默认线路配置异常',
+        proxyVersion: null,
+        host: null,
+        port: null,
+        server: null,
+        valid: false,
+        errorCode: settingsError.code || 'proxy_settings_invalid',
+        errorMessage: settingsError.message || '默认代理配置无法读取或格式异常，已阻止继承账号发起请求。'
+      });
+    }
     if (!settings || settings.defaultMode !== 'proxy') return resolveDirectRoute('inherit');
     targetId = settings.defaultProxyId || null;
   } else {
@@ -256,6 +272,7 @@ export function createMuseProxyStore(storageRoot, {
   const museDir = join(storageRoot, 'muse');
   const resolvedCataloguePath = cataloguePath || process.env.LUMA_MUSE_PROXIES_FILE || join(museDir, 'proxies.json');
   const settingsPath = join(museDir, 'proxy-settings.json');
+  const settingsMarkerPath = join(museDir, 'proxy-settings.configured');
   const validatedOverrideProbe = probeUrlOverride !== undefined
     ? validateProbeUrl(probeUrlOverride, { allowLoopbackProbe })
     : undefined;
@@ -267,6 +284,9 @@ export function createMuseProxyStore(storageRoot, {
     revision: 0,
     updatedAt: null
   };
+  let settingsError = null;
+  let settingsEverConfigured = false;
+  let markerRevision = 0;
   let catalogueMtimeKey = '';
   let catalogue = {
     proxies: [],
@@ -284,19 +304,134 @@ export function createMuseProxyStore(storageRoot, {
     return result;
   }
 
-  async function saveSettingsFile(next) {
-    await mkdir(museDir, { recursive: true, mode: 0o700 });
-    const temp = `${settingsPath}.${randomUUID()}.tmp`;
+  async function readConfiguredMarker() {
+    try {
+      const raw = await readFile(settingsMarkerPath, 'utf8');
+      settingsEverConfigured = true;
+      try {
+        const marker = JSON.parse(raw);
+        if (marker?.version === 1 && Number.isSafeInteger(marker.lastRevision) && marker.lastRevision >= 0) {
+          markerRevision = Math.max(markerRevision, marker.lastRevision);
+          return marker;
+        }
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+      }
+      return {}; // 旧版纯文本标记只能证明配置存在过。
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      settingsEverConfigured = true;
+      throw error;
+    }
+  }
+
+  async function writeAtomic(file, next) {
+    const temp = `${file}.${randomUUID()}.tmp`;
     try {
       await writeFile(temp, JSON.stringify(next, null, 2), { flag: 'wx', mode: 0o600, flush: true });
-      await renameWithRetry(temp, settingsPath);
+      await renameWithRetry(temp, file);
     } catch (error) {
       await unlink(temp).catch(cleanupError => {
         if (cleanupError.code !== 'ENOENT') throw cleanupError;
       });
       throw error;
     }
+  }
+
+  function routeKey(config) {
+    return JSON.stringify([config.defaultMode, config.defaultProxyId]);
+  }
+
+  async function writeMarker(revision, route) {
+    settingsEverConfigured = true;
+    await mkdir(museDir, { recursive: true, mode: 0o700 });
+    await writeAtomic(settingsMarkerPath, {
+      version: 1, configuredAt: Math.floor(now() / 1000), lastRevision: revision, route
+    });
+    markerRevision = revision;
+  }
+
+  function blockInherited(message) {
+    settings = { ...settings, revision: Math.max(settings.revision, markerRevision) };
+    settingsError = { code: 'proxy_settings_invalid', message: message + '，已阻止继承账号发起请求，请修复或重置配置。' };
+    return settings;
+  }
+
+  function nextRevision(unknownHistory = false) {
+    const floor = Math.max(settings.revision, markerRevision, unknownHistory ? Date.now() : 0);
+    if (!Number.isSafeInteger(floor + 1)) throw new HttpError(503, '默认代理配置版本超出范围。');
+    return floor + 1;
+  }
+
+  async function saveSettingsFile(next) {
+    // 标记先写，主文件失败也不会复用已分配的版本。
+    try {
+      await writeMarker(next.revision, routeKey(next));
+      await writeAtomic(settingsPath, next);
+    } catch {
+      blockInherited('默认代理配置或版本标记写入失败');
+      const error = new HttpError(503, settingsError.message);
+      error.code = settingsError.code;
+      error.settings = publicSettings();
+      throw error;
+    }
     settings = next;
+    settingsError = null;
+  }
+
+  async function loadSettings() {
+    let marker;
+    try {
+      marker = await readConfiguredMarker();
+    } catch {
+      return blockInherited('默认代理配置版本标记无法读取');
+    }
+    let parsed;
+    try {
+      const raw = await readFile(settingsPath, 'utf8');
+      settingsEverConfigured = true;
+      parsed = JSON.parse(raw);
+      if (parsed?.version !== 1 || !['direct', 'proxy'].includes(parsed.defaultMode) ||
+          (parsed.defaultMode === 'proxy' && (typeof parsed.defaultProxyId !== 'string' || !parsed.defaultProxyId.trim()))) {
+        throw new Error('invalid_settings');
+      }
+    } catch (error) {
+      if (error.code === 'ENOENT' && !settingsEverConfigured) return settings;
+      if (!marker || marker.lastRevision === undefined) {
+        try {
+          await writeMarker(Math.max(settings.revision, markerRevision), settings.revision ? routeKey(settings) : null);
+        } catch {
+          return blockInherited('默认代理配置版本标记无法写入');
+        }
+      }
+      return blockInherited(error.code === 'ENOENT' ? '默认代理配置文件已丢失' : '默认代理配置无法读取或已损坏');
+    }
+
+    const next = {
+      version: 1,
+      defaultMode: parsed.defaultMode,
+      defaultProxyId: parsed.defaultMode === 'proxy' ? parsed.defaultProxyId.trim().toLowerCase() : null,
+      revision: Number.isSafeInteger(parsed.revision) && parsed.revision > 0 ? parsed.revision : 0,
+      updatedAt: Number.isSafeInteger(parsed.updatedAt) && parsed.updatedAt > 0 ? parsed.updatedAt : null
+    };
+    const route = routeKey(next);
+    const known = Math.max(markerRevision, settings.revision);
+    const changedRoute = (marker?.lastRevision === next.revision && marker.route !== route) ||
+      (settings.revision === next.revision && !settingsError && routeKey(settings) !== route);
+    try {
+      if (!known || !next.revision || next.revision < known || changedRoute) {
+        markerRevision = Math.max(known, next.revision);
+        next.revision = nextRevision(!known);
+        await saveSettingsFile(next);
+      } else if (marker?.lastRevision !== next.revision || marker?.route !== route) {
+        await writeMarker(next.revision, route);
+      }
+    } catch {
+      return blockInherited('默认代理配置或版本标记无法持久化');
+    }
+    settings = next;
+    settingsError = null;
+    return settings;
   }
 
   async function loadCatalogue() {
@@ -370,45 +505,24 @@ export function createMuseProxyStore(storageRoot, {
       defaultMode: settings.defaultMode,
       defaultProxyId: settings.defaultProxyId,
       revision: settings.revision,
-      updatedAt: settings.updatedAt
+      updatedAt: settings.updatedAt,
+      ...(settingsError ? { error: { ...settingsError } } : {})
     };
   }
 
   const ready = (async () => {
     await mkdir(museDir, { recursive: true, mode: 0o700 });
-    try {
-      const raw = await readFile(settingsPath, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && parsed.version === 1) {
-        const defaultMode = parsed.defaultMode === 'proxy' ? 'proxy' : 'direct';
-        const defaultProxyId = defaultMode === 'proxy' && typeof parsed.defaultProxyId === 'string' && parsed.defaultProxyId.trim()
-          ? parsed.defaultProxyId.trim().toLowerCase()
-          : null;
-        const revision = Number.isSafeInteger(Number(parsed.revision)) && Number(parsed.revision) >= 0
-          ? Number(parsed.revision) : 0;
-        const updatedAt = Number.isSafeInteger(Number(parsed.updatedAt)) && Number(parsed.updatedAt) > 0
-          ? Number(parsed.updatedAt) : null;
-        settings = {
-          version: 1,
-          defaultMode,
-          defaultProxyId,
-          revision,
-          updatedAt
-        };
-      }
-    } catch (error) {
-      if (error.code !== 'ENOENT') {
-        console.warn('Muse 默认线路配置无法读取，暂时沿用原网络：', error.code || error.name);
-      }
-    }
+    await loadSettings();
     await loadCatalogue();
   })();
 
   return {
     ready,
     async refresh() {
-      await ready;
-      return loadCatalogue();
+      return serial(async () => {
+        await loadSettings();
+        return loadCatalogue();
+      });
     },
     getCatalogue() {
       return catalogue;
@@ -423,12 +537,14 @@ export function createMuseProxyStore(storageRoot, {
       return publicSettings();
     },
     resolveRouteSync(binding) {
-      return resolveAccountRoute(binding, catalogue, settings);
+      return resolveAccountRoute(binding, catalogue, settings, settingsError);
     },
     async resolveAccountRoute(binding) {
-      await ready;
-      const cat = await loadCatalogue();
-      return resolveAccountRoute(binding, cat, settings);
+      return serial(async () => {
+        await loadSettings();
+        const cat = await loadCatalogue();
+        return resolveAccountRoute(binding, cat, settings, settingsError);
+      });
     },
     async saveSettings(input) {
       if (!input || typeof input !== 'object' || Array.isArray(input)) {
@@ -445,8 +561,19 @@ export function createMuseProxyStore(storageRoot, {
       if (input.defaultMode !== 'direct' && input.defaultMode !== 'proxy') {
         throw new HttpError(400, '默认线路模式必须是 direct 或 proxy。');
       }
+      if (input.reset !== undefined && typeof input.reset !== 'boolean') {
+        throw new HttpError(400, '重置标记格式不正确。');
+      }
       return serial(async () => {
-        if (input.expectedRevision !== settings.revision) {
+        await loadSettings();
+        if (settingsError && input.reset !== true) {
+          const err = new HttpError(503, settingsError.message);
+          err.code = settingsError.code;
+          err.settings = publicSettings();
+          throw err;
+        }
+        // 配置在重置确认期间已被修复时，也要让管理员重新核对线路。
+        if (input.expectedRevision !== settings.revision || (input.reset === true && !settingsError)) {
           const err = new HttpError(409, '默认线路配置已被其他操作修改，请刷新后重试。');
           err.code = 'revision_conflict';
           err.settings = publicSettings();
@@ -469,7 +596,7 @@ export function createMuseProxyStore(storageRoot, {
           version: 1,
           defaultMode: input.defaultMode,
           defaultProxyId: nextProxyId,
-          revision: settings.revision + 1,
+          revision: nextRevision(settingsError && !settings.revision),
           updatedAt: Math.floor(now() / 1000)
         };
         await saveSettingsFile(next);

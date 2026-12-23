@@ -3368,6 +3368,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           </label>
           <div class="mc-proxy-default-actions">
             <button type="button" class="button dark" data-mc-save-default-proxy>保存默认线路</button>
+            <button type="button" class="button danger" data-mc-reset-default-proxy hidden>重置默认线路配置</button>
             <button type="button" class="button soft" data-mc-probe-default-proxy>测试默认出口</button>
             <button type="button" class="button soft" data-mc-reload-default-proxy hidden>加载最新配置</button>
           </div>
@@ -3433,7 +3434,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           : check.category === 'proxy_connect_failed' ? '连接失败'
             : check.category === 'proxy_missing' ? '线路缺失'
               : check.category === 'proxy_disabled' ? '线路停用'
-                : '异常'
+                : check.category === 'proxy_settings_invalid' ? '配置异常'
+                  : '异常'
       );
       const timeText = check.checkedAt ? ` (${formatTime(check.checkedAt * 1000)})` : '';
       return `${base}${check.stale ? '·已过期' : ''}${timeText}`;
@@ -3475,6 +3477,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       const verEl = q('[data-mc-default-proxy-ver]');
       const hintEl = q('[data-mc-default-proxy-hint]');
       const probeBtn = q('[data-mc-probe-default-proxy]');
+      const resetBtn = q('[data-mc-reset-default-proxy]');
       if (!select) return;
       const prevVal = select.value;
       const currentSavedVal = proxySettings.defaultMode === 'proxy' ? (proxySettings.defaultProxyId || '') : '';
@@ -3498,12 +3501,17 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       }
       if (verEl) verEl.textContent = `版本 v${proxySettings.revision ?? 0}`;
       if (hintEl) {
-        const missingNote = proxySettings.defaultMode === 'proxy' && !proxyCatalogue.some(p => p.id === proxySettings.defaultProxyId && p.enabled)
+        const errorNote = proxySettings.error?.message ? ` ${proxySettings.error.message}` : '';
+        const missingNote = !errorNote && proxySettings.defaultMode === 'proxy' && !proxyCatalogue.some(p => p.id === proxySettings.defaultProxyId && p.enabled)
           ? ' 当前保存的默认线路已缺失或停用，跟随默认的账号将被阻断。'
           : '';
-        hintEl.textContent = `仅影响选择「跟随默认」的 Muse 账号，不影响全站网络或通用生图/视频。${probeConfigured ? '' : ' 服务端暂未配置 probeUrl，无法运行出口探测。'}${missingNote}`;
+        hintEl.textContent = `仅影响选择「跟随默认」的 Muse 账号，不影响全站网络或通用生图/视频。${probeConfigured ? '' : ' 服务端暂未配置 probeUrl，无法运行出口探测。'}${errorNote}${missingNote}`;
       }
       if (probeBtn) probeBtn.disabled = defaultProxyBusy || !probeConfigured;
+      if (resetBtn) {
+        resetBtn.hidden = !proxySettings.error;
+        resetBtn.disabled = defaultProxyBusy;
+      }
     }
 
     function formatIntervalLabel(sec, fallback) {
@@ -3619,7 +3627,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
             : `${routeInfo.proxyName}`;
         const routeBadge = routeInfo.valid
           ? ''
-          : ` <span class="status-chip rejected">${esc(routeInfo.errorCode === 'proxy_disabled' ? '线路停用' : '线路缺失')}</span>`;
+          : ` <span class="status-chip rejected">${esc(routeInfo.errorCode === 'proxy_disabled' ? '线路停用' : routeInfo.errorCode === 'proxy_settings_invalid' ? '配置异常' : '线路缺失')}</span>`;
         const videoState = acc.videoStatus?.state || 'unverified';
         const videoLabel = VIDEO_STATE_LABELS[videoState] || '未验证';
         const videoChipClass = videoState === 'delivered'
@@ -3678,41 +3686,64 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       defaultProxyBusy = busy;
       const sel = q('[data-mc-default-proxy]');
       const saveBtn = q('[data-mc-save-default-proxy]');
+      const resetBtn = q('[data-mc-reset-default-proxy]');
       const probeBtn = q('[data-mc-probe-default-proxy]');
       if (sel) sel.disabled = busy;
       if (saveBtn) saveBtn.disabled = busy;
+      if (resetBtn) resetBtn.disabled = busy;
       if (probeBtn) probeBtn.disabled = busy || !probeConfigured;
     };
 
-    q('[data-mc-save-default-proxy]')?.addEventListener('click', async () => {
+    const submitDefaultProxy = async ({ reset = false } = {}) => {
       const sel = q('[data-mc-default-proxy]');
       const reloadBtn = q('[data-mc-reload-default-proxy]');
       if (!sel || defaultProxyBusy) return;
       const chosenId = sel.value;
+      const expectedRevision = proxySettings.revision ?? 0;
+      if (reset) {
+        const chosenLabel = sel.selectedOptions?.[0]?.textContent?.trim() || '原网络（直连）';
+        const ok = await confirmAction({
+          title: '确认重置 Muse 默认线路配置？',
+          description: `当前默认代理配置文件异常或缺失。确认后将以所选出口「${chosenLabel}」重建配置文件，并恢复「跟随默认」账号的线路解析。`,
+          label: '确认重置并保存'
+        });
+        if (!ok || !alive()) return;
+      }
       const body = chosenId
-        ? { defaultMode: 'proxy', defaultProxyId: chosenId, expectedRevision: proxySettings.revision ?? 0 }
-        : { defaultMode: 'direct', defaultProxyId: null, expectedRevision: proxySettings.revision ?? 0 };
+        ? { defaultMode: 'proxy', defaultProxyId: chosenId, expectedRevision, ...(reset ? { reset: true } : {}) }
+        : { defaultMode: 'direct', defaultProxyId: null, expectedRevision, ...(reset ? { reset: true } : {}) };
       setDefaultProxyBusy(true);
-      feedbackEl.textContent = '正在保存 Muse 默认线路…';
+      feedbackEl.textContent = reset ? '正在重置并保存 Muse 默认线路…' : '正在保存 Muse 默认线路…';
       try {
         const res = await apiJson('api/admin/muse-chat/proxy-settings', { method: 'PUT', body });
         if (!alive()) return;
         proxySettings = res.settings;
         if (reloadBtn) reloadBtn.hidden = true;
-        feedbackEl.textContent = `已保存 Muse 默认线路（版本 v${proxySettings.revision}）。`;
+        renderDefaultProxyControl();
+        feedbackEl.textContent = reset
+          ? `已重置并保存 Muse 默认线路（版本 v${proxySettings.revision}）。`
+          : `已保存 Muse 默认线路（版本 v${proxySettings.revision}）。`;
         await loadAccounts();
       } catch (err) {
         if (!alive()) return;
         if (err.status === 409 && err.code === 'revision_conflict') {
           if (reloadBtn) reloadBtn.hidden = false;
           feedbackEl.textContent = err.message || '默认线路已被其他操作修改，已保留当前选择，请点击「加载最新配置」。';
+        } else if (err.status === 503 && err.code === 'proxy_settings_invalid') {
+          if (err.data?.settings) proxySettings = err.data.settings;
+          else proxySettings = { ...proxySettings, error: { code: 'proxy_settings_invalid', message: err.message } };
+          renderDefaultProxyControl({ preserveSelection: true });
+          feedbackEl.textContent = err.message || '默认代理配置异常，请恢复配置文件或点击「重置默认线路配置」。';
         } else {
           feedbackEl.textContent = err.message || '保存默认线路失败。';
         }
       } finally {
         if (alive()) setDefaultProxyBusy(false);
       }
-    });
+    };
+
+    q('[data-mc-save-default-proxy]')?.addEventListener('click', () => submitDefaultProxy({ reset: false }));
+    q('[data-mc-reset-default-proxy]')?.addEventListener('click', () => submitDefaultProxy({ reset: true }));
 
     q('[data-mc-reload-default-proxy]')?.addEventListener('click', async () => {
       const reloadBtn = q('[data-mc-reload-default-proxy]');

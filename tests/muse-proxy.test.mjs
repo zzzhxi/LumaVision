@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { createApp } from '../server.mjs';
@@ -933,4 +934,267 @@ test('parseEgressProbeBody supports Cloudflare cdn-cgi/trace IPv4/IPv6 and rejec
   const html = parseEgressProbeBody('<!doctype html><html><title>error=1</title><body>ip=not-an-ip</body></html>');
   assert.equal(html.ok, false);
   assert.equal(html.errorCode, 'proxy_egress_error');
+});
+
+test('corrupted proxy-settings.json blocks inherit accounts without falling back to direct (P1-04)', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'muse-proxy-corrupt-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const museDir = join(root, 'muse');
+  await mkdir(museDir, { recursive: true });
+  await writeFile(join(museDir, 'proxies.json'), JSON.stringify({
+    version: 1,
+    proxies: [{ id: 'px-a', name: 'A 线路', enabled: true, host: '127.0.0.1', port: 10809, version: '1' }]
+  }));
+
+  const store1 = createMuseProxyStore(root);
+  await store1.ready;
+  await store1.saveSettings({ defaultMode: 'proxy', defaultProxyId: 'px-a', expectedRevision: 0 });
+  const before = await store1.resolveAccountRoute({ proxy_mode: 'inherit' });
+  assert.equal(before.valid, true);
+  assert.equal(before.mode, 'proxy');
+  assert.equal(before.proxyId, 'px-a');
+
+  // Corrupt existing settings file and restart.
+  await writeFile(join(museDir, 'proxy-settings.json'), '{broken-json');
+  const store2 = createMuseProxyStore(root);
+  await store2.ready;
+  const inheritBroken = await store2.resolveAccountRoute({ proxy_mode: 'inherit' });
+  assert.equal(inheritBroken.valid, false);
+  assert.equal(inheritBroken.errorCode, 'proxy_settings_invalid');
+  assert.equal(store2.resolveRouteSync({ proxy_mode: 'inherit' }).valid, false);
+  assert.ok(store2.getSettings().error?.code === 'proxy_settings_invalid');
+
+  // Explicit direct and explicit proxy bindings keep working.
+  assert.equal((await store2.resolveAccountRoute({ proxy_mode: 'direct' })).mode, 'direct');
+  assert.equal((await store2.resolveAccountRoute({ proxy_mode: 'direct' })).valid, true);
+  assert.equal((await store2.resolveAccountRoute({ proxy_mode: 'proxy', proxy_id: 'px-a' })).valid, true);
+
+  // Saving over corrupted file is blocked with 503.
+  await assert.rejects(
+    store2.saveSettings({ defaultMode: 'direct', defaultProxyId: null, expectedRevision: 0 }),
+    err => err.status === 503 && err.code === 'proxy_settings_invalid'
+  );
+
+  // Repairing file and refreshing restores proxy route cleanly.
+  await writeFile(join(museDir, 'proxy-settings.json'), JSON.stringify({
+    version: 1,
+    defaultMode: 'proxy',
+    defaultProxyId: 'px-a',
+    revision: 1,
+    updatedAt: Math.floor(Date.now() / 1000)
+  }));
+  await store2.refresh();
+  const recovered = await store2.resolveAccountRoute({ proxy_mode: 'inherit' });
+  assert.equal(recovered.valid, true);
+  assert.equal(recovered.mode, 'proxy');
+  assert.equal(recovered.proxyId, 'px-a');
+  assert.equal(store2.getSettings().error, undefined);
+});
+
+test('first-startup corrupted proxy-settings.json stays blocked after file removal and supports explicit UI reset (P1-04)', async t => {
+  const root = await tempRoot(t, 'muse-proxy-first-corrupt-');
+  const museDir = join(root, 'muse');
+  await mkdir(museDir, { recursive: true });
+  await writeFile(join(museDir, 'proxies.json'), JSON.stringify({
+    version: 1,
+    proxies: [{ id: 'px-a', name: 'A 线路', enabled: true, host: '127.0.0.1', port: 10809, version: '1' }]
+  }));
+  // Write corrupted proxy-settings.json BEFORE any marker exists (first startup).
+  const settingsFile = join(museDir, 'proxy-settings.json');
+  await writeFile(settingsFile, '{corrupt-on-first-boot');
+
+  const store1 = createMuseProxyStore(root);
+  await store1.ready;
+  assert.equal((await store1.resolveAccountRoute({ proxy_mode: 'inherit' })).errorCode, 'proxy_settings_invalid');
+
+  // Remove the corrupted file: runtime check AND fresh restart must BOTH remain blocked (no direct fallback!).
+  await rm(settingsFile, { force: true });
+  const afterRemoveRuntime = await store1.resolveAccountRoute({ proxy_mode: 'inherit' });
+  assert.equal(afterRemoveRuntime.valid, false);
+  assert.equal(afterRemoveRuntime.errorCode, 'proxy_settings_invalid');
+
+  const store2 = createMuseProxyStore(root);
+  await store2.ready;
+  const afterRemoveRestart = await store2.resolveAccountRoute({ proxy_mode: 'inherit' });
+  assert.equal(afterRemoveRestart.valid, false);
+  assert.equal(afterRemoveRestart.errorCode, 'proxy_settings_invalid');
+
+  // Saving without reset: true returns 503.
+  await assert.rejects(
+    store2.saveSettings({ defaultMode: 'direct', defaultProxyId: null, expectedRevision: 0 }),
+    err => err.status === 503 && err.code === 'proxy_settings_invalid'
+  );
+
+  // Explicit reset: true restores valid settings cleanly.
+  const resetRes = await store2.saveSettings({ defaultMode: 'direct', defaultProxyId: null, expectedRevision: 0, reset: true });
+  assert.equal(resetRes.error, undefined);
+  assert.equal(resetRes.defaultMode, 'direct');
+  assert.equal((await store2.resolveAccountRoute({ proxy_mode: 'inherit' })).valid, true);
+});
+
+for (const width of [1280, 375]) {
+  test(`admin accounts modal exposes explicit confirmed reset action when proxy-settings.json is broken (P1-04) at ${width}px`, { skip: skipBrowser }, async t => {
+    const root = await tempRoot(t, 'muse-proxy-reset-ui-');
+    const museDir = join(root, 'muse');
+    await mkdir(museDir, { recursive: true });
+    const proxiesFile = await writeCatalogue(root, [
+      { id: 'px-a', name: '东京节点', enabled: true, host: '127.0.0.1', port: 19101, version: '1' }
+    ]);
+    await writeFile(join(museDir, 'proxy-settings.json'), '{broken-ui-settings');
+
+    const app = await createApp({
+      storageRoot: root,
+      museChatDriver: {},
+      museProxyOptions: { cataloguePath: proxiesFile }
+    });
+    app.server.listen(0, '127.0.0.1');
+    await once(app.server, 'listening');
+    t.after(() => new Promise(done => {
+      app.server.closeAllConnections?.();
+      app.server.close(done);
+    }));
+    const admin = await app.auth.upsertByEmail('admin@reset-ui.test', { nickname: 'Admin' });
+    const cookie = 'luma_session=' + (await app.auth.createSession(admin.id)).token;
+    const base = `http://127.0.0.1:${app.server.address().port}`;
+
+    await withBrowser(root, base, cookie, async (page, until) => {
+      await page.send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: width < 600 });
+      await page.send('Page.navigate', { url: `${base}/#admin/muse` });
+      await until(() => page.js("Boolean(document.querySelector('[data-action=\"admin-muse-chat-accounts\"]'))"), 'admin button visible');
+      await page.js("document.querySelector('[data-action=\"admin-muse-chat-accounts\"]').click()");
+      await until(() => page.js("Boolean(document.querySelector('[data-mc-reset-default-proxy]'))"), 'reset button present');
+      await until(() => page.js("!document.querySelector('[data-mc-reset-default-proxy]').hidden"), 'reset button visible when config broken');
+
+      // Normal save gets 503 and keeps reset button visible.
+      await page.js("document.querySelector('[data-mc-save-default-proxy]').click()");
+      await until(() => page.js("(document.querySelector('[data-mc-pool-feedback]')?.textContent || '').includes('默认代理配置')"), '503 feedback shown');
+      assert.equal(await page.js("document.querySelector('[data-mc-reset-default-proxy]').hidden"), false);
+
+      // Click explicit reset -> confirmation dialog -> confirm -> settings recovered and reset button hidden.
+      await page.js("document.querySelector('[data-mc-reset-default-proxy]').click()");
+      await until(() => page.js("Boolean(document.querySelector('#confirm[open] button[type=\"submit\"]'))"), 'confirm dialog open');
+      await page.js("document.querySelector('#confirm button[type=\"submit\"]').click()");
+      await until(() => page.js("document.querySelector('[data-mc-reset-default-proxy]').hidden === true"), 'reset button hidden after recovery');
+      const state = await app.museChat.getProxyState();
+      assert.equal(state.settings.error, undefined);
+      assert.equal(state.settings.defaultMode, 'direct');
+    });
+  });
+}
+
+test('missing proxy-settings.json after restart preserves monotonic revision on reset and rejects stale pre-loss edits (N-08)', async t => {
+  const root = await tempRoot(t, 'muse-proxy-n08-rev-');
+  const museDir = join(root, 'muse');
+  await mkdir(museDir, { recursive: true });
+  await writeFile(join(museDir, 'proxies.json'), JSON.stringify({
+    version: 1,
+    proxies: [{ id: 'px-a', name: 'A 线路', enabled: true, host: '127.0.0.1', port: 10809, version: '1' }]
+  }));
+
+  // 1. Initial save sets proxy px-a at revision 1.
+  const store1 = createMuseProxyStore(root);
+  await store1.ready;
+  const saved1 = await store1.saveSettings({ defaultMode: 'proxy', defaultProxyId: 'px-a', expectedRevision: 0 });
+  assert.equal(saved1.revision, 1);
+  const staleTabRevision = saved1.revision; // Stale admin tab holds expectedRevision = 1
+
+  // 2. Delete proxy-settings.json and restart.
+  await rm(join(museDir, 'proxy-settings.json'), { force: true });
+  const store2 = createMuseProxyStore(root);
+  await store2.ready;
+  assert.equal((await store2.resolveAccountRoute({ proxy_mode: 'inherit' })).errorCode, 'proxy_settings_invalid');
+  const brokenSettings = store2.getSettings();
+  assert.equal(brokenSettings.revision, 1, 'revision must NOT drop back to 0 across config loss and restart');
+
+  // 3. Admin B explicitly resets to proxy px-a -> revision advances to 2 (never reuses 1!).
+  const resetSaved = await store2.saveSettings({
+    defaultMode: 'proxy',
+    defaultProxyId: 'px-a',
+    expectedRevision: brokenSettings.revision,
+    reset: true
+  });
+  assert.equal(resetSaved.revision, 2);
+  assert.equal(resetSaved.defaultMode, 'proxy');
+  assert.equal(resetSaved.defaultProxyId, 'px-a');
+
+  // 4. Stale Admin A tab (from before deletion/restart) submits expectedRevision: 1 to switch to direct -> MUST reject with 409!
+  await assert.rejects(
+    store2.saveSettings({ defaultMode: 'direct', defaultProxyId: null, expectedRevision: staleTabRevision }),
+    err => err.status === 409 && err.code === 'revision_conflict'
+  );
+  const afterRejected = store2.getSettings();
+  assert.equal(afterRejected.defaultMode, 'proxy');
+  assert.equal(afterRejected.defaultProxyId, 'px-a');
+  assert.equal(afterRejected.revision, 2);
+});
+
+test('proxy revisions survive backup restoration, lost markers and legacy resets', async t => {
+  const root = await tempRoot(t, 'muse-proxy-restore-');
+  const file = join(root, 'muse', 'proxy-settings.json');
+  const marker = join(root, 'muse', 'proxy-settings.configured');
+  await writeCatalogue(root, [{ id: 'px-a', name: 'A', enabled: true, host: '127.0.0.1', port: 10809 }]);
+  const proxy = { defaultMode: 'proxy', defaultProxyId: 'px-a' };
+  const stale = (store, expectedRevision) => assert.rejects(
+    store.saveSettings({ defaultMode: 'direct', expectedRevision }), err => err.status === 409);
+  const first = createMuseProxyStore(root);
+  await first.saveSettings({ ...proxy, expectedRevision: 0 });
+  const backup = await readFile(file);
+  await first.saveSettings({ defaultMode: 'direct', expectedRevision: 1 });
+  await writeFile(file, backup);
+  const restored = createMuseProxyStore(root);
+  await restored.ready;
+  assert.equal(restored.getSettings().defaultMode, 'proxy');
+  const rev = restored.getSettings().revision;
+  assert.ok(rev > 2);
+  await stale(restored, 2);
+  await stale(restored, 1);
+  const good = await readFile(file);
+  await rm(file);
+  await restored.refresh();
+  assert.equal(restored.getSettings().error.code, 'proxy_settings_invalid');
+  await writeFile(file, good);
+  await assert.rejects(restored.saveSettings({ defaultMode: 'direct', expectedRevision: rev, reset: true }),
+    err => err.status === 409);
+  assert.equal(restored.getSettings().defaultMode, 'proxy');
+  await writeFile(file, JSON.stringify({ version: 1, defaultMode: 'direct', revision: rev }));
+  const changed = createMuseProxyStore(root);
+  await stale(changed, rev);
+  assert.ok(changed.getSettings().revision > rev);
+  await rm(marker);
+  await changed.refresh();
+  const repaired = JSON.parse(await readFile(marker, 'utf8'));
+  assert.equal(repaired.lastRevision, changed.getSettings().revision);
+  await rm(file);
+  const lost = createMuseProxyStore(root);
+  assert.equal((await lost.resolveAccountRoute({ proxy_mode: 'inherit' })).valid, false);
+  await writeFile(marker, 'configured');
+  const legacy = createMuseProxyStore(root);
+  await legacy.ready;
+  const reset = await legacy.saveSettings({ ...proxy, reset: true, expectedRevision: legacy.getSettings().revision });
+  assert.ok(reset.revision > repaired.lastRevision);
+  await stale(createMuseProxyStore(root), 1);
+  await stale(legacy, repaired.lastRevision);
+  const prior = await readFile(file);
+  await rm(marker);
+  await mkdir(marker);
+  await assert.rejects(legacy.saveSettings({ defaultMode: 'direct', expectedRevision: reset.revision, reset: true }),
+    err => err.status === 503);
+  assert.deepEqual(await readFile(file), prior);
+  assert.equal((await legacy.resolveAccountRoute({ proxy_mode: 'inherit' })).valid, false);
+  assert.equal((await legacy.resolveAccountRoute({ proxy_mode: 'direct' })).valid, true);
+});
+
+test('cold start from a proxy backup without a marker allocates a fresh persistent revision', async t => {
+  const root = await tempRoot(t, 'muse-proxy-standalone-');
+  const dir = join(root, 'muse');
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, 'proxy-settings.json'), JSON.stringify({ version: 1, defaultMode: 'direct', revision: 2 }));
+  const first = createMuseProxyStore(root);
+  await assert.rejects(first.saveSettings({ defaultMode: 'direct', expectedRevision: 2 }), err => err.status === 409);
+  const revision = first.getSettings().revision;
+  assert.ok(revision > 2);
+  const second = createMuseProxyStore(root);
+  await second.ready;
+  assert.equal(second.getSettings().revision, revision);
+  assert.equal(second.getSettings().error, undefined);
 });

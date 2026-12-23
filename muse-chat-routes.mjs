@@ -327,6 +327,10 @@ export async function serveMuseChat(req, res, {
           sendJson(res, 409, { error: err.message, code: 'revision_conflict', settings: err.settings });
           return;
         }
+        if (err?.code === 'proxy_settings_invalid') {
+          sendJson(res, 503, { error: err.message, code: 'proxy_settings_invalid', settings: err.settings });
+          return;
+        }
         throw err;
       }
       return;

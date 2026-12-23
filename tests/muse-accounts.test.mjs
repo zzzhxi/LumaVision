@@ -1817,3 +1817,60 @@ test('a 403 proxy response body failure preserves cookie rotation and records th
   assert.equal(after403.proxy_check?.ok, false);
   assert.equal(after403.proxy_check?.category, 'proxy_connect_failed');
 });
+
+test('missing configured proxy settings block inherited routes until restoration or explicit reset', async t => {
+  const { rm: rmFile, readFile: readFs, writeFile: writeFs, mkdir: mkDir } = await import('node:fs/promises');
+  const { createMuseProxyStore } = await import('../muse-proxy.mjs');
+  const nowMs = 1_896_100_000_000;
+
+  // P1-04: First start is direct, losing an already-configured file blocks inheriting accounts in-process & across restart.
+  const proxyRoot = await tempRoot(t, 'muse-p104-missing-');
+  await mkDir(join(proxyRoot, 'muse'), { recursive: true });
+  await writeFs(join(proxyRoot, 'muse', 'proxies.json'), JSON.stringify({
+    version: 1,
+    proxies: [{ id: 'us1', name: 'US 1', enabled: true, host: '127.0.0.1', port: 10808, version: '1' }]
+  }));
+  const ps1 = createMuseProxyStore(proxyRoot, { now: () => nowMs });
+  await ps1.ready;
+  assert.equal((await ps1.resolveAccountRoute({ proxy_mode: 'inherit' })).mode, 'direct');
+
+  await ps1.saveSettings({ defaultMode: 'proxy', defaultProxyId: 'us1', expectedRevision: 0 });
+  const settingsFile = join(proxyRoot, 'muse', 'proxy-settings.json');
+  const savedBackup = await readFs(settingsFile, 'utf8');
+  assert.equal((await ps1.resolveAccountRoute({ proxy_mode: 'inherit' })).mode, 'proxy');
+
+  // Remove settings file in-process -> must block inheriting accounts, NOT revert to direct.
+  await rmFile(settingsFile);
+  await ps1.refresh();
+  const inProcBlocked = await ps1.resolveAccountRoute({ proxy_mode: 'inherit' });
+  assert.equal(inProcBlocked.valid, false);
+  assert.equal(inProcBlocked.errorCode, 'proxy_settings_invalid');
+
+  // Restart with file still missing -> must STILL block.
+  const ps2 = createMuseProxyStore(proxyRoot, { now: () => nowMs });
+  await ps2.ready;
+  const restartBlocked = await ps2.resolveAccountRoute({ proxy_mode: 'inherit' });
+  assert.equal(restartBlocked.valid, false);
+  assert.equal(restartBlocked.errorCode, 'proxy_settings_invalid');
+
+  // Non-reset save must be rejected; file restore must recover.
+  await assert.rejects(
+    ps2.saveSettings({ defaultMode: 'direct', expectedRevision: 0 }),
+    err => err.code === 'proxy_settings_invalid'
+  );
+  await writeFs(settingsFile, savedBackup);
+  await ps2.refresh();
+  const recovered = await ps2.resolveAccountRoute({ proxy_mode: 'inherit' });
+  assert.equal(recovered.valid, true);
+  assert.equal(recovered.mode, 'proxy');
+  assert.equal(recovered.proxyId, 'us1');
+
+  // Remove again and perform explicit admin reset -> recovers with bumped revision.
+  await rmFile(settingsFile);
+  await ps2.refresh();
+  assert.equal((await ps2.resolveAccountRoute({ proxy_mode: 'inherit' })).valid, false);
+  const resetRes = await ps2.saveSettings({ defaultMode: 'direct', expectedRevision: 1, reset: true });
+  assert.equal(resetRes.defaultMode, 'direct');
+  assert.equal(resetRes.revision, 2);
+  assert.equal((await ps2.resolveAccountRoute({ proxy_mode: 'inherit' })).mode, 'direct');
+});

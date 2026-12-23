@@ -48,6 +48,7 @@ const DELETION_FAILURES = {
   proxy_connect_failed: '绑定的 Muse 账号代理连接失败，请检查代理服务状态。',
   proxy_missing: '绑定的 Muse 账号所用代理线路已缺失。',
   proxy_disabled: '绑定的 Muse 账号所用代理线路已停用。',
+  proxy_settings_invalid: '默认代理配置已损坏或无法读取，已阻止继承账号发起请求。',
   invalid_target: '保存的地址无法确认为 Muse 旁支会话。',
   thread_unavailable: '无法在 Muse 官网定位该会话。',
   delete_control_unavailable: 'Muse 官网未显示可识别的会话删除入口。',
@@ -64,7 +65,7 @@ function failureKindForError(err) {
   if (err instanceof MuseQuotaExhaustedError || err?.code === 'muse_quota_exhausted') return 'quota';
   if (err?.code === 'proxy_auth_failed') return 'proxy_auth';
   if (err?.code === 'proxy_connect_failed') return 'proxy_connect';
-  if (err?.code === 'proxy_missing' || err?.code === 'proxy_disabled' || err?.code === 'proxy_unavailable') {
+  if (err?.code === 'proxy_missing' || err?.code === 'proxy_disabled' || err?.code === 'proxy_settings_invalid' || err?.code === 'proxy_unavailable') {
     return 'proxy_unavailable';
   }
   if (err instanceof MuseGatewayError) return 'gateway';

@@ -89,6 +89,24 @@ npm start
 
 官网额度用尽后，账号会暂停接收新任务和绑定续聊。系统优先按可信的重置时间恢复派发，重复导入同一份旧记录不会延长冷却。用量已经恢复时，可在账号池点击「检测额度」获取新样本。
 
+### Muse 账号线路
+
+在账号池设置默认线路，或为单个账号选择「跟随默认」「原网络（直连）」或指定代理。默认线路只影响跟随它的 Muse 账号。通用图片和视频生成沿用各自的来源配置。
+
+服务端从私有存储目录的 `muse/proxies.json` 读取线路，也可用 `LUMA_MUSE_PROXIES_FILE` 指定文件。以下示例假设本机已有支持 HTTP CONNECT 的代理。将端口换成实际监听端口，更新线路时同步修改 `version`。
+
+```json
+{
+  "proxies": [
+    { "id": "local1", "name": "本机线路", "host": "127.0.0.1", "port": 8080, "enabled": true, "version": "1" }
+  ]
+}
+```
+
+如需比较 Node 和浏览器的出口，可在文件顶层配置可信的 HTTPS `probeUrl`。探测不携带账号 Cookie。代理缺失或停用会阻止使用该线路的请求。请将线路目录文件、`muse/proxy-settings.json`、`muse/proxy-settings.configured` 和账号池一并备份。
+
+默认配置损坏或已配置的文件丢失时，跟随默认的账号会暂停请求。优先恢复配套备份。确需重设时，选好线路，点「重置默认线路配置」并确认。若另一位管理员已更新配置，先记下当前选择，再点「加载最新配置」核对。重新导入账号更改了登录态或标签时，也要重新读取账号后再编辑。
+
 ## 文件
 
 - `index.html`：页面语义结构及基础元数据。
@@ -96,7 +114,7 @@ npm start
 - `auth-ui.js` / `auth.css`：独立的注册、邮箱密码登录、重置密码与欢迎弹窗模块。
 - `app.js`：浏览、筛选、弹窗、个人资料、用户主页、创作者申请与发布，以及五个页签的管理后台。
 - `studio.js`：创作台分类与本人生成作品的投稿筛选。
-- `muse-cdp.mjs`、`muse-accounts.mjs`、`muse-quota.mjs`、`muse-engine.mjs`、`muse-chat.mjs`、`muse-chat-routes.mjs`、`muse-chat-ui.js`、`muse-chat.css`：内置「Muse 对话」工作区、CDP 浏览器驱动、Muse 账号池与独立每日额度管理。
+- `muse-cdp.mjs`、`muse-accounts.mjs`、`muse-quota.mjs`、`muse-engine.mjs`、`muse-chat.mjs`、`muse-chat-routes.mjs`、`muse-chat-ui.js`、`muse-chat.css` 负责内置对话、浏览器驱动、账号池和每日额度。`muse-proxy.mjs` 负责账号线路与出口探测，`muse-operations.mjs` 记录运行和媒体交付。
 - `extension/`：本地浏览器扩展源码，支持复制当前 muse.ai 登录态的 Cookie 字符串或完整 JSON，供「Muse 账号池」导入。
 - `media.js`、`uploads.css`：多附件上传、预览及相册样式。
 - `data.js`：原创示例提示词。
@@ -299,7 +317,7 @@ node server.mjs
 
 `npm run check` 检查模块语法，`npm test` 运行 Node 回归测试。Windows 下若并发文件写入导致测试不稳定，可用 `node --test --test-concurrency=1` 串行运行。管理后台和注册白名单的专项回归可用 `node --test --test-concurrency=1 tests/admin-users.test.mjs tests/account.test.mjs`。`tests/proxy-request.mjs` 模拟 Nginx 到 Node 的 HTTP 请求，以保留真实 Host 头；账号与邮件测试据此覆盖公网来源、Secure Cookie、名单管理员和演示验证码关闭行为，创作台测试覆盖卡片投稿来源。
 
-单独验证 Muse 可运行 `node --test --test-concurrency=1 tests/muse-accounts.test.mjs tests/muse-chat.test.mjs tests/muse-quota.test.mjs tests/muse-skills.test.mjs tests/muse-skill-descriptions.test.mjs`。浏览器用例依赖可用的 Chromium、Chrome 或 Edge。请检查测试输出中的跳过数。测试使用临时存储和模拟上游，不需要真实 Muse 登录态。
+单独验证 Muse 可运行 `node --test --test-concurrency=1 tests/muse-accounts.test.mjs tests/muse-chat.test.mjs tests/muse-proxy.test.mjs tests/muse-quota.test.mjs tests/muse-skills.test.mjs tests/muse-skill-descriptions.test.mjs`。浏览器用例依赖可用的 Chromium、Chrome 或 Edge。请检查测试输出中的跳过数。测试使用临时存储和模拟上游，不需要真实 Muse 登录态。
 
 单独验证通用生成额度可运行 `node --test --test-concurrency=1 tests/api-access.test.mjs tests/generation-access.test.mjs tests/generation-service.test.mjs tests/video-generation.test.mjs`。这些测试使用临时存储与模拟上游，覆盖跨版本共享、分类独立计数、旧任务恢复、并发编辑和额度面板交互。
 
