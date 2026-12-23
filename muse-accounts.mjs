@@ -1494,7 +1494,8 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
     try {
       const txt = await res.text();
       return typeof txt === 'string' ? txt.slice(0, limit) : '';
-    } catch {
+    } catch (err) {
+      if (isMuseProxyError(err)) throw err;
       return '';
     }
   }
@@ -1549,7 +1550,8 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
     }
 
     const rotated1 = parseSetCookieHeaders(res.headers, { nowSec, requestUrl: 'https://muse.ai/api/session' });
-    const hadRotation1 = rotated1.ops.length > 0;
+    let hasRotation = rotated1.ops.length > 0;
+    const hadRotation1 = hasRotation;
     curEntries = applyCookieOps(curEntries, rotated1.ops);
     const synced1 = deriveLegacyFromEntries(curEntries);
     curCookies = synced1.cookies;
@@ -1570,8 +1572,26 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
     }
 
     if (res.status !== 200) {
-      const bodySnippet = res.status === 403 ? await readBoundedText(res, 4096) : '';
-      if (res.status !== 403) await res.body?.cancel?.().catch(() => {});
+      let bodySnippet = '';
+      if (res.status === 403) {
+        try {
+          bodySnippet = await readBoundedText(res, 4096);
+        } catch (err) {
+          if (isMuseProxyError(err)) {
+            if (err.proxyId) proxyCooldownUntil.set(err.proxyId, nowSec + PROXY_COOLDOWN_SEC);
+            await updateFields(acc.id, {
+              ...(hadRotation1 ? { cookie_entries: curEntries, expected_cookie_rev: expectedRev } : {}),
+              note: err.message,
+              checked_at: nowSec,
+              proxy_check: { ok: false, category: err.code, checkedAt: nowSec, routeSig: sig, sessionGen: curGen }
+            });
+            throw err;
+          }
+          throw err;
+        }
+      } else {
+        await res.body?.cancel?.().catch(() => {});
+      }
       if (res.status === 403 && AUTH_INVALIDATION_RE.test(bodySnippet)) {
         const msg = '会话需重新验证 (/api/session HTTP 403 checkpointRequired)，请重新导入 Cookie。';
         await updateFields(acc.id, {
@@ -1597,10 +1617,20 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
     let sj;
     try {
       sj = await res.json();
-    } catch {
+    } catch (err) {
+      if (isMuseProxyError(err)) {
+        if (err.proxyId) proxyCooldownUntil.set(err.proxyId, nowSec + PROXY_COOLDOWN_SEC);
+        await updateFields(acc.id, {
+          ...(hasRotation ? { cookie_entries: curEntries, expected_cookie_rev: expectedRev } : {}),
+          note: err.message,
+          checked_at: nowSec,
+          proxy_check: { ok: false, category: err.code, checkedAt: nowSec, routeSig: sig, sessionGen: curGen }
+        });
+        throw err;
+      }
       const msg = '/api/session HTTP 200 返回非 JSON，未确认会话状态。';
       await updateFields(acc.id, {
-        ...(hadRotation1 ? { cookie_entries: curEntries, expected_cookie_rev: expectedRev } : {}),
+        ...(hasRotation ? { cookie_entries: curEntries, expected_cookie_rev: expectedRev } : {}),
         note: msg,
         checked_at: nowSec
       });
@@ -1632,6 +1662,7 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
           signal: AbortSignal.timeout(10_000)
         });
         const rotWake = parseSetCookieHeaders(wakeRes.headers, { nowSec, requestUrl: 'https://muse.ai/api/hatch/vm/wake' });
+        if (rotWake.ops.length > 0) hasRotation = true;
         curEntries = applyCookieOps(curEntries, rotWake.ops);
         const syncedWake = deriveLegacyFromEntries(curEntries);
         curCookies = syncedWake.cookies;
@@ -1645,12 +1676,16 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
             signal: AbortSignal.timeout(12_000)
           });
           const rotVerify = parseSetCookieHeaders(verifyRes.headers, { nowSec, requestUrl: 'https://muse.ai/api/session' });
+          if (rotVerify.ops.length > 0) hasRotation = true;
           curEntries = applyCookieOps(curEntries, rotVerify.ops);
           const syncedVerify = deriveLegacyFromEntries(curEntries);
           curCookies = syncedVerify.cookies;
           curExp = syncedVerify.expiries;
           if (verifyRes.status === 200) {
-            const vj = await verifyRes.json().catch(() => null);
+            const vj = await verifyRes.json().catch(err => {
+              if (isMuseProxyError(err)) throw err;
+              return null;
+            });
             if (vj?.status === 'assigned') {
               vmState = vj.vm_state || vmState;
               wakeOk = vmState === 'RUNNING';
@@ -1663,7 +1698,7 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
         if (isMuseProxyError(wakeErr)) {
           if (wakeErr.proxyId) proxyCooldownUntil.set(wakeErr.proxyId, nowSec + PROXY_COOLDOWN_SEC);
           await updateFields(acc.id, {
-            ...(hadRotation1 ? { cookie_entries: curEntries, expected_cookie_rev: expectedRev } : {}),
+            ...(hasRotation ? { cookie_entries: curEntries, expected_cookie_rev: expectedRev } : {}),
             note: wakeErr.message,
             checked_at: nowSec,
             proxy_check: { ok: false, category: wakeErr.code, checkedAt: nowSec, routeSig: sig, sessionGen: curGen }

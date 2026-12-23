@@ -1726,3 +1726,94 @@ test('cookie changes on import advance the account revision while identical impo
   );
   assert.equal((await accsRev.getInternal(rid)).cookies.cf_clearance, 'v2');
 });
+
+test('a failed proxy verification retains rotated cookies and propagates response body errors', async t => {
+  const mod = await import('../muse-accounts.mjs');
+  const { MuseProxyError } = await import('../muse-proxy.mjs');
+  const root = await tempRoot(t, 'muse-review-fixes-');
+  const nowMs = 1_896_000_000_000;
+
+  // P2-06: Wake returns rotated cookie, verify throws MuseProxyError -> rotation must still persist.
+  let wakeStage = 0;
+  const fakeProxyFetch = async url => {
+    const u = String(url);
+    if (u.endsWith('/api/session') && wakeStage === 0) {
+      wakeStage = 1;
+      return new Response(JSON.stringify({ status: 'assigned', vm_id: 'vm-1', vm_state: 'STOPPED' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    if (u.endsWith('/api/hatch/vm/wake')) {
+      wakeStage = 2;
+      const h = new Headers();
+      h.append('set-cookie', 'hatch_sess=rotated-after-wake; Path=/; HttpOnly; Secure; SameSite=Lax');
+      return new Response('{}', { status: 200, headers: h });
+    }
+    if (u.endsWith('/api/session') && wakeStage === 2) {
+      throw new MuseProxyError('proxy_connect_failed', 'verify connection dropped');
+    }
+    return new Response('', { status: 404 });
+  };
+  const accs1 = mod.createMuseAccounts(root, { fetchImpl: fakeProxyFetch, now: () => nowMs });
+  await accs1.ready;
+  const imp1 = await accs1.importAccounts({
+    mode: 'muse2api_json',
+    accounts: [{ label: 'WakeAcct', cookies: { hatch_sess: 'initial-wake-sess' } }]
+  });
+  const aid = imp1.accounts[0].id;
+  await assert.rejects(accs1.renewSession(aid, { wakeVm: true, force: true }), err => err instanceof MuseProxyError);
+  const accs1Reload = mod.createMuseAccounts(root, { fetchImpl: async () => new Response('', { status: 404 }), now: () => nowMs });
+  await accs1Reload.ready;
+  const reloaded = await accs1Reload.getInternal(aid);
+  assert.equal(reloaded.cookies.hatch_sess, 'rotated-after-wake');
+
+  // P2-07: MuseProxyError thrown when reading HTTP 200 body propagates instead of fallback: true.
+  const bodyErrorFetch = async () => {
+    const res = new Response('partial', { status: 200, headers: { 'content-type': 'text/x-component' } });
+    Object.defineProperty(res, 'text', {
+      value: async () => { throw new MuseProxyError('proxy_connect_failed', 'stream interrupted'); }
+    });
+    return res;
+  };
+  const accs2 = mod.createMuseAccounts(await tempRoot(t, 'muse-p207-'), { fetchImpl: bodyErrorFetch, now: () => nowMs });
+  await accs2.ready;
+  const imp2 = await accs2.importAccounts({
+    mode: 'muse2api_json',
+    accounts: [{ label: 'BodyErrAcct', cookies: { hatch_sess: 'body-err-sess' } }]
+  });
+  await assert.rejects(accs2.fetchQuotaHttp(imp2.accounts[0].id), err => err instanceof MuseProxyError && err.code === 'proxy_connect_failed');
+});
+
+test('a 403 proxy response body failure preserves cookie rotation and records the failed route', async t => {
+  const mod = await import('../muse-accounts.mjs');
+  const { MuseProxyError } = await import('../muse-proxy.mjs');
+  const nowMs = 1_896_100_000_000;
+
+  // N-03: HTTP 403 body read throwing MuseProxyError preserves header rotation and records proxy failure.
+  const n03Root = await tempRoot(t, 'muse-n03-403-');
+  const fetch403Drop = async () => {
+    const h = new Headers();
+    h.append('set-cookie', 'hatch_sess=rotated-on-403; Path=/; HttpOnly; Secure; SameSite=Lax');
+    const res = new Response('blocked', { status: 403, headers: h });
+    Object.defineProperty(res, 'text', {
+      value: async () => { throw new MuseProxyError('proxy_connect_failed', '403 body stream dropped'); }
+    });
+    return res;
+  };
+  const accs403 = mod.createMuseAccounts(n03Root, { fetchImpl: fetch403Drop, now: () => nowMs });
+  await accs403.ready;
+  const imp403 = await accs403.importAccounts({
+    mode: 'muse2api_json',
+    accounts: [{ label: 'Drop403', cookies: { hatch_sess: 'initial-403-sess' } }]
+  });
+  const aid403 = imp403.accounts[0].id;
+  await assert.rejects(
+    accs403.renewSession(aid403, { wakeVm: false, force: true }),
+    err => err instanceof MuseProxyError && err.code === 'proxy_connect_failed'
+  );
+  const after403 = await accs403.getInternal(aid403);
+  assert.equal(after403.cookies.hatch_sess, 'rotated-on-403');
+  assert.equal(after403.proxy_check?.ok, false);
+  assert.equal(after403.proxy_check?.category, 'proxy_connect_failed');
+});
