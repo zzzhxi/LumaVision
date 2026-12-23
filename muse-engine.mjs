@@ -711,6 +711,17 @@ const TURN_SCOPE_JS = `
   }
 `;
 
+// 当轮、补拉、游标和加载检查共用同一组附件。视频与封面属于同一个组件。
+const MEDIA_SLOTS_JS = `
+  function __museMediaSlots(container) {
+    var players = Array.from(container.querySelectorAll('[data-hatch-video-wrapper]'));
+    if (players.length) return players;
+    if ((container.dataset.testid || '').includes('video')) return [container];
+    var media = Array.from(container.querySelectorAll('img,video'));
+    return media.length ? media : [container];
+  }
+`;
+
 const FILE_CARDS_JS = `
   function fileCards(container) {
     var belongs = function(card) {
@@ -733,15 +744,18 @@ const FILE_CARDS_JS = `
   }
 `;
 
-const ATTACHMENTS_JS = `(function(baseUserCount){
+export const ATTACHMENTS_JS = `(function(baseUserCount){
+  ${MEDIA_SLOTS_JS}
   ${TURN_SCOPE_JS}
   ${FILE_CARDS_JS}
+  var excludedSel = 'aside,nav,[role="navigation"],header,footer,form,[class*=chat-user-bubble],[class*="group/msg"]';
   var list = []; var seen = new Set(); var files = new Map();
   function addEl(el, tid, previewIndex) {
     if (!el || seen.has(el)) return;
     seen.add(el);
+    if (!scope.contains(el)) return;
     if (el.hasAttribute('data-luma-baseline') || el.closest('[data-luma-baseline="1"]')) return;
-    if (el.closest('form, [class*=chat-user-bubble], [class*="group/msg"]')) return;
+    if (el.closest(excludedSel)) return;
     if (!afterUser(el)) return;
     var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);
     var img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);
@@ -769,10 +783,11 @@ const ATTACHMENTS_JS = `(function(baseUserCount){
     }
   }
   var wrappers = Array.from(document.querySelectorAll('[data-hatch-video-wrapper]'));
-  document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"]').forEach(function(a){
+  scope.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"]').forEach(function(a){
     var tid = a.getAttribute('data-testid');
+    if (a.closest(excludedSel)) return;
     if (tid === 'hatch-chat-attachment-presentation-file') {
-      if (!scope.contains(a) || !afterUser(a) || a.closest('[data-luma-baseline],form,[class*=chat-user-bubble],[class*="group/msg"]')) return;
+      if (!afterUser(a) || a.closest('[data-luma-baseline]')) return;
       fileCards(a).forEach(function(card){
         var key = fileCardKey(card);
         if (!key) return;
@@ -791,15 +806,14 @@ const ATTACHMENTS_JS = `(function(baseUserCount){
       });
       return;
     }
-    var cards = a.querySelectorAll('[data-hatch-video-wrapper]');
-    if (cards.length) {
-      cards.forEach(function(card){ addEl(card, tid, wrappers.indexOf(card)); });
-    } else addEl(a, tid);
+    __museMediaSlots(a).forEach(function(slot) {
+      addEl(slot, tid, slot.hasAttribute('data-hatch-video-wrapper') ? wrappers.indexOf(slot) : undefined);
+    });
   });
-  document.querySelectorAll('div[class*="hatch-agent-bubble-bg"] img, div[class*="hatch-agent-bubble-bg"] video').forEach(function(m){
-    if (m.closest('[data-testid="hatch-chat-attachment-presentation-file"],[data-hatch-video-wrapper]')) return;
+  scope.querySelectorAll('div[class*="hatch-agent-bubble-bg"] img, div[class*="hatch-agent-bubble-bg"] video').forEach(function(m){
+    if (m.closest('[data-testid^="hatch-chat-attachment-presentation-"],[data-hatch-video-wrapper]') || m.closest(excludedSel)) return;
     var s = m.currentSrc || m.src || '';
-    if (s && !s.includes('avatar') && !s.includes('emoji')) addEl(m.parentElement || m, 'agent-media');
+    if (s && !s.includes('avatar') && !s.includes('emoji')) addEl(m, 'agent-media');
   });
   return JSON.stringify(list);
 })`;
@@ -1480,36 +1494,505 @@ const SERIALIZE_BUBBLE_JS = `
   }
 `;
 
-export const COLLECT_UNSYNCED_JS = `(function(expectedBubbleCount, expectedTotalMediaCount){
+const BUBBLE_CURSOR_FN = `
+  ${MEDIA_SLOTS_JS}
+  function __museStableMediaKey(raw) {
+    var s = String(raw || '').trim();
+    if (!s) return '';
+    if (s.length <= 160) return s;
+    var h1 = 2166136261 >>> 0;
+    var h2 = 5381 >>> 0;
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
+      h2 = (((h2 << 5) + h2) ^ c) >>> 0;
+    }
+    return 'h:' + s.length + ':' + h1.toString(36) + ':' + h2.toString(36);
+  }
+  function __museAttIdentityKey(att) {
+    if (!att) return '';
+    if (att.fileIdentity) return __museStableMediaKey('file:' + att.fileIdentity);
+    if (att.fileCard) return __museStableMediaKey('card:' + att.fileCard);
+    var src = att.vSrc || att.src || att.iSrc || '';
+    return src ? __museStableMediaKey('src:' + src) : '';
+  }
+  function __museCollectMediaIdentities(scopeEl, excludedSel, excludeTurn) {
+    var sc = scopeEl || document.querySelector('main,[class*="chat-scroll"],[class*="hatch-chat-scroll"]') || document.body;
+    var ex = excludedSel || 'aside,nav,[role="navigation"],header,footer,form,[class*=chat-user-bubble],[class*="group/msg"]';
+    var keys = [];
+    var seen = new Set();
+    var addKey = function(k) {
+      var clean = __museStableMediaKey(k);
+      if (!clean || seen.has(clean)) return;
+      seen.add(clean);
+      if (keys.length < 200) keys.push(clean);
+    };
+    var recordEl = function(el, tid) {
+      if (!el || !sc.contains(el) || el.closest(ex) || (excludeTurn && excludeTurn(el))) return;
+      var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);
+      var img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);
+      var isVid = (tid || '').toLowerCase().includes('video') || !!v;
+      var primary = isVid && v && (v.currentSrc || v.src) ? v : (img || v);
+      var src = primary ? (primary.currentSrc || primary.src || '') : '';
+      if (!src && el.hasAttribute('data-hatch-video-wrapper')) src = el.getAttribute('data-hatch-video-poster') || '';
+      if (src) addKey('src:' + src);
+    };
+    sc.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"]').forEach(function(a) {
+      if (a.closest(ex) || (excludeTurn && excludeTurn(a))) return;
+      var tid = a.getAttribute('data-testid');
+      if (tid === 'hatch-chat-attachment-presentation-file') {
+        if (typeof fileCards === 'function') {
+          fileCards(a).forEach(function(card) {
+            var id = typeof fileCardIdentity === 'function' ? fileCardIdentity(card) : null;
+            var key = typeof fileCardKey === 'function' ? fileCardKey(card) : '';
+            if (id) addKey('file:' + id);
+            else if (key) addKey('card:' + key);
+          });
+        }
+        return;
+      }
+      __museMediaSlots(a).forEach(function(slot){ recordEl(slot, tid); });
+    });
+    sc.querySelectorAll('div[class*="hatch-agent-bubble-bg"] img, div[class*="hatch-agent-bubble-bg"] video').forEach(function(m) {
+      if (m.closest('[data-testid^="hatch-chat-attachment-presentation-"],[data-hatch-video-wrapper]') || m.closest(ex) || (excludeTurn && excludeTurn(m))) return;
+      var s = m.currentSrc || m.src || '';
+      if (s && !s.includes('avatar') && !s.includes('emoji')) addKey('src:' + s);
+    });
+    return keys;
+  }
+  function __museBubbleId(el) {
+    if (!el) return '';
+    var selfId = el.getAttribute('data-message-id') || el.getAttribute('data-msg-id') || '';
+    if (selfId) return String(selfId).slice(0, 120);
+    var wrap = el.closest('[data-message-id],[data-msg-id]');
+    if (wrap) {
+      var wrapId = wrap.getAttribute('data-message-id') || wrap.getAttribute('data-msg-id') || '';
+      if (wrapId) return String(wrapId).slice(0, 120);
+    }
+    return '';
+  }
+  function __museBubbleText(el) {
+    if (!el) return '';
+    if (typeof ser === 'function') {
+      var md = ser(el).replace(/\\n{3,}/g, '\\n\\n').trim();
+      if (md) return md;
+    }
+    return (el.innerText || '').replace(/\\r\\n/g, '\\n').trim();
+  }
+  function __museBubbleFingerprint(el) {
+    if (!el) return '';
+    var raw = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+    var head = raw.slice(0, 120);
+    var tail = raw.length > 120 ? raw.slice(-40) : '';
+    var mediaCount = el.querySelectorAll('img,video,[data-hatch-video-wrapper],[data-testid^="hatch-chat-attachment-presentation-"]').length;
+    return head + (tail ? '|' + tail : '') + '|len:' + raw.length + '|m:' + mediaCount;
+  }
+  function __museSnapshotItem(el) {
+    var text = __museBubbleText(el);
+    return {
+      id: __museBubbleId(el),
+      fp: __museBubbleFingerprint(el),
+      text: text.slice(0, 16000),
+      textLength: text.length,
+      textKey: __museStableMediaKey(text),
+      mediaKeys: __museCollectMediaIdentities(el)
+    };
+  }
+  function __museItemChanged(el, prev, dom) {
+    if (prev.fp && dom.fp !== prev.fp) return true;
+    if (typeof prev.textKey === 'string' && prev.textKey !== __museStableMediaKey(__museBubbleText(el))) return true;
+    if (Array.isArray(prev.mediaKeys)) {
+      var keys = __museCollectMediaIdentities(el);
+      if (keys.length !== prev.mediaKeys.length || keys.some(function(k, i){ return k !== prev.mediaKeys[i]; })) return true;
+    }
+    return false;
+  }
+  function __museBuildCursor(bs, scopeEl, excludedSel, match) {
+    var tail = bs.slice(-5);
+    var startIdx = bs.length - tail.length;
+    var tailItems = tail.map(function(el, i) {
+      return Object.assign(__museSnapshotItem(el), { index: startIdx + i });
+    });
+    // 只挂载了尾部时保留左侧已知锚点，避免重挂载后越过中间补入的消息。
+    if (match && match.len > 0 && match.index + 1 === match.len && tailItems.length < 5) {
+      var hidden = match.expectedItems.slice(0, match.expectedItems.length - match.len);
+      tailItems = hidden.concat(tailItems).slice(-5);
+    }
+    return {
+      bubbleCount: bs.length,
+      tailItems: tailItems,
+      tailIds: tailItems.map(function(it){ return it.id; }),
+      tailFingerprints: tailItems.map(function(it){ return it.fp; }),
+      mediaIdentities: __museCollectMediaIdentities(scopeEl, excludedSel)
+    };
+  }
+  function __museNormalizeCursorItems(expectedCursor) {
+    if (!expectedCursor || typeof expectedCursor !== 'object') return [];
+    if (Array.isArray(expectedCursor.tailItems) && expectedCursor.tailItems.length) {
+      return expectedCursor.tailItems.map(function(it) {
+        return {
+          id: typeof it?.id === 'string' ? it.id : '',
+          fp: typeof it?.fp === 'string' ? it.fp : '',
+          text: typeof it?.text === 'string' ? it.text : '',
+          textLength: it?.textLength,
+          textKey: it?.textKey,
+          mediaKeys: it?.mediaKeys,
+          index: Number.isFinite(Number(it?.index)) ? Number(it.index) : -1
+        };
+      });
+    }
+    var rawFps = Array.isArray(expectedCursor.tailFingerprints)
+      ? expectedCursor.tailFingerprints.filter(function(s){ return typeof s === 'string'; })
+      : [];
+    var rawIds = Array.isArray(expectedCursor.tailIds) ? expectedCursor.tailIds : [];
+    if (rawFps.length) {
+      var alignIds = rawIds.length === rawFps.length;
+      return rawFps.map(function(fp, i) {
+        return { id: alignIds && typeof rawIds[i] === 'string' ? rawIds[i] : '', fp: fp, text: '', index: -1 };
+      });
+    }
+    if (rawIds.length) {
+      return rawIds.filter(Boolean).map(function(id){ return { id: String(id), fp: '', text: '', index: -1 }; });
+    }
+    return [];
+  }
+  function __museItemMatches(domItem, curItem, relaxedId) {
+    if (!domItem || !curItem) return false;
+    if (relaxedId) {
+      if (curItem.id && domItem.id) return domItem.id === curItem.id;
+      return Boolean(curItem.fp && domItem.fp === curItem.fp);
+    }
+    if (curItem.id) return domItem.id === curItem.id;
+    if (!curItem.fp) return false;
+    return !domItem.id && domItem.fp === curItem.fp;
+  }
+  function __museMatchCursorDetailed(bs, expectedCursor) {
+    var expectedItems = __museNormalizeCursorItems(expectedCursor);
+    if (!expectedItems.length || !bs.length) {
+      return { index: -1, len: 0, expectedItems: expectedItems, domItems: [] };
+    }
+    var domItems = bs.map(function(el) {
+      return { id: __museBubbleId(el), fp: __museBubbleFingerprint(el) };
+    });
+    var M = expectedItems.length;
+    var N = domItems.length;
+    var expectedEndIndex = Number.isFinite(Number(expectedCursor.bubbleCount))
+      ? Number(expectedCursor.bubbleCount) - 1
+      : -1;
+    var maxLen = Math.min(M, N);
+    for (var pass = 0; pass < 2; pass++) {
+      var relaxedId = pass === 1;
+      for (var len = maxLen; len >= 1; len--) {
+        var suffix = expectedItems.slice(M - len);
+        var candidates = [];
+        for (var end = len - 1; end < N; end++) {
+          var ok = true;
+          for (var k = 0; k < len; k++) {
+            if (!__museItemMatches(domItems[end - len + 1 + k], suffix[k], relaxedId)) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) candidates.push(end);
+        }
+        if (!candidates.length) continue;
+        var chosen = candidates[0];
+        if (candidates.length > 1 && len === M && expectedEndIndex >= 0 && candidates.indexOf(expectedEndIndex) >= 0) {
+          chosen = expectedEndIndex;
+        }
+        return { index: chosen, len: len, expectedItems: expectedItems, domItems: domItems };
+      }
+    }
+    return { index: -1, len: 0, expectedItems: expectedItems, domItems: domItems };
+  }
+  function __museMatchCursorSuffix(bs, expectedCursor) {
+    return __museMatchCursorDetailed(bs, expectedCursor).index;
+  }
+`;
+
+export const READ_BUBBLE_CURSOR_JS = `(function(){
   ${FILE_CARDS_JS}
   ${SERIALIZE_BUBBLE_JS}
+  ${BUBBLE_CURSOR_FN}
   var scope = document.querySelector('main,[class*="chat-scroll"],[class*="hatch-chat-scroll"]') || document.body;
+  var excludedSel = 'aside,nav,[role="navigation"],header,footer,form,[class*=chat-user-bubble],[class*="group/msg"]';
   var bs = [].slice.call(scope.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
-    .filter(function(b){ return /hatch-agent-bubble-bg/.test(b.className || ''); });
-  var totalBubbles = bs.length;
+    .filter(function(b){ return /hatch-agent-bubble-bg/.test(b.className || '') && !b.closest('aside,nav,[role="navigation"],header,footer,form'); });
+  return JSON.stringify(__museBuildCursor(bs, scope, excludedSel));
+})()`;
+
+export const COLLECT_UNSYNCED_JS = `(function(expectedBubbleCount, expectedTotalMediaCount, expectedCursor, extraStopSelectors, extraDangerKeywords, excludeGaps){
+  ${FILE_CARDS_JS}
+  ${SERIALIZE_BUBBLE_JS}
+  ${STOP_BUTTON_FN}
+  ${APPROVAL_SCAN_FN}
+  ${BUBBLE_CURSOR_FN}
   var base = Math.max(0, Number(expectedBubbleCount) || 0);
-  var newBubbles = totalBubbles > base ? bs.slice(base) : [];
-  var anchor = base > 0 && totalBubbles >= base ? bs[base - 1] : null;
+  var generating = Boolean(__findStopButton(Array.isArray(extraStopSelectors) ? extraStopSelectors : []));
+  var pendingApproval = __scanPendingApproval(Array.isArray(extraDangerKeywords) ? extraDangerKeywords : []);
+  if (generating || (pendingApproval && pendingApproval.detected)) {
+    return JSON.stringify({
+      totalBubbles: base,
+      newBubbleCount: 0,
+      text: '',
+      totalAttCount: 0,
+      scanAllFallback: false,
+      attachments: [],
+      generating: generating,
+      pendingApproval: pendingApproval && pendingApproval.detected ? pendingApproval : null,
+      cursor: null,
+      cursorMatched: true
+    });
+  }
+  var scope = document.querySelector('main,[class*="chat-scroll"],[class*="hatch-chat-scroll"]') || document.body;
+  var excludedSel = 'aside,nav,[role="navigation"],header,footer,form,[class*=chat-user-bubble],[class*="group/msg"]';
+  var bs = [].slice.call(scope.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
+    .filter(function(b){ return /hatch-agent-bubble-bg/.test(b.className || '') && !b.closest('aside,nav,[role="navigation"],header,footer,form'); });
+  var totalBubbles = bs.length;
+  var newBubbles = [];
+  var insertedBubbleEls = new Set();
+  var mutatedDeltas = [];
+  var mutatedBubbleEls = new Set();
+  var anchor = null;
+  var matchedByCursor = false;
+  var hasExpectedCursorItems = false;
+  var hasExcludeGaps = Array.isArray(excludeGaps) && excludeGaps.length > 0;
+  function __musePushDelta(el, previous) {
+    mutatedBubbleEls.add(el);
+    var text = __museBubbleText(el);
+    var prefix = previous.text || '';
+    var length = prefix.length;
+    var matches = text.startsWith(prefix);
+    if (typeof previous.textKey === 'string' && Number.isSafeInteger(previous.textLength)) {
+      length = previous.textLength;
+      matches = length <= text.length && __museStableMediaKey(text.slice(0, length)) === previous.textKey;
+    }
+    var delta = matches ? text.slice(length).trim() : text;
+    if (delta) mutatedDeltas.push({ el: el, text: delta });
+  }
+  if (expectedCursor && typeof expectedCursor === 'object') {
+    var detail = __museMatchCursorDetailed(bs, expectedCursor);
+    hasExpectedCursorItems = detail.expectedItems.length > 0;
+    if (detail.index >= 0) {
+      var trailingBubbles = bs.slice(detail.index + 1);
+      anchor = bs[detail.index];
+      matchedByCursor = true;
+      var suffixStart = detail.expectedItems.length - detail.len;
+      var domStart = detail.index - detail.len + 1;
+      for (var mk = 0; mk < detail.len; mk++) {
+        var expItem = detail.expectedItems[suffixStart + mk];
+        var domItem = detail.domItems[domStart + mk];
+        if (__museItemChanged(bs[domStart + mk], expItem, domItem)) {
+          __musePushDelta(bs[domStart + mk], expItem);
+        }
+      }
+      // P2-03: Check earlier expected anchors before domStart for middle-inserted bubbles (e.g. [A, C] -> [A, B, C, D]).
+      var insertedBubbles = [];
+      var searchEnd = domStart;
+      var earliestMatched = suffixStart;
+      if (suffixStart > 0 && domStart > 0) {
+        for (var ek = suffixStart - 1; ek >= 0 && searchEnd > 0; ek--) {
+          var earlierExp = detail.expectedItems[ek];
+          var foundPos = -1;
+          for (var ep = 0; ep < 2 && foundPos < 0; ep++) {
+            var erelaxed = ep === 1;
+            for (var p = searchEnd - 1; p >= 0; p--) {
+              if (__museItemMatches(detail.domItems[p], earlierExp, erelaxed)) {
+                foundPos = p;
+                break;
+              }
+            }
+          }
+          if (foundPos >= 0) {
+            if (__museItemChanged(bs[foundPos], earlierExp, detail.domItems[foundPos])) {
+              __musePushDelta(bs[foundPos], earlierExp);
+            }
+            for (var ib = foundPos + 1; ib < searchEnd; ib++) {
+              insertedBubbles.push(bs[ib]);
+              insertedBubbleEls.add(bs[ib]);
+            }
+            earliestMatched = ek;
+            searchEnd = foundPos;
+          }
+        }
+        if (insertedBubbles.length > 1) {
+          insertedBubbles.sort(function(a, b){ return (a.compareDocumentPosition(b) & 4) ? -1 : 1; });
+        }
+      }
+      // 有未归属的左侧内容时，先让滚动重试找回旧锚点。
+      if (earliestMatched > 0 && searchEnd > 0) matchedByCursor = false;
+      newBubbles = insertedBubbles.concat(trailingBubbles);
+    }
+  }
+  if ((hasExpectedCursorItems || ((base > 0 || hasExcludeGaps) && totalBubbles === 0)) && !matchedByCursor) {
+    return JSON.stringify({
+      totalBubbles: totalBubbles,
+      newBubbleCount: 0,
+      rawNewBubbleCount: 0,
+      text: '',
+      totalAttCount: 0,
+      scanAllFallback: false,
+      generating: false,
+      pendingApproval: null,
+      cursor: null,
+      cursorMatched: false,
+      attachments: []
+    });
+  }
+  if (!matchedByCursor) {
+    newBubbles = totalBubbles > base ? bs.slice(base) : [];
+    anchor = base > 0 && totalBubbles >= base ? bs[base - 1] : null;
+  }
+  var rawNewBubbleCount = newBubbles.length;
+  var deliveredBubbles = newBubbles;
+  var remainingGaps = hasExcludeGaps && !newBubbles.length ? excludeGaps : [];
+  if (hasExcludeGaps && newBubbles.length) {
+    var newDomItems = newBubbles.map(function(el) {
+      return { id: __museBubbleId(el), fp: __museBubbleFingerprint(el) };
+    });
+    var excludedIndices = new Set();
+    var searchFrom = 0;
+    for (var gi = 0; gi < excludeGaps.length; gi++) {
+      var gap = excludeGaps[gi];
+      var items = Array.isArray(gap?.deliveredItems) ? gap.deliveredItems : [];
+      if (!items.length) continue;
+      var fullMatched = false;
+      for (var pass = 0; pass < 2 && !fullMatched; pass++) {
+        var relaxed = pass === 1;
+        for (var pos = searchFrom; pos + items.length <= newDomItems.length; pos++) {
+          var gapOk = true;
+          for (var gk = 0; gk < items.length; gk++) {
+            var d = newDomItems[pos + gk];
+            var g = items[gk];
+            if (excludedIndices.has(pos + gk) || !__museItemMatches(d, g, relaxed)) {
+              gapOk = false;
+              break;
+            }
+          }
+          if (gapOk) {
+            for (var gm = 0; gm < items.length; gm++) {
+              var dg = newDomItems[pos + gm];
+              var gg = items[gm];
+              excludedIndices.add(pos + gm);
+              if (__museItemChanged(newBubbles[pos + gm], gg, dg)) {
+                __musePushDelta(newBubbles[pos + gm], gg);
+              }
+            }
+            searchFrom = pos + items.length;
+            fullMatched = true;
+            break;
+          }
+        }
+      }
+      if (fullMatched) continue;
+      var matchedGapIndices = new Set();
+      var matchedDomPositions = [];
+      for (var gk2 = 0; gk2 < items.length; gk2++) {
+        var gItem = items[gk2];
+        if (!gItem || !gItem.id) continue;
+        for (var di = 0; di < newDomItems.length; di++) {
+          if (excludedIndices.has(di)) continue;
+          var dItem = newDomItems[di];
+          if (dItem.id === gItem.id) {
+            excludedIndices.add(di);
+            matchedGapIndices.add(gk2);
+            matchedDomPositions.push(di);
+            if (__museItemChanged(newBubbles[di], gItem, dItem)) {
+              __musePushDelta(newBubbles[di], gItem);
+            }
+            break;
+          }
+        }
+      }
+      var unmatchedGapItems = [];
+      for (var gk3 = 0; gk3 < items.length; gk3++) {
+        if (!matchedGapIndices.has(gk3) && items[gk3]?.fp && !items[gk3]?.id) {
+          unmatchedGapItems.push(items[gk3]);
+        }
+      }
+      if (unmatchedGapItems.length) {
+        var sliceMatched = false;
+        for (var slen = unmatchedGapItems.length; slen >= 1 && !sliceMatched; slen--) {
+          for (var sStart = unmatchedGapItems.length - slen; sStart >= 0 && !sliceMatched; sStart--) {
+            var sub = unmatchedGapItems.slice(sStart, sStart + slen);
+            for (var dPos = newDomItems.length - slen; dPos >= searchFrom; dPos--) {
+              var subOk = true;
+              for (var sk = 0; sk < slen; sk++) {
+                var dd = newDomItems[dPos + sk];
+                var gg2 = sub[sk];
+                var mOk = (!gg2.id && !dd.id && dd.fp === gg2.fp) || (gg2.fp && dd.fp === gg2.fp && (!gg2.id || !dd.id));
+                if (excludedIndices.has(dPos + sk) || !mOk) {
+                  subOk = false;
+                  break;
+                }
+              }
+              if (subOk) {
+                for (var sm = 0; sm < slen; sm++) {
+                  excludedIndices.add(dPos + sm);
+                  matchedGapIndices.add(items.indexOf(sub[sm]));
+                }
+                matchedDomPositions.push(dPos + slen - 1);
+                sliceMatched = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+      var remaining = items.filter(function(_, i){ return !matchedGapIndices.has(i); });
+      if (remaining.length) remainingGaps.push({ deliveredItems: remaining });
+      if (matchedDomPositions.length) {
+        searchFrom = Math.max(searchFrom, Math.max.apply(null, matchedDomPositions) + 1);
+      }
+    }
+    if (excludedIndices.size) {
+      deliveredBubbles = newBubbles.filter(function(_, i){ return !excludedIndices.has(i); });
+    }
+  }
   function afterAnchor(el) {
-    if (!anchor) return base === 0;
+    if (!anchor) return matchedByCursor ? true : base === 0;
     return Boolean(anchor.compareDocumentPosition(el) & 4);
+  }
+  function insideBubbleSet(el, set) {
+    if (!set.size) return false;
+    var cur = el;
+    while (cur && cur !== scope) {
+      if (set.has(cur)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+  function insideMutatedBubble(el) {
+    return insideBubbleSet(el, mutatedBubbleEls);
+  }
+  function insideInsertedBubble(el) {
+    return insideBubbleSet(el, insertedBubbleEls);
   }
   var fileSelector = '[data-testid="hatch-chat-attachment-presentation-file"]';
   var files = Array.from(scope.querySelectorAll(fileSelector)).filter(function(el){
-    return !fileCards(el).length && !el.closest('form,[class*=chat-user-bubble],[class*="group/msg"]') && (newBubbles.length ? afterAnchor(el) : false);
+    return !fileCards(el).length && !el.closest(excludedSel) && (deliveredBubbles.length ? (afterAnchor(el) || insideInsertedBubble(el)) : insideMutatedBubble(el));
   });
-  var textNodes = newBubbles.slice();
-  if (files.length) {
-    textNodes = textNodes.concat(files).sort(function(a,b){ return (a.compareDocumentPosition(b) & 4) ? -1 : 1; });
-  }
-  var text = textNodes.map(function(b){
+  var orderedEntries = [];
+  mutatedDeltas.forEach(function(m){
+    if (m.text) orderedEntries.push({ el: m.el, text: m.text });
+  });
+  deliveredBubbles.concat(files).forEach(function(b){
     if (b.matches(fileSelector)) {
       var name = (b.innerText || '').trim().replace(/\\s+/g, ' ').slice(0,180);
-      return '【Muse 文件' + (name ? '：' + name : '') + '，未找到下载入口】';
+      orderedEntries.push({ el: b, text: '【Muse 文件' + (name ? '：' + name : '') + '，未找到下载入口】' });
+      return;
     }
     var md = ser(b).replace(/\\n{3,}/g, '\\n\\n').trim();
-    return md || (b.innerText || '').trim();
-  }).filter(Boolean).join('\\n\\n');
+    var txt = md || (b.innerText || '').trim();
+    if (txt) orderedEntries.push({ el: b, text: txt });
+  });
+  if (orderedEntries.length > 1) {
+    orderedEntries.sort(function(a, b){
+      if (a.el === b.el) return 0;
+      return (a.el.compareDocumentPosition(b.el) & 4) ? -1 : 1;
+    });
+  }
+  var text = orderedEntries.map(function(e){ return e.text; }).filter(Boolean).join('\\n\\n');
 
   var allAtts = [];
   var seen = new Set();
@@ -1518,7 +2001,7 @@ export const COLLECT_UNSYNCED_JS = `(function(expectedBubbleCount, expectedTotal
   function pushMedia(el, tid, previewIndex) {
     if (!el || seen.has(el)) return;
     seen.add(el);
-    if (el.closest('form, [class*=chat-user-bubble], [class*="group/msg"]')) return;
+    if (!scope.contains(el) || el.closest(excludedSel)) return;
     var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);
     var img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);
     var isVid = (tid || '').toLowerCase().includes('video') || !!v;
@@ -1540,14 +2023,16 @@ export const COLLECT_UNSYNCED_JS = `(function(expectedBubbleCount, expectedTotal
         w: primary ? (primary.videoWidth || primary.naturalWidth || 0) : 0,
         h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0,
         dur: v && Number.isFinite(v.duration) && v.duration > 0 ? v.duration : null,
-        afterAnchor: afterAnchor(el)
+        afterAnchor: afterAnchor(el),
+        inMutated: insideMutatedBubble(el),
+        inInserted: insideInsertedBubble(el)
       });
     }
   }
-  document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"]').forEach(function(a){
+  scope.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"]').forEach(function(a){
     var tid = a.getAttribute('data-testid');
+    if (a.closest(excludedSel)) return;
     if (tid === 'hatch-chat-attachment-presentation-file') {
-      if (!scope.contains(a) || a.closest('form,[class*=chat-user-bubble],[class*="group/msg"]')) return;
       fileCards(a).forEach(function(card){
         var key = fileCardKey(card);
         if (!key) return;
@@ -1559,53 +2044,131 @@ export const COLLECT_UNSYNCED_JS = `(function(expectedBubbleCount, expectedTotal
         }
         if (seen.has(key)) return;
         seen.add(key);
-        var desc = { tid: tid, fileCard: key, fileIdentity: identity, afterAnchor: afterAnchor(a) };
+        var desc = { tid: tid, fileCard: key, fileIdentity: identity, afterAnchor: afterAnchor(a), inMutated: insideMutatedBubble(a), inInserted: insideInsertedBubble(a) };
         fileMap.set(key, desc);
         allAtts.push(desc);
       });
       return;
     }
-    var cards = a.querySelectorAll('[data-hatch-video-wrapper]');
-    if (cards.length) cards.forEach(function(card){ pushMedia(card, tid, wrappers.indexOf(card)); });
-    else pushMedia(a, tid);
+    __museMediaSlots(a).forEach(function(slot) {
+      pushMedia(slot, tid, slot.hasAttribute('data-hatch-video-wrapper') ? wrappers.indexOf(slot) : undefined);
+    });
   });
-  document.querySelectorAll('div[class*="hatch-agent-bubble-bg"] img, div[class*="hatch-agent-bubble-bg"] video').forEach(function(m){
-    if (m.closest('[data-testid="hatch-chat-attachment-presentation-file"],[data-hatch-video-wrapper]')) return;
+  scope.querySelectorAll('div[class*="hatch-agent-bubble-bg"] img, div[class*="hatch-agent-bubble-bg"] video').forEach(function(m){
+    if (m.closest('[data-testid^="hatch-chat-attachment-presentation-"],[data-hatch-video-wrapper]') || m.closest(excludedSel)) return;
     var s = m.currentSrc || m.src || '';
-    if (s && !s.includes('avatar') && !s.includes('emoji')) pushMedia(m.parentElement || m, 'agent-media');
+    if (s && !s.includes('avatar') && !s.includes('emoji')) pushMedia(m, 'agent-media');
   });
 
-  var newAtts = newBubbles.length > 0
-    ? allAtts.filter(function(a){ return a.afterAnchor; })
-    : (allAtts.length > Math.max(0, Number(expectedTotalMediaCount) || 0) ? allAtts : []);
-  var scanAllFallback = newBubbles.length === 0 && newAtts.length > 0;
+  var knownMediaIdSet = expectedCursor && Array.isArray(expectedCursor.mediaIdentities)
+    ? new Set(expectedCursor.mediaIdentities)
+    : null;
+  var unseenByIdentity = knownMediaIdSet
+    ? allAtts.filter(function(a){
+        var k = __museAttIdentityKey(a);
+        return Boolean(k && !knownMediaIdSet.has(k));
+      })
+    : [];
+  var mutatedAtts = allAtts.filter(function(a){ return a.inMutated || a.inInserted; });
+  var newAtts = [];
+  var scanAllFallback = false;
+  if (expectedCursor?.retryMedia) {
+    newAtts = allAtts;
+    scanAllFallback = rawNewBubbleCount === 0;
+  } else if (rawNewBubbleCount > 0) {
+    newAtts = allAtts.filter(function(a){ return a.afterAnchor || a.inMutated || a.inInserted; });
+    if (unseenByIdentity.length) {
+      var attSet = new Set(newAtts);
+      unseenByIdentity.forEach(function(a){ if (!attSet.has(a)) { attSet.add(a); newAtts.push(a); } });
+    }
+  } else if (unseenByIdentity.length) {
+    newAtts = unseenByIdentity;
+    scanAllFallback = true;
+  } else if (mutatedAtts.length) {
+    newAtts = mutatedAtts;
+    scanAllFallback = true;
+  } else if (allAtts.length > Math.max(0, Number(expectedTotalMediaCount) || 0)) {
+    newAtts = allAtts;
+    scanAllFallback = true;
+  }
   return JSON.stringify({
     totalBubbles: totalBubbles,
-    newBubbleCount: newBubbles.length,
+    newBubbleCount: deliveredBubbles.length + mutatedDeltas.length,
+    rawNewBubbleCount: rawNewBubbleCount,
     text: text,
     totalAttCount: allAtts.length,
     scanAllFallback: scanAllFallback,
+    hasUnseenMedia: unseenByIdentity.length > 0,
+    generating: false,
+    pendingApproval: null,
+    cursorMatched: true,
+    remainingGaps: remainingGaps,
+    cursor: __museBuildCursor(bs, scope, excludedSel, detail),
     attachments: newAtts.map(function(a){
       var copy = Object.assign({}, a);
       delete copy.afterAnchor;
+      delete copy.inMutated;
+      delete copy.inInserted;
       return copy;
     })
   });
 })`;
 
-export const POLL_STATE_JS = `(function(baseAgentCount, baseUserCount, extraStopSelectors, extraDangerKeywords){
+export const POLL_STATE_JS = `(function(baseAgentCount, baseUserCount, extraStopSelectors, extraDangerKeywords, preTurnCursor, preTurnBubbleCount){
   ${TURN_SCOPE_JS}
   ${FILE_CARDS_JS}
   ${STOP_BUTTON_FN}
   ${APPROVAL_SCAN_FN}
-  var bs = [].slice.call(scope.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
-    .filter(function(b){ return /hatch-agent-bubble-bg/.test(b.className || ''); });
   ${SERIALIZE_BUBBLE_JS}
-  var newBubbles = turnAnchor ? bs.filter(afterUser) : bs.slice(baseAgentCount);
-  newBubbles = newBubbles.filter(function(b){ return !b.hasAttribute('data-luma-baseline'); });
+  ${BUBBLE_CURSOR_FN}
+  var excludedSel = 'aside,nav,[role="navigation"],header,footer,form,[class*=chat-user-bubble],[class*="group/msg"]';
+  var bs = [].slice.call(scope.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
+    .filter(function(b){ return /hatch-agent-bubble-bg/.test(b.className || '') && !b.closest('aside,nav,[role="navigation"],header,footer,form'); });
+  var turnAgentBs = turnAnchor ? bs.filter(afterUser) : bs.slice(baseAgentCount);
+  turnAgentBs = turnAgentBs.filter(function(b){ return !b.hasAttribute('data-luma-baseline'); });
+  var turnAgentSet = new Set(turnAgentBs);
+  var preTurnBs = bs.filter(function(b){ return !turnAgentSet.has(b); });
+  var hasPreTurnUnsynced = false;
+  if (preTurnCursor && typeof preTurnCursor === 'object') {
+    var preDetail = __museMatchCursorDetailed(preTurnBs, preTurnCursor);
+    if (preDetail.expectedItems.length) {
+      if (preDetail.index < 0 || preDetail.index < preTurnBs.length - 1) {
+        hasPreTurnUnsynced = true;
+      } else {
+        var preExpectedMin = Math.min(preDetail.expectedItems.length, preTurnBs.length);
+        if (preDetail.len < preExpectedMin) {
+          hasPreTurnUnsynced = true;
+        }
+        var preSuffixStart = preDetail.expectedItems.length - preDetail.len;
+        var preDomStart = preDetail.index - preDetail.len + 1;
+        for (var pk = 0; pk < preDetail.len && !hasPreTurnUnsynced; pk++) {
+          var pExp = preDetail.expectedItems[preSuffixStart + pk];
+          var pDom = preDetail.domItems[preDomStart + pk];
+          if (!pExp || !pDom) continue;
+          if (pExp.id && pDom.id !== pExp.id) { hasPreTurnUnsynced = true; break; }
+          if (__museItemChanged(preTurnBs[preDomStart + pk], pExp, pDom)) { hasPreTurnUnsynced = true; break; }
+        }
+      }
+    } else if (Number.isFinite(Number(preTurnBubbleCount)) && preTurnBs.length > Math.max(0, Number(preTurnBubbleCount))) {
+      hasPreTurnUnsynced = true;
+    }
+  } else if (preTurnBubbleCount !== null && preTurnBubbleCount !== undefined && Number.isFinite(Number(preTurnBubbleCount))) {
+    if (preTurnBs.length > Math.max(0, Number(preTurnBubbleCount))) {
+      hasPreTurnUnsynced = true;
+    }
+  }
+  if (!hasPreTurnUnsynced && Array.isArray(preTurnCursor?.mediaIdentities)) {
+    var knownPreMedia = new Set(preTurnCursor.mediaIdentities);
+    var before = __museCollectMediaIdentities(scope, excludedSel, function(el) {
+      return turnAgentSet.has(el.closest('div[class*="hatch-agent-bubble-bg"]')) || (turnAnchor && afterUser(el));
+    });
+    hasPreTurnUnsynced = before.some(function(k){ return !knownPreMedia.has(k); });
+  }
+  var turnItems = turnAgentBs.map(__museSnapshotItem);
+  var newBubbles = turnAgentBs.slice();
   var fileSelector = '[data-testid="hatch-chat-attachment-presentation-file"]';
   var files = Array.from(scope.querySelectorAll(fileSelector)).filter(function(el){
-    return !fileCards(el).length && afterUser(el) && !el.closest('[data-luma-baseline],form,[class*=chat-user-bubble],[class*="group/msg"]');
+    return !fileCards(el).length && afterUser(el) && !el.closest('[data-luma-baseline],aside,nav,[role="navigation"],header,footer,form,[class*=chat-user-bubble],[class*="group/msg"]');
   });
   if (files.length) {
     newBubbles = newBubbles.concat(files).sort(function(a,b){ return (a.compareDocumentPosition(b) & 4) ? -1 : 1; });
@@ -1624,6 +2187,9 @@ export const POLL_STATE_JS = `(function(baseAgentCount, baseUserCount, extraStop
   return JSON.stringify({
     totalBubbles: bs.length,
     turnBubbles: newBubbles.length,
+    turnItems: turnItems,
+    hasPreTurnUnsynced: hasPreTurnUnsynced,
+    cursor: __museBuildCursor(bs, scope, excludedSel, preDetail),
     text: text,
     hasStop: hasStop,
     tail: rendered.slice(-1200),
@@ -1716,6 +2282,7 @@ export async function waitForMuseReply(page, {
   threadUrl, baselineSrcs, baseUserCount, baseAgentCount, timeoutMs, signal, onProgress,
   autoApproveSafeTools = false, transientStatusWords = MUSE_TRANSIENT_STATUS_WORDS,
   extraStopSelectors = [], extraDangerKeywords = [],
+  preTurnCursor = null, preTurnBubbleCount = null,
   mediaGraceMs = 20_000, inProgressMediaGraceMs = 120_000
 }) {
   const deadline = Date.now() + timeoutMs;
@@ -1730,7 +2297,41 @@ export async function waitForMuseReply(page, {
   let exitReason = 'stable';
   let resent = false;
   let finalAtts = null;
+  let finalCursor = null;
+  let finalTurnItems = [];
+  let finalHasPreTurnUnsynced = false;
   let totalBubbles = baseAgentCount;
+  let lastPendingApproval = null;
+  const parseTargetUrl = raw => {
+    if (!raw) return null;
+    try {
+      const u = new URL(raw);
+      return { origin: u.origin, pathname: u.pathname.toLowerCase() };
+    } catch {
+      return null;
+    }
+  };
+  let expectedTarget = parseTargetUrl(threadUrl);
+  const assertMatchingThread = href => {
+    if (!expectedTarget) return;
+    let actual = null;
+    try {
+      actual = new URL(String(href || ''));
+    } catch {
+      actual = null;
+    }
+    if (!actual || actual.origin !== expectedTarget.origin || actual.pathname.toLowerCase() !== expectedTarget.pathname) {
+      const err = new MuseGenerationError('Muse 会话页面与当前绑定对话不一致，已中止操作。');
+      err.code = 'thread_mismatch';
+      throw err;
+    }
+  };
+  const approvalError = (msg, info) => {
+    const err = new MuseGenerationError(msg);
+    err.code = 'pending_approval';
+    err.pendingApproval = info || null;
+    return err;
+  };
   let approvalFirstSeenAt = 0;
   let lastAutoApproveAt = 0;
   let autoApproveCount = 0;
@@ -1746,7 +2347,7 @@ export async function waitForMuseReply(page, {
 
     await delay(250);
     await page.js(SCROLL_BOTTOM_JS).catch(() => {});
-    const state = await page.js(`${POLL_STATE_JS}(${baseAgentCount}, ${baseUserCount}, ${JSON.stringify(extraStopSelectors)}, ${JSON.stringify(extraDangerKeywords)})`).catch(() => null);
+    const state = await page.js(`${POLL_STATE_JS}(${baseAgentCount}, ${baseUserCount}, ${JSON.stringify(extraStopSelectors)}, ${JSON.stringify(extraDangerKeywords)}, ${JSON.stringify(preTurnCursor)}, ${JSON.stringify(preTurnBubbleCount)})`).catch(() => null);
     const attachments = await page.js(`${ATTACHMENTS_JS}(${baseUserCount})`).catch(() => null);
     if (!state || !attachments) {
       stableCount = 0;
@@ -1762,25 +2363,21 @@ export async function waitForMuseReply(page, {
 
     if (!capturedThreadUrl && /^\/thread\/(?!new(?:\/|$))[^/?#]+/.test(st.path || '')) {
       capturedThreadUrl = st.href.split('#')[0];
+      if (!expectedTarget) expectedTarget = parseTargetUrl(capturedThreadUrl);
       onProgress?.({ threadUrl: capturedThreadUrl });
     }
-
-    const curText = st.text || '';
-    // A file-only reply may lose its placeholder once the download control mounts.
-    if (curText !== lastText && (curText || atts.some(a => a.fileCard))) {
-      lastText = curText;
-      onProgress?.({ stage: 'streaming', text: curText });
-    }
+    assertMatchingThread(st.href);
 
     const tail = st.tail || '';
     if (QUOTA_EXHAUSTED_RE.test(st.quotaContext ?? tail)) {
       throw new MuseQuotaExhaustedError();
     }
     if (st.pendingApproval?.detected) {
+      lastPendingApproval = st.pendingApproval;
       stableCount = 0;
       lastSnapshotKey = '';
       if (st.pendingApproval.dangerous) {
-        throw new MuseGenerationError(`Muse 请求执行高危操作授权（${st.pendingApproval.label || '敏感权限'}），已安全拦截。`);
+        throw approvalError(`Muse 请求执行高危操作授权（${st.pendingApproval.label || '敏感权限'}），已安全拦截。`, st.pendingApproval);
       }
       if (autoApproveSafeTools) {
         // A slow acknowledgement must not turn "Allow once" into repeated clicks.
@@ -1788,13 +2385,13 @@ export async function waitForMuseReply(page, {
         const { toolId, callId } = st.pendingApproval;
         if (callId ? approvedCalls.has(callId) : approvedTool === toolId) continue;
         if (st.pendingApproval.safeLowRisk === false) {
-          throw new MuseGenerationError(`Muse 请求未识别的工具授权（${st.pendingApproval.label || '未知操作'}），已停止等待。`);
+          throw approvalError(`Muse 请求未识别的工具授权（${st.pendingApproval.label || '未知操作'}），已停止等待。`, st.pendingApproval);
         }
         if (autoApproveCount < 4 && Date.now() - lastAutoApproveAt >= 4000) {
           lastAutoApproveAt = Date.now();
           const expected = JSON.stringify({ toolId, callId });
           const res = await page.js(`${APPROVE_SAFE_TOOL_JS}(${JSON.stringify(extraDangerKeywords)}, ${expected})`).catch(() => {
-            throw new MuseGenerationError('无法确认工具授权结果，已停止自动批准。');
+            throw approvalError('无法确认工具授权结果，已停止自动批准。', st.pendingApproval);
           });
           if (res === 'approved') {
             autoApproveCount++;
@@ -1802,22 +2399,30 @@ export async function waitForMuseReply(page, {
             approvedTool = toolId;
           }
           if (res === 'dangerous') {
-            throw new MuseGenerationError('Muse 请求执行高危操作授权，已安全拦截。');
+            throw approvalError('Muse 请求执行高危操作授权，已安全拦截。', st.pendingApproval);
           }
           if (res === 'unknown') {
-            throw new MuseGenerationError('Muse 请求未识别或非单次工具授权，已停止等待。');
+            throw approvalError('Muse 请求未识别或非单次工具授权，已停止等待。', st.pendingApproval);
           }
         }
       } else {
         if (!approvalFirstSeenAt) approvalFirstSeenAt = Date.now();
         if (Date.now() - approvalFirstSeenAt > 8000) {
-          throw new MuseGenerationError('Muse 正在等待工具权限确认，当前未开启安全自动允许。');
+          throw approvalError('Muse 正在等待工具权限确认，当前未开启安全自动允许。', st.pendingApproval);
         }
       }
       continue;
     } else {
+      lastPendingApproval = null;
       approvalFirstSeenAt = 0;
       approvedTool = null;
+    }
+
+    const curText = st.text || '';
+    // A file-only reply may lose its placeholder once the download control mounts.
+    if (curText !== lastText && (curText || atts.some(a => a.fileCard))) {
+      lastText = curText;
+      onProgress?.({ stage: 'streaming', text: curText });
     }
 
     const elapsed = Date.now() - startAt;
@@ -1868,6 +2473,9 @@ export async function waitForMuseReply(page, {
         // Never infer exhaustion from the partial first line of a streaming reply.
         if (!newAtts.length && replyQuotaExhausted(curText)) throw new MuseQuotaExhaustedError();
         finalAtts = newAtts;
+        finalCursor = st.cursor || null;
+        finalTurnItems = Array.isArray(st.turnItems) ? st.turnItems : [];
+        finalHasPreTurnUnsynced = Boolean(st.hasPreTurnUnsynced);
         break;
       }
     }
@@ -1875,10 +2483,24 @@ export async function waitForMuseReply(page, {
 
   if (signal?.aborted) throw new MuseCancelledError();
   if (!finalAtts) {
+    if (lastPendingApproval?.detected) {
+      onProgress?.({ stage: 'timed_out' });
+      throw approvalError('等待 Muse 完整回复超时（正在等待工具权限确认）。', lastPendingApproval);
+    }
     onProgress?.({ stage: 'timed_out', text: lastText });
     throw new MuseGenerationError('等待 Muse 完整回复超时。');
   }
-  return { capturedThreadUrl, lastText, finalAtts, totalBubbles, exitReason, pendingKind: lastGraceKind };
+  return {
+    capturedThreadUrl,
+    lastText,
+    finalAtts,
+    totalBubbles,
+    cursor: finalCursor,
+    turnItems: finalTurnItems,
+    hasPreTurnUnsynced: finalHasPreTurnUnsynced,
+    exitReason,
+    pendingKind: lastGraceKind
+  };
 }
 
 export function referenceFileName(value) {
@@ -2478,6 +3100,42 @@ export function createMuseEngine(storageRoot, {
     throw new MuseGenerationError('额度面板未读到有效用量；旧缓存未覆盖');
   }
 
+  function parseExpectedThreadTarget(threadUrl) {
+    let expected;
+    try {
+      expected = new URL(threadUrl);
+    } catch {
+      return null;
+    }
+    const allowedOrigin = new URL(cleanOrigin).origin;
+    if (expected.origin !== allowedOrigin || expected.username || expected.password) return null;
+    if (!/^\/thread\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(expected.pathname)) {
+      return null;
+    }
+    return { origin: expected.origin, pathname: expected.pathname.toLowerCase() };
+  }
+
+  async function verifyBoundThreadUrl(page, threadUrl) {
+    const expected = parseExpectedThreadTarget(threadUrl);
+    if (!expected) {
+      const err = new MuseGenerationError('绑定的 Muse 会话地址无效或不受信任，已中止操作。');
+      err.code = 'thread_mismatch';
+      throw err;
+    }
+    const currentHref = await page.js('location.href').catch(() => '');
+    let actual = null;
+    try {
+      actual = new URL(String(currentHref || ''));
+    } catch {
+      actual = null;
+    }
+    if (!actual || actual.origin !== expected.origin || actual.pathname.toLowerCase() !== expected.pathname) {
+      const err = new MuseGenerationError('Muse 会话页面与当前绑定对话不一致，已中止操作。');
+      err.code = 'thread_mismatch';
+      throw err;
+    }
+  }
+
   async function hydrateExistingThread(page, { expectedBubbleCount = 0, expectedMediaCount = 0, signal } = {}) {
     const hydrateDeadline = Date.now() + 12_000;
     let lastSnap = '';
@@ -2488,16 +3146,14 @@ export function createMuseEngine(storageRoot, {
       const snapRaw = await page.js(`(function(){
         var scope = document.querySelector('main,[class*="chat-scroll"],[class*="hatch-chat-scroll"]') || document.body;
         var agentBs = [].slice.call(scope.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
-          .filter(function(b){ return /hatch-agent-bubble-bg/.test(b.className || ''); }).length;
-        var attContainers = [].slice.call(document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"]'))
+          .filter(function(b){ return /hatch-agent-bubble-bg/.test(b.className || '') && !b.closest('aside,nav,[role="navigation"],header,footer,form'); }).length;
+        var attContainers = [].slice.call(scope.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"]'))
           .filter(function(a){ return a.dataset.testid !== 'hatch-chat-attachment-presentation-file'
-            && !a.closest('form, [class*=chat-user-bubble], [class*="group/msg"]'); });
-        var slots = attContainers.flatMap(function(a){
-          var cards = Array.from(a.querySelectorAll('[data-hatch-video-wrapper]'));
-          return cards.length ? cards : [a];
-        });
+            && !a.closest('aside,nav,[role="navigation"],header,footer,form,[class*=chat-user-bubble],[class*="group/msg"]'); });
+        ${MEDIA_SLOTS_JS}
+        var slots = attContainers.flatMap(__museMediaSlots);
         var loadedAtts = slots.filter(function(a){
-          var m = a.querySelector('video,img');
+          var m = a.matches('img,video') ? a : a.querySelector('video,img');
           return Boolean(a.dataset.hatchVideoPoster || (m && (m.currentSrc || m.src)));
         }).length;
         return JSON.stringify([agentBs, slots.length, loadedAtts]);
@@ -2510,41 +3166,235 @@ export function createMuseEngine(storageRoot, {
     }
   }
 
+  const LIVE_GUARD_JS = `(function(extraStopSelectors, extraDangerKeywords){
+    ${STOP_BUTTON_FN}
+    ${APPROVAL_SCAN_FN}
+    var generating = Boolean(__findStopButton(Array.isArray(extraStopSelectors) ? extraStopSelectors : []));
+    var pendingApproval = __scanPendingApproval(Array.isArray(extraDangerKeywords) ? extraDangerKeywords : []);
+    return JSON.stringify({
+      generating: generating,
+      pendingApproval: pendingApproval && pendingApproval.detected ? pendingApproval : null
+    });
+  })`;
+
+  function guardError(status, pendingApproval = null, { sent = false } = {}) {
+    const msg = status === 'pending_approval'
+      ? (sent
+          ? 'Muse 正在等待工具权限确认，已中止本次结果交付，请处理或同步后再试。'
+          : 'Muse 上一轮回复正在等待工具权限确认，已暂停发送本轮消息，请处理或同步后再试。')
+      : status === 'guard_check_failed'
+        ? (sent
+            ? '无法确认 Muse 最终审批或生成状态，已中止本次结果交付，请稍后同步查看。'
+            : '无法确认 Muse 当前页面状态，已暂停发送本轮消息，请重试。')
+        : (sent
+            ? 'Muse 仍在生成中，已中止本次结果交付，请等待完成后再试。'
+            : 'Muse 上一轮回复仍在生成中，已暂停发送本轮消息，请等待完成后再试。');
+    const err = new MuseGenerationError(msg);
+    err.code = status;
+    err.promptSent = sent;
+    err.pendingApproval = pendingApproval || null;
+    return err;
+  }
+
+  function validGuardState(state) {
+    return typeof state?.generating === 'boolean' && (state.pendingApproval === null ||
+      (state.pendingApproval?.detected === true && !Array.isArray(state.pendingApproval)));
+  }
+
+  async function readLiveGuardState(page, extraStopSelectors = [], extraDangerKeywords = [], { retries = 2, retryDelayMs = 150 } = {}) {
+    const expr = `${LIVE_GUARD_JS}(${JSON.stringify(extraStopSelectors || [])}, ${JSON.stringify(extraDangerKeywords || [])})`;
+    let lastCode = 'guard_eval_failed';
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      let raw;
+      try {
+        raw = await page.js(expr);
+      } catch (err) {
+        if (err instanceof MuseCancelledError) throw err;
+        lastCode = 'guard_eval_failed';
+        if (attempt < retries) await delay(retryDelayMs);
+        continue;
+      }
+      if (typeof raw !== 'string' || !raw.trim()) {
+        lastCode = 'guard_empty_response';
+        if (attempt < retries) await delay(retryDelayMs);
+        continue;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (!validGuardState(parsed)) {
+          lastCode = 'guard_bad_format';
+          if (attempt < retries) await delay(retryDelayMs);
+          continue;
+        }
+        return {
+          ok: true,
+          generating: parsed.generating,
+          pendingApproval: parsed.pendingApproval?.detected ? parsed.pendingApproval : null
+        };
+      } catch {
+        lastCode = 'guard_bad_json';
+        if (attempt < retries) await delay(retryDelayMs);
+      }
+    }
+    return { ok: false, errorCode: lastCode, generating: false, pendingApproval: null };
+  }
+
   async function collectUnsyncedFromPage(page, {
-    expectedBubbleCount = 0, expectedMediaCount = 0, expectedTotalMediaCount,
-    knownHashSet, uploadHashes, turnDownloadDir, signal
+    expectedBubbleCount = 0, expectedMediaCount = 0, expectedTotalMediaCount, expectedCursor = null,
+    excludeGaps = [], knownHashSet, uploadHashes, turnDownloadDir, extraStopSelectors = [], extraDangerKeywords = [],
+    verifyThread = null, signal
   }) {
     const totalKnownMedia = Number.isFinite(Number(expectedTotalMediaCount))
       ? Number(expectedTotalMediaCount)
       : expectedMediaCount;
-    const raw = await page.js(`${COLLECT_UNSYNCED_JS}(${expectedBubbleCount}, ${totalKnownMedia})`).catch(() => null);
-    if (!raw) return { catchUp: null, totalBubbles: expectedBubbleCount };
-    const snap = JSON.parse(raw);
+    const args = [
+      expectedBubbleCount,
+      totalKnownMedia,
+      expectedCursor || null,
+      extraStopSelectors || [],
+      extraDangerKeywords || [],
+      Array.isArray(excludeGaps) ? excludeGaps : []
+    ].map(v => JSON.stringify(v)).join(', ');
+    // 补拉快照包含审批结果。无法读取时不能把它当成普通历史未匹配而继续发送。
+    const evalCollect = async () => {
+      try {
+        const raw = await page.js(`${COLLECT_UNSYNCED_JS}(${args})`);
+        const snapshot = JSON.parse(raw);
+        if (validGuardState(snapshot)) return snapshot;
+      } catch (err) {
+        if (err instanceof MuseCancelledError) throw err;
+      }
+      throw guardError('guard_check_failed');
+    };
+    let snap = await evalCollect();
+    // P2-03: If cursor anchor was unmounted or history is unexpectedly empty, try scrolling up to load overlapping history before failing.
+    if (snap.cursorMatched === false) {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        if (signal?.aborted) throw new MuseCancelledError();
+        await verifyThread?.();
+        const scrolled = await page.js(`(function(){
+          var sc = window.__lumaScrollEl || document.querySelector('[class*="chat-scroll"],[class*="hatch-chat-scroll"],main') || document.scrollingElement || document.body;
+          if (!sc) return false;
+          var prevTop = sc.scrollTop;
+          sc.scrollTop = 0;
+          sc.dispatchEvent(new Event('scroll', { bubbles: true }));
+          if (document.scrollingElement && document.scrollingElement !== sc) {
+            document.scrollingElement.scrollTop = 0;
+            window.dispatchEvent(new Event('scroll'));
+          }
+          return prevTop > 0 || sc.scrollHeight > sc.clientHeight;
+        })()`).catch(() => false);
+        await delay(300);
+        snap = await evalCollect();
+        if (snap.cursorMatched !== false || snap.pendingApproval?.detected || snap.generating) break;
+        if (!scrolled && attempt >= 1) break;
+      }
+      await page.js(SCROLL_BOTTOM_JS).catch(() => {});
+      if (snap.cursorMatched === false) {
+        return {
+          status: 'error',
+          catchUp: null,
+          totalBubbles: expectedBubbleCount,
+          cursor: null,
+          errorCode: 'cursor_unmatched'
+        };
+      }
+    }
+    if (snap.pendingApproval?.detected) {
+      return {
+        status: 'pending_approval',
+        pendingApproval: snap.pendingApproval,
+        catchUp: null,
+        totalBubbles: expectedBubbleCount,
+        cursor: null
+      };
+    }
+    if (snap.generating) {
+      return {
+        status: 'generating',
+        catchUp: null,
+        totalBubbles: expectedBubbleCount,
+        cursor: null
+      };
+    }
+    const guardFn = async () => {
+      const live = await readLiveGuardState(page, extraStopSelectors, extraDangerKeywords);
+      if (!live.ok) throw guardError('guard_check_failed', null, { sent: false });
+      if (live.pendingApproval?.detected) throw guardError('pending_approval', live.pendingApproval);
+      if (live.generating) throw guardError('generating', null);
+    };
     const totalBubbles = Number.isFinite(Number(snap.totalBubbles)) ? Number(snap.totalBubbles) : expectedBubbleCount;
+    const cursor = snap.cursor || null;
+    const remainingGaps = Array.isArray(snap.remainingGaps) ? snap.remainingGaps : excludeGaps;
     const text = String(snap.text || '').trim();
     const candidateAtts = Array.isArray(snap.attachments) ? snap.attachments : [];
-    if (!text && !candidateAtts.length) return { catchUp: null, totalBubbles };
-    const extracted = candidateAtts.length
-      ? await extractMuseReplyMedia(page, candidateAtts, turnDownloadDir, {
-          uploadHashes, knownHashSet, baseUserCount: 0, signal
-        })
-      : { media: [], missing: 0, missingVideo: 0, missingByStage: {} };
+    if (!text && !candidateAtts.length) {
+      await verifyThread?.();
+      const postGuard = await readLiveGuardState(page, extraStopSelectors, extraDangerKeywords);
+      if (!postGuard.ok) {
+        throw guardError('guard_check_failed');
+      }
+      if (postGuard.pendingApproval?.detected) {
+        return { status: 'pending_approval', pendingApproval: postGuard.pendingApproval, catchUp: null, totalBubbles: expectedBubbleCount, cursor: null };
+      }
+      if (postGuard.generating) {
+        return { status: 'generating', catchUp: null, totalBubbles: expectedBubbleCount, cursor: null };
+      }
+      return { status: 'ok', catchUp: null, totalBubbles, cursor, remainingGaps };
+    }
+    let extracted;
+    try {
+      extracted = candidateAtts.length
+        ? await extractMuseReplyMedia(page, candidateAtts, turnDownloadDir, {
+            uploadHashes, knownHashSet, baseUserCount: 0, verifyThread, guardFn, signal
+          })
+        : { media: [], missing: 0, missingVideo: 0, missingByStage: {} };
+      await verifyThread?.();
+      await guardFn();
+    } catch (err) {
+      if (extracted?.media?.length) {
+        await Promise.all(extracted.media.map(item => item?.tempPath ? unlink(item.tempPath).catch(() => {}) : null));
+      }
+      if (err instanceof MuseCancelledError || err?.code === 'thread_mismatch' || err?.code === 'guard_check_failed') throw err;
+      if (err?.code === 'pending_approval' || err?.code === 'generating') {
+        return {
+          status: err.code,
+          pendingApproval: err.pendingApproval || null,
+          catchUp: null,
+          totalBubbles: expectedBubbleCount,
+          cursor: null
+        };
+      }
+      return {
+        status: 'error',
+        catchUp: null,
+        totalBubbles: expectedBubbleCount,
+        cursor: null,
+        errorCode: 'collect_media_failed'
+      };
+    }
     for (const item of extracted.media) {
       if (item?.sha256) knownHashSet.add(item.sha256);
     }
-    if (snap.scanAllFallback && !extracted.media.length) return { catchUp: null, totalBubbles };
-    if (!text && !extracted.media.length && (snap.scanAllFallback || !extracted.missing)) {
-      return { catchUp: null, totalBubbles };
+    const reportMissing = !snap.scanAllFallback || (snap.hasUnseenMedia && !expectedCursor?.retryMedia);
+    if (cursor && extracted.missing) {
+      cursor.mediaIdentities = [];
+      cursor.retryMedia = true;
+    }
+    if (!text && !extracted.media.length && (!reportMissing || !extracted.missing)) {
+      return { status: 'ok', catchUp: null, totalBubbles, cursor, remainingGaps };
     }
     return {
+      status: 'ok',
       totalBubbles,
+      cursor, remainingGaps,
       catchUp: {
         text,
         museBubbleCount: totalBubbles,
         media: extracted.media,
-        missing: snap.scanAllFallback ? 0 : extracted.missing,
-        missingVideo: snap.scanAllFallback ? 0 : extracted.missingVideo,
-        missingByStage: snap.scanAllFallback ? {} : extracted.missingByStage,
+        missing: reportMissing ? extracted.missing : 0,
+        missingVideo: reportMissing ? extracted.missingVideo : 0,
+        missingByStage: reportMissing ? extracted.missingByStage : {},
         scannedAttCount: candidateAtts.length
       }
     };
@@ -2678,6 +3528,8 @@ export function createMuseEngine(storageRoot, {
       route = null,
       threadUrl,
       expectedBubbleCount = 0,
+      expectedCursor = null,
+      excludeGaps = [],
       expectedMediaCount = 0,
       expectedTotalMediaCount,
       knownMediaHashes = [],
@@ -2710,7 +3562,9 @@ export function createMuseEngine(storageRoot, {
         }
 
         if (threadUrl) {
+          await verifyBoundThreadUrl(page, threadUrl);
           await hydrateExistingThread(page, { expectedBubbleCount, expectedMediaCount, signal });
+          await verifyBoundThreadUrl(page, threadUrl);
         }
 
         if (signal?.aborted) throw new MuseCancelledError();
@@ -2719,26 +3573,75 @@ export function createMuseEngine(storageRoot, {
         const knownHashSet = new Set(threadUrl ? (knownMediaHashes || []).filter(Boolean) : []);
         const uploadHashes = new Set((knownUploadHashes || []).filter(Boolean));
         let catchUp = null;
-        if (threadUrl && expectedBubbleCount > 0) {
+        let catchUpFailed = false;
+        let remainingGaps = excludeGaps;
+        let catchUpStatus = 'ok';
+        let postCatchUpCursor = expectedCursor || null;
+        let postCatchUpBubbleCount = Number.isFinite(Number(expectedBubbleCount)) ? Number(expectedBubbleCount) : 0;
+        let ranCatchUp = false;
+        const extraStopSelectors = overrides.stopButtonSelectors || [];
+        const extraDangerKeywords = overrides.extraDangerKeywords || [];
+        const verifyBound = threadUrl ? () => verifyBoundThreadUrl(page, threadUrl) : null;
+        if (threadUrl && (expectedBubbleCount > 0 || expectedCursor)) {
+          ranCatchUp = true;
           const synced = await collectUnsyncedFromPage(page, {
-            expectedBubbleCount, expectedMediaCount, expectedTotalMediaCount,
-            knownHashSet, uploadHashes, turnDownloadDir, signal
-          }).catch(err => {
-            if (err instanceof MuseCancelledError) throw err;
-            return { catchUp: null, totalBubbles: expectedBubbleCount };
+            expectedBubbleCount, expectedMediaCount, expectedTotalMediaCount, expectedCursor,
+            excludeGaps,
+            knownHashSet, uploadHashes, turnDownloadDir,
+            extraStopSelectors,
+            extraDangerKeywords,
+            verifyThread: verifyBound,
+            signal
           });
-          catchUp = synced.catchUp;
+          catchUpStatus = synced.status || 'ok';
+          if (catchUpStatus === 'pending_approval' || catchUpStatus === 'generating') {
+            throw guardError(catchUpStatus, synced.pendingApproval || null, { sent: false });
+          }
+          if (catchUpStatus !== 'ok') {
+            catchUpFailed = true;
+          } else {
+            remainingGaps = synced.remainingGaps;
+            catchUp = synced.catchUp;
+            if (synced.cursor) postCatchUpCursor = synced.cursor;
+            if (Number.isInteger(synced.totalBubbles)) postCatchUpBubbleCount = synced.totalBubbles;
+          }
+        }
+
+        if (threadUrl) {
+          await verifyBoundThreadUrl(page, threadUrl);
+        }
+        const preSendGuard = await readLiveGuardState(page, extraStopSelectors, extraDangerKeywords);
+        if (!preSendGuard.ok) {
+          throw guardError('guard_check_failed', null, { sent: false });
+        }
+        if (preSendGuard.pendingApproval?.detected) {
+          throw guardError('pending_approval', preSendGuard.pendingApproval, { sent: false });
+        }
+        if (preSendGuard.generating) {
+          throw guardError('generating', null, { sent: false });
         }
 
         const baseline = JSON.parse((await page.js(MARK_BASELINE_JS).catch(() => '{}')) || '{}');
         const baselineSrcs = new Set(Array.isArray(baseline.baselineSrcs) ? baseline.baselineSrcs : []);
         const baseUserCount = Number(baseline.baseUserCount || 0);
         const baseAgentCount = Number(baseline.baseAgentCount || 0);
+        if (!ranCatchUp) {
+          postCatchUpBubbleCount = baseAgentCount;
+          if (baseAgentCount > 0) {
+            const baseCursorRaw = await page.js(READ_BUBBLE_CURSOR_JS).catch(() => null);
+            if (baseCursorRaw) {
+              try { postCatchUpCursor = JSON.parse(baseCursorRaw); } catch {}
+            }
+          }
+        }
 
         if (attachments.length) await attachMuseReferences(page, refsDir, attachments, signal);
         for (const att of attachments) if (att.sha256) uploadHashes.add(att.sha256);
 
         if (signal?.aborted) throw new MuseCancelledError();
+        if (threadUrl) {
+          await verifyBoundThreadUrl(page, threadUrl);
+        }
         if (prompt) {
           await page.js(`(function(t){
             var ta = document.querySelector('textarea');
@@ -2757,6 +3660,17 @@ export function createMuseEngine(storageRoot, {
         const sendExpr = `${CLICK_SEND_JS}(${JSON.stringify(overrides.sendButtonSelectors || [])})`;
         while (Date.now() < sendDeadline) {
           if (signal?.aborted) throw new MuseCancelledError();
+          if (threadUrl) await verifyBoundThreadUrl(page, threadUrl);
+          const loopGuard = await readLiveGuardState(page, extraStopSelectors, extraDangerKeywords);
+          if (!loopGuard.ok) {
+            throw guardError('guard_check_failed', null, { sent: false });
+          }
+          if (loopGuard.pendingApproval?.detected) {
+            throw guardError('pending_approval', loopGuard.pendingApproval, { sent: false });
+          }
+          if (loopGuard.generating) {
+            throw guardError('generating', null, { sent: false });
+          }
           sent = await page.js(sendExpr).catch(() => 'error');
           if (sent === 'clicked') break;
           await delay(100);
@@ -2766,7 +3680,17 @@ export function createMuseEngine(storageRoot, {
         onProgress?.({ stage: 'streaming' });
 
         const transientWords = overrides.transientStatusWords?.length ? overrides.transientStatusWords : MUSE_TRANSIENT_STATUS_WORDS;
-        const { capturedThreadUrl, lastText, finalAtts, totalBubbles, exitReason, pendingKind } = await waitForMuseReply(page, {
+        const {
+          capturedThreadUrl,
+          lastText,
+          finalAtts,
+          totalBubbles,
+          cursor: replyCursor,
+          turnItems,
+          hasPreTurnUnsynced,
+          exitReason,
+          pendingKind
+        } = await waitForMuseReply(page, {
           threadUrl,
           baselineSrcs,
           baseUserCount,
@@ -2776,25 +3700,53 @@ export function createMuseEngine(storageRoot, {
           onProgress,
           autoApproveSafeTools,
           transientStatusWords: transientWords,
-          extraStopSelectors: overrides.stopButtonSelectors || [],
-          extraDangerKeywords: overrides.extraDangerKeywords || []
+          extraStopSelectors,
+          extraDangerKeywords,
+          preTurnCursor: catchUpFailed ? null : postCatchUpCursor,
+          preTurnBubbleCount: catchUpFailed ? null : postCatchUpBubbleCount
         });
+
+        const effectiveThreadUrl = threadUrl || capturedThreadUrl;
+        const verifyEffective = effectiveThreadUrl ? () => verifyBoundThreadUrl(page, effectiveThreadUrl) : null;
+        const postReplyGuard = async () => {
+          const live = await readLiveGuardState(page, extraStopSelectors, extraDangerKeywords);
+          if (!live.ok) throw guardError('guard_check_failed', null, { sent: true });
+          if (live.pendingApproval?.detected) throw guardError('pending_approval', live.pendingApproval, { sent: true });
+          if (live.generating) throw guardError('generating', null, { sent: true });
+        };
+        await verifyEffective?.();
+        await postReplyGuard();
 
         onProgress?.({ stage: 'downloading', text: lastText });
         const { media, missing, missingVideo, missingByStage } = await extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
-          uploadHashes, knownHashSet, baseUserCount, signal
+          uploadHashes, knownHashSet, baseUserCount, verifyThread: verifyEffective, guardFn: postReplyGuard, signal
         });
 
+        await verifyEffective?.();
+        await postReplyGuard();
         const quota = await readQuotaFromTurbopack(page, 2000).catch(() => null);
         const { cookies, expiries, entries, snapshotKind } = await readCookies(page);
+        await verifyEffective?.();
+        await postReplyGuard();
+        const effectiveCursor = hasPreTurnUnsynced ? (postCatchUpCursor || null) : (replyCursor || null);
+        const effectiveBubbleCount = hasPreTurnUnsynced ? postCatchUpBubbleCount : totalBubbles;
+        if (effectiveCursor && (missing || postCatchUpCursor?.retryMedia)) {
+          effectiveCursor.mediaIdentities = [];
+          effectiveCursor.retryMedia = true;
+        }
         return {
           threadUrl: capturedThreadUrl,
           text: lastText,
-          museBubbleCount: totalBubbles,
+          museBubbleCount: effectiveBubbleCount,
+          museSyncCursor: effectiveCursor,
+          hasPreTurnUnsynced: Boolean(hasPreTurnUnsynced),
+          deliveredBubbleItems: Array.isArray(turnItems) ? turnItems : [],
           exitReason,
           pendingKind,
           rawAttCount: finalAtts.length,
           catchUp,
+          catchUpFailed,
+          catchUpStatus, remainingGaps,
           missing,
           missingVideo,
           missingByStage,
@@ -2820,13 +3772,20 @@ export function createMuseEngine(storageRoot, {
       route = null,
       threadUrl,
       expectedBubbleCount = 0,
+      expectedCursor = null,
+      excludeGaps = [],
       expectedMediaCount = 0,
       expectedTotalMediaCount,
       knownMediaHashes = [],
       knownUploadHashes = [],
       signal
     }) {
-      if (!threadUrl) return { threadUrl: '', museBubbleCount: expectedBubbleCount, catchUp: null };
+      if (!threadUrl) return { threadUrl: '', museBubbleCount: expectedBubbleCount, museSyncCursor: null, catchUp: null, catchUpStatus: 'ok' };
+      if (!parseExpectedThreadTarget(threadUrl)) {
+        const err = new MuseGenerationError('绑定的 Muse 会话地址无效或不受信任，已中止同步。');
+        err.code = 'thread_mismatch';
+        throw err;
+      }
       const turnKey = randomUUID();
       const turnDownloadDir = join(downloadsDir, turnKey);
       const frozenRoute = route ?? account?.route ?? null;
@@ -2837,24 +3796,61 @@ export function createMuseEngine(storageRoot, {
         await applyCookies(page, account);
         await navigatePage(page, threadUrl, { route: frozenRoute });
         await waitWsReady(page, 30_000, signal);
+        await verifyBoundThreadUrl(page, threadUrl);
 
         await hydrateExistingThread(page, { expectedBubbleCount, expectedMediaCount, signal });
+        await verifyBoundThreadUrl(page, threadUrl);
 
         if (signal?.aborted) throw new MuseCancelledError();
         await page.js(SCROLL_BOTTOM_JS).catch(() => {});
         const knownHashSet = new Set((knownMediaHashes || []).filter(Boolean));
         const uploadHashes = new Set((knownUploadHashes || []).filter(Boolean));
-        const { catchUp, totalBubbles } = await collectUnsyncedFromPage(page, {
-          expectedBubbleCount, expectedMediaCount, expectedTotalMediaCount,
-          knownHashSet, uploadHashes, turnDownloadDir, signal
+        const extraStopSelectors = overrides.stopButtonSelectors || [];
+        const extraDangerKeywords = overrides.extraDangerKeywords || [];
+        const verifyBound = () => verifyBoundThreadUrl(page, threadUrl);
+        let { status, catchUp, totalBubbles, cursor, pendingApproval, remainingGaps } = await collectUnsyncedFromPage(page, {
+          expectedBubbleCount, expectedMediaCount, expectedTotalMediaCount, expectedCursor,
+          excludeGaps,
+          knownHashSet, uploadHashes, turnDownloadDir,
+          extraStopSelectors,
+          extraDangerKeywords,
+          verifyThread: verifyBound,
+          signal
         });
-        keepDownloadDir = Boolean(catchUp?.media?.length);
+        if (status === 'error') {
+          const err = new MuseGenerationError('同步 Muse 会话失败，已保留原同步进度。');
+          err.code = 'sync_collect_failed';
+          throw err;
+        }
+        await verifyBound();
         const quota = await readQuotaFromTurbopack(page, 2000).catch(() => null);
         const { cookies, expiries, entries, snapshotKind } = await readCookies(page);
+        await verifyBound();
+        if (status === 'ok') {
+          const postGuard = await readLiveGuardState(page, extraStopSelectors, extraDangerKeywords);
+          if (!postGuard.ok) {
+            throw guardError('guard_check_failed', null, { sent: false });
+          }
+          if (postGuard.pendingApproval?.detected) {
+            status = 'pending_approval';
+            pendingApproval = postGuard.pendingApproval;
+            catchUp = null;
+            cursor = null;
+          } else if (postGuard.generating) {
+            status = 'generating';
+            catchUp = null;
+            cursor = null;
+          }
+        }
+        keepDownloadDir = status === 'ok' && Boolean(catchUp?.media?.length);
         return {
           threadUrl,
-          museBubbleCount: totalBubbles,
-          catchUp,
+          museBubbleCount: status === 'ok' ? totalBubbles : expectedBubbleCount,
+          museSyncCursor: status === 'ok' ? cursor : null,
+          catchUp: status === 'ok' ? catchUp : null,
+          catchUpStatus: status,
+          remainingGaps: status === 'ok' ? remainingGaps : excludeGaps,
+          pendingApproval: pendingApproval || null,
           quota,
           rotatedCookies: cookies,
           rotatedExpiries: expiries,
@@ -3005,7 +4001,7 @@ async function triggerMuseFileDownload(page, attachment, baseUserCount, signal, 
 }
 
 export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
-  uploadHashes = new Set(), knownHashSet = new Set(), baseUserCount = 0, signal
+  uploadHashes = new Set(), knownHashSet = new Set(), baseUserCount = 0, verifyThread = null, guardFn = null, signal
 } = {}) {
   async function waitDownloadFile(beforeFiles, triggerFn, timeoutMs = 180_000) {
     const downloads = new Map();
@@ -3140,43 +4136,273 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
     let outH = Number(att.h || 0) || null;
     let domDuration = Number.isFinite(att.dur) && att.dur > 0 ? att.dur : null;
     let viewerOpened = false;
+    let markedPreexistingDialogs = false;
 
     if (!isVideo && att.src && Math.max(outW || 0, outH || 0) < 1000) {
-      const opened = await page.js(`(function(src){
-        var allImgs = [...document.querySelectorAll('img')].filter(function(m){ return (m.currentSrc || m.src || '') === src; });
+      const openedRaw = await page.js(`(function(src){
+        var scope = document.querySelector('main,[class*="chat-scroll"],[class*="hatch-chat-scroll"]') || document.body;
+        var excludedSel = 'aside,nav,[role="navigation"],header,footer,form,[class*=chat-user-bubble],[class*="group/msg"]';
+        var allImgs = [...scope.querySelectorAll('img')].filter(function(m){
+          return !m.closest(excludedSel) && (m.currentSrc || m.src || '') === src;
+        });
         var img = allImgs.find(function(m){ return !m.closest('[data-luma-baseline="1"]') && !m.hasAttribute('data-luma-baseline'); }) || allImgs[0];
-        if (!img) return 'no-thumb';
+        if (!img) return JSON.stringify({ status: 'no-thumb' });
         var box = img.closest('[data-testid^="hatch-chat-attachment-presentation-"]');
         var b = img.closest('button,[role=button]');
-        if (!b || !box || !box.contains(b)) return 'no-btn';
+        if (!b || !box || !box.contains(b)) return JSON.stringify({ status: 'no-btn' });
+        var attrNames = ['data-attachment-id', 'data-media-id', 'data-asset-id', 'data-image-id', 'data-file-id'];
+        var attrIds = [];
+        [b, box, img].forEach(function(node){
+          attrNames.forEach(function(k){
+            var v = (node.getAttribute(k) || '').trim();
+            if (v && attrIds.indexOf(v) < 0) attrIds.push(v);
+          });
+        });
+        var controlsIds = [b.getAttribute('aria-controls'), b.getAttribute('aria-owns'), box.getAttribute('aria-controls')]
+          .filter(Boolean)
+          .flatMap(function(v){ return String(v).trim().split(/\\s+/); })
+          .filter(Boolean);
+        var hints = {
+          controlsIds: Array.from(new Set(controlsIds)),
+          attrIds: attrIds,
+          alt: (img.getAttribute('alt') || b.getAttribute('aria-label') || '').trim(),
+          src: src
+        };
+        document.querySelectorAll('[role="dialog"],[aria-modal="true"]').forEach(function(d){
+          d.setAttribute('data-luma-preexisting-dialog', '1');
+        });
         b.click();
-        return 'clicked';
-      })(${JSON.stringify(att.src)})`).catch(() => 'err');
+        return JSON.stringify({ status: 'clicked', hints: hints });
+      })(${JSON.stringify(att.src)})`).catch(() => '');
+      const openedInfo = openedRaw ? (() => { try { return JSON.parse(openedRaw); } catch { return null; } })() : null;
 
-      if (opened === 'clicked') {
-        viewerOpened = true;
+      if (openedInfo?.status === 'clicked') {
+        markedPreexistingDialogs = true;
         let best = null;
         let stable = 0;
+        let ambiguousCount = 0;
+        let sawAmbiguous = false;
+        let firstUnmatchedAt = 0;
         const deadline = Date.now() + 18_000;
         while (Date.now() < deadline) {
+          if (signal?.aborted) throw new MuseCancelledError();
+          await verifyThread?.();
+          await guardFn?.();
           await delay(450);
-          const raw = await page.js(`(function(src, minW, excluded){
+          await verifyThread?.();
+          await guardFn?.();
+          const raw = await page.js(`(function(src, minW, excluded, hints){
             var skip = new Set(excluded);
-            var best = null;
-            document.querySelectorAll('img').forEach(function(m){
-              var s = m.currentSrc || m.src || '';
-              if (!s || s === src || skip.has(s) || !m.complete || !(m.naturalWidth > minW)) return;
-              if (m.closest('[data-testid^="hatch-chat-attachment-presentation-"]')) return;
-              var area = m.naturalWidth * m.naturalHeight;
-              if (!best || area > best.area) best = { src: s, w: m.naturalWidth, h: m.naturalHeight, area: area };
+            var rawDialogs = Array.from(document.querySelectorAll('[role="dialog"]:not([data-luma-preexisting-dialog]),[aria-modal="true"]:not([data-luma-preexisting-dialog])'))
+              .filter(function(d){
+                if (d.closest('[hidden],[inert],[aria-hidden="true"],aside,nav,[role="navigation"],header,footer')) return false;
+                if (!d.getClientRects().length || getComputedStyle(d).visibility === 'hidden') return false;
+                return true;
+              });
+            var dialogs = rawDialogs.filter(function(d){
+              return !rawDialogs.some(function(other){ return other !== d && other.contains(d); });
             });
-            return best ? JSON.stringify(best) : '';
-          })(${JSON.stringify(att.src)}, ${outW || 0}, ${JSON.stringify([...viewerSrcSet])})`).catch(() => '');
-          const cur = raw ? JSON.parse(raw) : null;
-          if (!cur) continue;
+            if (!dialogs.length) return JSON.stringify({ hasDialog: false, best: null, ambiguous: false, waitingForBound: false, sawUnmatchedDialog: false });
+            function urlStem(u) {
+              try {
+                var p = new URL(u, location.href).pathname || '';
+                var base = p.split('/').filter(Boolean).pop() || '';
+                base = base.replace(/\\.[a-z0-9]{2,5}$/i, '').replace(/[_-]?(?:thumb|thumbnail|small|sm|preview|mini|w\\d+|h\\d+|\\d+x\\d+)$/i, '');
+                return base.length >= 4 && !/^(?:image|img|photo|file|media|preview|asset|output)$/i.test(base) ? base.toLowerCase() : '';
+              } catch (e) {
+                return '';
+              }
+            }
+            var genericAltRe = /^(?:image|img|photo|picture|preview|thumbnail|view|open|close|图片|图像|预览|缩略图|查看大图|查看)$/i;
+            var hintAlt = hints && hints.alt && hints.alt.length >= 3 && !genericAltRe.test(hints.alt) ? hints.alt.toLowerCase() : '';
+            var hintStem = hints && hints.src ? urlStem(hints.src) : '';
+            var controlsIds = Array.isArray(hints?.controlsIds) ? hints.controlsIds : [];
+            var attrIds = Array.isArray(hints?.attrIds) ? hints.attrIds : [];
+            var attrNames = ['data-attachment-id', 'data-media-id', 'data-asset-id', 'data-image-id', 'data-file-id'];
+            function imageIdentity(node, dialog) {
+              var matched = false;
+              for (var cur = node; cur; cur = cur.parentElement) {
+                if (cur.matches('[aria-current="false"],[aria-selected="false"],[data-active="false"],[data-selected="false"]')) return -1;
+                for (var ai = 0; ai < attrNames.length && attrIds.length; ai++) {
+                  var v = (cur.getAttribute(attrNames[ai]) || '').trim();
+                  if (!v) continue;
+                  if (attrIds.indexOf(v) < 0) return -1;
+                  if (cur !== dialog) matched = true;
+                }
+                if (cur === dialog) break;
+              }
+              return matched ? 1 : 0;
+            }
+            function nodeIsSelected(node, stopAt) {
+              var cur = node;
+              while (cur && cur !== stopAt) {
+                if (cur.getAttribute) {
+                  if (cur.getAttribute('aria-current') === 'true' ||
+                      cur.getAttribute('aria-selected') === 'true' ||
+                      cur.getAttribute('data-active') === 'true' ||
+                      cur.getAttribute('data-selected') === 'true') {
+                    return true;
+                  }
+                }
+                cur = cur.parentElement;
+              }
+              return false;
+            }
+            function hasStrongMatch(dlg) {
+              if (controlsIds.length && dlg.id && controlsIds.indexOf(dlg.id) >= 0) return true;
+              if (attrIds.length) {
+                for (var ai = 0; ai < attrNames.length; ai++) {
+                  var k = attrNames[ai];
+                  var selfVal = (dlg.getAttribute(k) || '').trim();
+                  if (selfVal && attrIds.indexOf(selfVal) >= 0) return true;
+                  var els = dlg.querySelectorAll('[' + k + ']');
+                  for (var ei = 0; ei < els.length; ei++) {
+                    var v = (els[ei].getAttribute(k) || '').trim();
+                    if (v && attrIds.indexOf(v) >= 0) return true;
+                  }
+                }
+              }
+              return false;
+            }
+            function hasContentMatch(dlg) {
+              var imgs = Array.from(dlg.querySelectorAll('img'));
+              if (imgs.some(function(m){ return (m.currentSrc || m.src || '') === src; })) return true;
+              if (hintStem && imgs.some(function(m){ return urlStem(m.currentSrc || m.src || '') === hintStem; })) return true;
+              if (hintAlt) {
+                var dlgLabel = (dlg.getAttribute('aria-label') || '').trim().toLowerCase();
+                if (dlgLabel && dlgLabel.indexOf(hintAlt) >= 0) return true;
+                if (imgs.some(function(m){
+                  var a = (m.getAttribute('alt') || '').trim().toLowerCase();
+                  return a && a === hintAlt;
+                })) return true;
+              }
+              return false;
+            }
+            var hasExplicitBinding = controlsIds.length > 0 || attrIds.length > 0;
+            var targetDialog = null;
+            if (hasExplicitBinding) {
+              var strongMatches = dialogs.filter(hasStrongMatch);
+              if (strongMatches.length === 1) {
+                targetDialog = strongMatches[0];
+              } else if (strongMatches.length > 1) {
+                return JSON.stringify({ hasDialog: true, best: null, ambiguous: true, waitingForBound: false, sawUnmatchedDialog: true });
+              } else {
+                // Explicit control/attachment binding exists, but the bound dialog is not mounted yet.
+                return JSON.stringify({ hasDialog: false, best: null, ambiguous: false, waitingForBound: true, sawUnmatchedDialog: true });
+              }
+            } else if (dialogs.length === 1) {
+              targetDialog = dialogs[0];
+            } else {
+              var contentMatches = dialogs.filter(hasContentMatch);
+              if (contentMatches.length === 1) {
+                targetDialog = contentMatches[0];
+              } else {
+                return JSON.stringify({ hasDialog: true, best: null, ambiguous: true, waitingForBound: false, sawUnmatchedDialog: true });
+              }
+            }
+            var candidatesBySrc = new Map();
+            targetDialog.querySelectorAll('img').forEach(function(m){
+              var s = m.currentSrc || m.src || '';
+              if (m.closest('[hidden],[inert],[aria-hidden="true"],[data-testid^="hatch-chat-attachment-presentation-"]')) return;
+              var identity = imageIdentity(m, targetDialog);
+              if (identity < 0) return;
+              var ready = s && s !== src && !skip.has(s) && m.complete && m.naturalWidth > minW &&
+                m.getClientRects().length && getComputedStyle(m).visibility !== 'hidden';
+              var area = m.naturalWidth * m.naturalHeight;
+              var info = {
+                el: m,
+                src: s,
+                w: m.naturalWidth,
+                h: m.naturalHeight,
+                area: area,
+                ready: Boolean(ready),
+                attrMatch: identity > 0,
+                selectedMatch: nodeIsSelected(m, targetDialog),
+                stemMatch: Boolean(hintStem && urlStem(s) === hintStem),
+                altMatch: Boolean(hintAlt && (m.getAttribute('alt') || '').trim().toLowerCase() === hintAlt)
+              };
+              // 不让加载较快的邻图抢占尚未就绪的目标位置。
+              var key = ready ? s : m;
+              var prev = candidatesBySrc.get(key);
+              if (!prev || area > prev.area || (info.attrMatch && !prev.attrMatch) || (info.selectedMatch && !prev.selectedMatch)) {
+                candidatesBySrc.set(key, info);
+              }
+            });
+            var candidates = Array.from(candidatesBySrc.values());
+            if (!candidates.length) {
+              return JSON.stringify({ hasDialog: true, best: null, ambiguous: false, waitingForBound: false, sawUnmatchedDialog: false });
+            }
+            var chosen = null;
+            if (candidates.length === 1) {
+              chosen = candidates[0];
+            } else {
+              var byAttr = candidates.filter(function(c){ return c.attrMatch; });
+              if (byAttr.length === 1) chosen = byAttr[0];
+              if (!chosen) {
+                var bySel = candidates.filter(function(c){ return c.selectedMatch; });
+                if (bySel.length === 1) chosen = bySel[0];
+              }
+              if (!chosen) {
+                var byAffinity = candidates.filter(function(c){ return c.stemMatch || c.altMatch; });
+                if (byAffinity.length === 1) chosen = byAffinity[0];
+              }
+              if (!chosen) {
+                return JSON.stringify({ hasDialog: true, best: null, ambiguous: true, waitingForBound: false, sawUnmatchedDialog: false });
+              }
+            }
+            return JSON.stringify({
+              hasDialog: true,
+              best: chosen.ready ? { src: chosen.src, w: chosen.w, h: chosen.h, area: chosen.area } : null,
+              ambiguous: false,
+              waitingForBound: false,
+              sawUnmatchedDialog: false
+            });
+          })(${JSON.stringify(att.src)}, ${outW || 0}, ${JSON.stringify([...viewerSrcSet])}, ${JSON.stringify(openedInfo.hints || null)})`).catch(() => '');
+          const parsed = raw ? JSON.parse(raw) : null;
+          if (parsed?.hasDialog) viewerOpened = true;
+          if (parsed?.waitingForBound) {
+            if (parsed.sawUnmatchedDialog && !firstUnmatchedAt) firstUnmatchedAt = Date.now();
+            best = null;
+            stable = 0;
+            if (firstUnmatchedAt && Date.now() - firstUnmatchedAt >= 3500) {
+              sawAmbiguous = true;
+              break;
+            }
+            continue;
+          }
+          if (parsed?.ambiguous) {
+            sawAmbiguous = true;
+            ambiguousCount++;
+            best = null;
+            stable = 0;
+            if (ambiguousCount >= 2) break;
+            continue;
+          }
+          ambiguousCount = 0;
+          const cur = parsed?.best || null;
+          if (!cur) {
+            best = null;
+            stable = 0;
+            if (viewerOpened && !firstUnmatchedAt) firstUnmatchedAt = Date.now();
+            if (firstUnmatchedAt && Date.now() - firstUnmatchedAt >= 5000) break;
+            continue;
+          }
+          firstUnmatchedAt = 0;
           if (best && cur.src === best.src) stable++;
           else { best = cur; stable = 0; }
           if (stable >= 2) break;
+        }
+        if (stable < 2 && (viewerOpened || sawAmbiguous || firstUnmatchedAt || openedInfo.hints?.controlsIds?.length || openedInfo.hints?.attrIds?.length)) {
+          if (markedPreexistingDialogs) {
+            await page.js('document.querySelectorAll("[data-luma-preexisting-dialog]").forEach(function(d){ d.removeAttribute("data-luma-preexisting-dialog"); })').catch(() => {});
+          }
+          if (viewerOpened) {
+            await page.js(`(function(){
+              var t = document.activeElement || document.body;
+              t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+            })()`).catch(() => {});
+          }
+          return null;
         }
         if (best?.src) {
           selectedSrc = best.src;
@@ -3192,8 +4418,9 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
       if (att.previewVideo) {
         viewerOpened = await page.js(`((index, poster) => {
           if (document.querySelector('[role=dialog],[aria-modal=true]')) return false;
+          const scope = document.querySelector('main,[class*="chat-scroll"],[class*="hatch-chat-scroll"]') || document.body;
           const card = document.querySelectorAll('[data-hatch-video-wrapper]')[index];
-          if (!card || card.closest('[data-luma-baseline],form,[class*=chat-user-bubble]')) return false;
+          if (!card || !scope.contains(card) || card.closest('[data-luma-baseline],aside,nav,[role="navigation"],header,footer,form,[class*=chat-user-bubble],[class*="group/msg"]')) return false;
           const img = card.querySelector('img');
           if ((img?.currentSrc || img?.src || card.dataset.hatchVideoPoster) !== poster) return false;
           card.click();
@@ -3206,7 +4433,11 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
         while (Date.now() < deadline) {
           if (signal?.aborted) throw new MuseCancelledError();
           const video = await page.js(`(retry => {
-            const dialog = document.querySelector('[role=dialog],[aria-modal=true]');
+            const rawDialogs = Array.from(document.querySelectorAll('[role=dialog],[aria-modal=true]'))
+              .filter(d => !d.closest('[hidden],[inert],[aria-hidden="true"],aside,nav,[role="navigation"],header,footer') && d.getClientRects().length > 0 && getComputedStyle(d).visibility !== 'hidden');
+            const dialogs = rawDialogs.filter(d => !rawDialogs.some(other => other !== d && other.contains(d)));
+            if (dialogs.length > 1) return { ambiguous: true };
+            const dialog = dialogs[0] || null;
             const v = dialog?.querySelector('video');
             if (retry) {
               const selected = Array.from(dialog?.querySelectorAll('button[aria-label]') || [])
@@ -3218,6 +4449,7 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
             if (!v || !v.readyState || !v.videoWidth) return null;
             return { src: v.currentSrc || v.src, w: v.videoWidth, h: v.videoHeight, dur: v.duration };
           })(${JSON.stringify(retry)})`);
+          if (video?.ambiguous) return null;
           if (video?.failed && !retry) {
             retry = await reloadMuseVideoPreview(page);
             if (!retry) return null;
@@ -3234,6 +4466,8 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
         }
       }
       if (!selectedSrc) return null;
+      await verifyThread?.();
+      await guardFn?.();
       // Check blob size in-page before base64 encoding; large images & all videos use native Chromium downloads.
       if (!isVideo) {
         const probeRaw = await page.js(`(async function(src, maxBytes){
@@ -3270,7 +4504,11 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
       const anchorName = randomUUID();
       const downloadedPath = await waitDownloadFile(beforeFiles, async () => {
         const action = await page.js(`(function(src, fallbackSrc){
-          var allMedia = [...document.querySelectorAll('img,video')].filter(function(m){ return (m.currentSrc || m.src || '') === fallbackSrc; });
+          var scope = document.querySelector('main,[class*="chat-scroll"],[class*="hatch-chat-scroll"]') || document.body;
+          var excludedSel = 'aside,nav,[role="navigation"],header,footer,form,[class*=chat-user-bubble],[class*="group/msg"]';
+          var allMedia = [...scope.querySelectorAll('img,video')].filter(function(m){
+            return !m.closest(excludedSel) && (m.currentSrc || m.src || '') === fallbackSrc;
+          });
           var media = allMedia.find(function(m){ return !m.closest('[data-luma-baseline="1"]') && !m.hasAttribute('data-luma-baseline'); }) || allMedia[0];
           var node = media && media.closest('[data-testid^="hatch-chat-attachment-presentation-"]');
           if (node) {
@@ -3325,10 +4563,13 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
         })()`).catch(() => {});
         const closeDeadline = Date.now() + 3000;
         while (Date.now() < closeDeadline) {
-          const open = await page.js("!!document.querySelector('[role=dialog],[aria-modal=true]')").catch(() => false);
+          const open = await page.js("!!document.querySelector('[role=dialog]:not([data-luma-preexisting-dialog]),[aria-modal=true]:not([data-luma-preexisting-dialog])')").catch(() => false);
           if (!open) break;
           await delay(150);
         }
+      }
+      if (markedPreexistingDialogs) {
+        await page.js(`document.querySelectorAll('[data-luma-preexisting-dialog]').forEach(function(d){ d.removeAttribute('data-luma-preexisting-dialog'); })`).catch(() => {});
       }
     }
   }
@@ -3339,8 +4580,22 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
   let missing = 0;
   let missingVideo = 0;
   const missingByStage = {};
+  const isFatalExtractError = err => ['thread_mismatch', 'pending_approval', 'generating', 'guard_check_failed'].includes(err?.code);
+  const cleanupExtracted = async () => {
+    await Promise.all(media.map(item => item?.tempPath ? unlink(item.tempPath).catch(() => {}) : null));
+  };
   for (const att of finalAtts) {
-    if (signal?.aborted) throw new MuseCancelledError();
+    if (signal?.aborted) {
+      await cleanupExtracted();
+      throw new MuseCancelledError();
+    }
+    try {
+      await verifyThread?.();
+      await guardFn?.();
+    } catch (err) {
+      await cleanupExtracted();
+      throw err;
+    }
     const isVideo = Boolean(att.previewVideo || att.hasVideo || att.vSrc || /\.(mp4|webm|mov)$/i.test(att.src || ''));
     let stage = 'media_source';
     const setStage = value => { stage = value; };
@@ -3348,7 +4603,14 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
     try {
       extracted = att.fileCard ? await extractFile(att, setStage) : await extractSingleMedia(att, isVideo, setStage);
     } catch (error) {
-      if (signal?.aborted || error instanceof MuseCancelledError) throw new MuseCancelledError();
+      if (signal?.aborted || error instanceof MuseCancelledError) {
+        await cleanupExtracted();
+        throw new MuseCancelledError();
+      }
+      if (isFatalExtractError(error)) {
+        await cleanupExtracted();
+        throw error;
+      }
       // Keep the rest of the reply; do not retain the exception or any URL.
     }
     if (!extracted) {
@@ -3356,6 +4618,14 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
       if (isVideo) missingVideo++;
       missingByStage[stage] = (missingByStage[stage] || 0) + 1;
       continue;
+    }
+    try {
+      await verifyThread?.();
+      await guardFn?.();
+    } catch (err) {
+      if (extracted?.tempPath) await unlink(extracted.tempPath).catch(() => {});
+      await cleanupExtracted();
+      throw err;
     }
     const isGenerationMedia = /^(?:image|video)\//.test(extracted.mime);
     if (uploadHashes.has(extracted.sha256) || knownHashSet.has(extracted.sha256)) {
@@ -3375,6 +4645,13 @@ export async function extractMuseReplyMedia(page, finalAtts, turnDownloadDir, {
       deliveredMediaByHash.set(extracted.sha256, extracted);
     }
     media.push(extracted);
+  }
+  try {
+    await verifyThread?.();
+    await guardFn?.();
+  } catch (err) {
+    await cleanupExtracted();
+    throw err;
   }
   return { media, missing, missingVideo, missingByStage };
 }

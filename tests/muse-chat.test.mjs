@@ -4890,3 +4890,1963 @@ test('POST /api/muse-chat/threads/:id/sync and runTurn catchUp deliver missed as
   assert.equal(hiddenCatchUp.attachments.length, 0);
   assert.equal(hiddenCatchUp.usage.hiddenImages, 1);
 });
+
+test('catch-up quota settlement (P1-01), admin media indexing (P2-01), hidden hash dedup (P2-04), and failed catch-up cursor preservation (P2-05)', async t => {
+  const stageDir = await mkdtemp(join(parent, 'muse-review-p101-'));
+  t.after(() => rm(stageDir, { recursive: true, force: true }));
+  const img1 = join(stageDir, 'c1.png');
+  const img2 = join(stageDir, 'c2.png');
+  const img3 = join(stageDir, 'c3.png');
+  const b1 = Buffer.concat([PNG_BYTES, Buffer.from('img1')]);
+  const b2 = Buffer.concat([PNG_BYTES, Buffer.from('img2')]);
+  const b3 = Buffer.concat([PNG_BYTES, Buffer.from('img3')]);
+  await writeFile(img1, b1);
+  await writeFile(img2, b2);
+  await writeFile(img3, b3);
+  const h1 = createHash('sha256').update(b1).digest('hex');
+  const h2 = createHash('sha256').update(b2).digest('hex');
+  const h3 = createHash('sha256').update(b3).digest('hex');
+
+  let catchUpPayload = null;
+  let catchUpFailed = false;
+  let lastRunTurnArgs = null;
+
+  const driver = {
+    async runTurn(args) {
+      lastRunTurnArgs = args;
+      const out = catchUpPayload;
+      catchUpPayload = null;
+      const failed = catchUpFailed;
+      catchUpFailed = false;
+      return {
+        threadUrl: 'https://muse.ai/thread/11111111-2222-4333-8444-555555555555',
+        text: '纯文字本轮回复',
+        museBubbleCount: (args.expectedBubbleCount || 0) + 2,
+        museSyncCursor: { bubbleCount: (args.expectedBubbleCount || 0) + 2, tailIds: [], tailFingerprints: ['fp-latest'] },
+        catchUp: failed ? null : out,
+        catchUpFailed: failed,
+        catchUpStatus: failed ? 'error' : 'ok',
+        media: [],
+        missing: 0,
+        missingVideo: 0,
+        missingByStage: {},
+        rotatedCookies: { hatch_sess: 'sess-p101' }
+      };
+    },
+    async syncThread() {
+      const out = catchUpPayload;
+      catchUpPayload = null;
+      return {
+        threadUrl: 'https://muse.ai/thread/11111111-2222-4333-8444-555555555555',
+        museBubbleCount: 2,
+        museSyncCursor: { bubbleCount: 2, tailIds: [], tailFingerprints: ['fp-sync'] },
+        catchUp: out,
+        catchUpStatus: 'ok',
+        rotatedCookies: { hatch_sess: 'sess-p101' }
+      };
+    },
+    async close() {}
+  };
+
+  const env = await setup(t, driver);
+  await env.http('/api/admin/muse-chat/config', { method: 'PUT', body: { enabled: true } });
+  await env.http('/api/admin/muse-chat/accounts', { method: 'POST', body: { mode: 'batch', batchText: 'SyncPool | hatch_sess=sess-p101' } });
+  await env.http(`/api/admin/muse-chat/quota/${env.users.member.id}`, { method: 'PUT', body: { imageDaily: 2, videoDaily: 2 } });
+
+  const created = (await env.http('/api/muse-chat/threads', { method: 'POST', body: {}, actor: 'member' })).body.thread;
+  await env.http(`/api/muse-chat/threads/${created.id}/messages`, { method: 'POST', body: { text: '开始' }, actor: 'member' });
+  await waitTurnIdle(env, created.id, 'member');
+
+  // 1. Manual sync delivers img1 -> quota used 1, remaining 1.
+  catchUpPayload = { text: '手动补拉图1', museBubbleCount: 2, media: [{ tempPath: img1, mime: 'image/png', name: 'c1.png', width: 1, height: 1, sha256: h1 }], missing: 0, missingVideo: 0, missingByStage: {} };
+  const s1 = await env.http(`/api/muse-chat/threads/${created.id}/sync`, { method: 'POST', actor: 'member' });
+  assert.equal(s1.body.quota.image.used, 1);
+  assert.equal(s1.body.quota.image.remaining, 1);
+
+  // 2. Auto catch-up delivers img2 while current turn is plain text -> BOTH images must settle (used 2, remaining 0).
+  catchUpPayload = { text: '自动补拉图2', museBubbleCount: 3, media: [{ tempPath: img2, mime: 'image/png', name: 'c2.png', width: 1, height: 1, sha256: h2 }], missing: 0, missingVideo: 0, missingByStage: {} };
+  await env.http(`/api/muse-chat/threads/${created.id}/messages`, { method: 'POST', body: { text: '继续' }, actor: 'member' });
+  const after2 = await waitTurnIdle(env, created.id, 'member');
+  assert.equal(after2.quota.image.used, 2);
+  assert.equal(after2.quota.image.remaining, 0);
+
+  // P2-01: Both msync- media files must appear in admin media library.
+  const mediaList = await env.http('/api/admin/muse-chat/media?pageSize=24');
+  assert.equal(mediaList.status, 200);
+  assert.equal(mediaList.body.total, 2);
+
+  // P2-04: Quota exhausted -> img3 is hidden and its hash is tracked privately (not exposed to creator).
+  catchUpPayload = { text: '隐藏图3', museBubbleCount: 5, media: [{ tempPath: img3, mime: 'image/png', name: 'c3.png', width: 1, height: 1, sha256: h3 }], missing: 0, missingVideo: 0, missingByStage: {} };
+  await env.http(`/api/muse-chat/threads/${created.id}/messages`, { method: 'POST', body: { text: '再来' }, actor: 'member' });
+  const after3 = await waitTurnIdle(env, created.id, 'member');
+  const hiddenMsg = after3.thread.messages.find(m => m.text === '隐藏图3');
+  assert.equal(hiddenMsg.usage.hiddenImages, 1);
+  assert.equal(hiddenMsg.hiddenMediaHashes, undefined);
+  assert.equal(after3.thread.museSyncCursor, undefined);
+
+  // P2-05: When catchUpFailed=true in runTurn, bubble count and cursor must NOT advance.
+  const bubbleBeforeFail = after3.thread.museBubbleCount;
+  catchUpFailed = true;
+  await env.http(`/api/muse-chat/threads/${created.id}/messages`, { method: 'POST', body: { text: '失败补拉' }, actor: 'member' });
+  const afterFail = await waitTurnIdle(env, created.id, 'member');
+  assert.equal(afterFail.thread.museBubbleCount, bubbleBeforeFail);
+
+  // Next turn receives h3 in knownMediaHashes (hidden media dedup).
+  await env.http(`/api/muse-chat/threads/${created.id}/messages`, { method: 'POST', body: { text: '检查去重' }, actor: 'member' });
+  await waitTurnIdle(env, created.id, 'member');
+  assert.ok(lastRunTurnArgs.knownMediaHashes.includes(h3));
+});
+
+test('Muse UI inserts late catch-up message in exact array order across poll while reusing DOM nodes (P2-02)', {
+  timeout: 25_000, skip: skipBrowser
+}, async t => {
+  let releaseTurn2;
+  let turnCount = 0;
+  const driver = {
+    async runTurn({ prompt, expectedBubbleCount, threadUrl }) {
+      turnCount++;
+      if (turnCount === 1) {
+        return {
+          threadUrl: threadUrl || 'https://muse.ai/thread/11111111-2222-3333-4444-555555555555',
+          text: '第一轮回复',
+          museBubbleCount: 1,
+          media: []
+        };
+      }
+      await new Promise(resolve => { releaseTurn2 = resolve; });
+      return {
+        threadUrl,
+        text: `第二轮回复:${prompt}`,
+        museBubbleCount: (expectedBubbleCount || 1) + 2,
+        catchUp: { text: '第一轮补拉', museBubbleCount: 2, media: [], missing: 0, missingVideo: 0, missingByStage: {} },
+        media: []
+      };
+    },
+    async close() {}
+  };
+  const env = await setup(t, driver);
+  await env.http('/api/admin/muse-chat/config', { method: 'PUT', body: { enabled: true } });
+  await env.http('/api/admin/muse-chat/accounts', { method: 'POST', body: { mode: 'batch', batchText: 'OrderAcct | hatch_sess=sess-order' } });
+  const created = (await env.http('/api/muse-chat/threads', { method: 'POST', body: {}, actor: 'member' })).body.thread;
+  await env.http(`/api/muse-chat/threads/${created.id}/messages`, { method: 'POST', body: { text: '第一轮提问' }, actor: 'member' });
+  await waitTurnIdle(env, created.id, 'member');
+
+  await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
+    await page.send('Page.navigate', { url: `${env.base()}/#muse-chat/${created.id}` });
+    await until(() => page.js('document.querySelectorAll(".mc-msg").length === 2').catch(() => false), 'turn 1 rendered');
+    await page.js('window.__keptTurn1 = document.querySelectorAll(".mc-msg")[1];');
+    await page.js('{ const ta = document.querySelector("[data-mc-input]"); ta.value = "第二轮提问"; ta.dispatchEvent(new Event("input", { bubbles: true })); document.querySelector("[data-mc-send]").click(); }');
+    await until(() => page.js('document.querySelectorAll(".mc-msg").length === 4').catch(() => false), 'turn 2 placeholder rendered');
+    await until(() => Boolean(releaseTurn2), 'turn 2 waiting');
+    releaseTurn2();
+    await until(() => page.js('document.querySelectorAll(".mc-msg").length === 5 && document.querySelector(".mc-messages").innerText.includes("第二轮回复:第二轮提问")').catch(() => false), 'catch-up + turn 2 rendered');
+    const domOrder = JSON.parse(await page.js('JSON.stringify(Array.from(document.querySelectorAll(".mc-msg")).map(el => el.innerText.trim()))'));
+    assert.ok(domOrder[0].includes('第一轮提问'));
+    assert.ok(domOrder[1].includes('第一轮回复'));
+    assert.ok(domOrder[2].includes('第一轮补拉'), `Expected catch-up at index 2, got: ${JSON.stringify(domOrder)}`);
+    assert.ok(domOrder[3].includes('第二轮提问'));
+    assert.ok(domOrder[4].includes('第二轮回复:第二轮提问'));
+    assert.equal(await page.js('document.querySelectorAll(".mc-msg")[1] === window.__keptTurn1'), true);
+  });
+});
+
+test('COLLECT_UNSYNCED_JS scopes media, blocks pending approval, and tracks cursor across unmount/remount (P1-02/P1-03/P2-03)', {
+  timeout: 25_000, skip: skipBrowser
+}, async t => {
+  const { COLLECT_UNSYNCED_JS } = await import('../muse-engine.mjs');
+  const root = await mkdtemp(join(parent, 'muse-review-dom-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await withBrowser(root, 'http://127.0.0.1', 'luma_session=test', async page => {
+    const imgData = `data:image/png;base64,${PNG_BYTES.toString('base64')}`;
+    // P1-02: Media in <aside> outside <main> must be excluded.
+    await page.js(`
+      document.body.innerHTML = \`
+        <aside>
+          <div data-testid="hatch-chat-attachment-presentation-image"><img src="${imgData}"></div>
+        </aside>
+        <main>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="m1">第一条</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="m2">第二条</div>
+        </main>
+      \`;
+    `);
+    const scoped = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(2, 0)`));
+    assert.equal(scoped.totalAttCount, 0);
+    assert.equal(scoped.attachments.length, 0);
+
+    // P2-03: Unmount m1 and append m3 -> total bubbles still 2, cursor still captures m3!
+    const cursor1 = scoped.cursor;
+    await page.js(`
+      document.querySelector('main').innerHTML = \`
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="m2">第二条</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="m3">第三条</div>
+      \`;
+    `);
+    const unmounted = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(2, 0, ${JSON.stringify(cursor1)})`));
+    assert.equal(unmounted.newBubbleCount, 1);
+    assert.equal(unmounted.text, '第三条');
+
+    // P2-03: Fingerprint fallback without data-message-id (unmount A, add C, remount A).
+    await page.js(`
+      document.querySelector('main').innerHTML = \`
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">好的</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">方案二</div>
+      \`;
+    `);
+    const fpSnap0 = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(0, 0)`));
+    await page.js(`
+      document.querySelector('main').innerHTML = \`
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">方案二</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">好的</div>
+      \`;
+    `);
+    const fpUnmounted = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(2, 0, ${JSON.stringify(fpSnap0.cursor)})`));
+    assert.equal(fpUnmounted.newBubbleCount, 1);
+    assert.equal(fpUnmounted.text, '好的');
+
+    // P1-03: Pending approval dialog blocks delivery and keeps cursor unchanged.
+    await page.js(`
+      const dlg = document.createElement('div');
+      dlg.setAttribute('role', 'dialog');
+      dlg.innerHTML = '<h3>工具权限请求</h3><p>允许执行搜索工具吗？</p><button>Allow once</button><button>Deny</button>';
+      document.body.appendChild(dlg);
+    `);
+    const blocked = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(0, 0)`));
+    assert.equal(blocked.pendingApproval?.detected, true);
+    assert.equal(blocked.text, '');
+    assert.equal(blocked.attachments.length, 0);
+    assert.equal(blocked.cursor, null);
+  });
+});
+
+test('muse engine syncThread rejects cross-thread redirects (P1-02)', {
+  timeout: 25_000, skip: skipBrowser
+}, async t => {
+  const { createMuseEngine } = await import('../muse-engine.mjs');
+  const http = await import('node:http');
+  const threadA = '/thread/11111111-1111-4111-8111-111111111111';
+  const threadB = '/thread/22222222-2222-4222-8222-222222222222';
+  const srv = http.createServer((req, res) => {
+    if (req.url === threadA) {
+      res.writeHead(302, { Location: threadB });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><html><body><main><div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">B 的私密回复</div><textarea></textarea></main></body></html>');
+  });
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { srv.closeAllConnections?.(); srv.close(resolve); }));
+  const port = srv.address().port;
+  const origin = `http://127.0.0.1:${port}`;
+  const engRoot = await mkdtemp(join(parent, 'muse-redirect-eng-'));
+  const engine = createMuseEngine(engRoot, { museOrigin: origin });
+  t.after(async () => {
+    await engine.close?.();
+    await rm(engRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+  });
+  await assert.rejects(
+    engine.syncThread({
+      account: { cookies: { hatch_sess: 'test' } },
+      threadUrl: `${origin}${threadA}`,
+      expectedBubbleCount: 0
+    }),
+    err => err.code === 'thread_mismatch'
+  );
+});
+
+test('follow-up review DOM fixes: mixed IDs, duplicate text cursor, gap exclusion, viewer-only image preview, and post-send thread switch (P1-02/P2-03/P2-05)', {
+  timeout: 30_000, skip: skipBrowser
+}, async t => {
+  const { COLLECT_UNSYNCED_JS, POLL_STATE_JS, extractMuseReplyMedia, waitForMuseReply } = await import('../muse-engine.mjs');
+  const root = await mkdtemp(join(parent, 'muse-followup-dom-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  await withBrowser(root, 'http://127.0.0.1', 'luma_session=test', async page => {
+    // P2-03: Mixed ID (A has ID, B does not) on unchanged page must return 0 new bubbles.
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="a1">消息A</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">消息B</div>
+        </main>
+      \`;
+    `);
+    const mixedSnap = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(0, 0)`));
+    const mixedResync = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(2, 0, ${JSON.stringify(mixedSnap.cursor)})`));
+    assert.equal(mixedResync.newBubbleCount, 0);
+    assert.equal(mixedResync.text, '');
+
+    // P2-03: Two consecutive identical un-ID'd replies when only first was delivered -> must return second.
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">ok</div>
+        </main>
+      \`;
+    `);
+    const dupSnap1 = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(0, 0)`));
+    await page.js(`
+      document.querySelector('main').innerHTML += '<div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">ok</div>';
+    `);
+    const dupResync = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(1, 0, ${JSON.stringify(dupSnap1.cursor)})`));
+    assert.equal(dupResync.newBubbleCount, 1);
+    assert.equal(dupResync.text, 'ok');
+
+    // P2-03: Unloaded history + new identical un-ID'd reply -> must still return the new reply.
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">H1</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">ok</div>
+        </main>
+      \`;
+    `);
+    const unloadSnap = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(0, 0)`));
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">ok</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">ok</div>
+        </main>
+      \`;
+    `);
+    const unloadResync = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(2, 0, ${JSON.stringify(unloadSnap.cursor)})`));
+    assert.equal(unloadResync.newBubbleCount, 1);
+    assert.equal(unloadResync.text, 'ok');
+
+    // P2-05: Gap exclusion omits already-delivered turn while returning missed earlier gap & later message.
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="old">旧消息</div>
+        </main>
+      \`;
+    `);
+    const oldCursor = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(0, 0)`)).cursor;
+    await page.js(`
+      document.querySelector('main').innerHTML = \`
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="old">旧消息</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="gap1">补拉遗漏</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="cur1">当轮已交付</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="later1">后续新消息</div>
+      \`;
+    `);
+    const gapRes = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(1, 0, ${JSON.stringify(oldCursor)}, [], [], ${JSON.stringify([
+      { deliveredItems: [{ id: 'cur1', fp: '' }] }
+    ])})`));
+    assert.equal(gapRes.newBubbleCount, 2);
+    assert.equal(gapRes.text, '补拉遗漏\n\n后续新消息');
+
+    // N-01: POLL_STATE_JS includes cursor from the same DOM snapshot as text.
+    const pollSnap = JSON.parse(await page.js(`${POLL_STATE_JS}(0, 0, [], [])`));
+    assert.equal(pollSnap.cursor.bubbleCount, 4);
+    assert.equal(pollSnap.turnItems.length, 4);
+
+    // P1-02: Image preview must ignore larger sidebar image outside opened viewer dialog.
+    const smallPng = `data:image/png;base64,${PNG_BYTES.toString('base64')}`;
+    const viewerPngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==', 'base64');
+    const viewerPng = `data:image/png;base64,${viewerPngBytes.toString('base64')}`;
+    const bigSidebarPng = `data:image/png;base64,${Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAADElEQVR4nGNg+M8AAAQAAQEC621XAAAAAElFTkSuQmCC', 'base64').toString('base64')}`;
+    await page.js(`
+      document.body.innerHTML = \`
+        <aside><img id="sidebar-png" src="${bigSidebarPng}"></aside>
+        <main>
+          <div data-testid="hatch-chat-attachment-presentation-image">
+            <button id="thumb-png-btn" type="button"><img src="${smallPng}"></button>
+          </div>
+        </main>
+      \`;
+      document.getElementById('thumb-png-btn').addEventListener('click', () => {
+        const dlg = document.createElement('div');
+        dlg.setAttribute('role', 'dialog');
+        dlg.innerHTML = '<img id="viewer-png" src="${viewerPng}">';
+        document.body.appendChild(dlg);
+      });
+    `);
+    const dlDir = await mkdtemp(join(root, 'dl-'));
+    const extracted = await extractMuseReplyMedia(page, [{
+      tid: 'hatch-chat-attachment-presentation-image',
+      hasImg: true,
+      src: smallPng,
+      w: 1,
+      h: 1
+    }], dlDir, { signal: AbortSignal.timeout(8000) });
+    assert.equal(extracted.media.length, 1);
+    const { readFile: rf } = await import('node:fs/promises');
+    const gotBytes = await rf(extracted.media[0].tempPath);
+    assert.ok(gotBytes.equals(viewerPngBytes), 'must select viewer dialog image (2x2), never larger sidebar image (4x4)');
+    assert.equal(extracted.media[0].width, 2);
+
+    // P1-02: waitForMuseReply aborts immediately if URL switches from bound thread A to B after send.
+    const urlA = 'http://127.0.0.1/thread/11111111-1111-4111-8111-111111111111';
+    const urlB = 'http://127.0.0.1/thread/22222222-2222-4222-8222-222222222222';
+    let polls = 0;
+    const switchPage = {
+      async js(expr) {
+        if (expr.includes('turnBubbles')) {
+          polls++;
+          return JSON.stringify({
+            totalBubbles: 1,
+            turnBubbles: 1,
+            turnItems: [{ id: 'b1', fp: 'B' }],
+            cursor: { bubbleCount: 1, tailItems: [{ id: 'b1', fp: 'B', index: 0 }] },
+            text: polls === 1 ? 'A ok' : 'B secret',
+            hasStop: false,
+            tail: '',
+            quotaContext: '',
+            path: new URL(polls === 1 ? urlA : urlB).pathname,
+            href: polls === 1 ? urlA : urlB,
+            authInvalid: null,
+            lastDomMutAgeMs: 5000,
+            pendingApproval: null
+          });
+        }
+        return '[]';
+      }
+    };
+    await assert.rejects(
+      waitForMuseReply(switchPage, {
+        threadUrl: urlA,
+        baselineSrcs: new Set(),
+        baseUserCount: 0,
+        baseAgentCount: 0,
+        timeoutMs: 5000
+      }),
+      err => err.code === 'thread_mismatch'
+    );
+  });
+});
+
+test('follow-up review engine/service fixes: approval mid-collect & pre-send block (P1-03), cursor snapshot (N-01), sync early-return account updates (N-02), and gap recovery (P2-05)', {
+  timeout: 30_000, skip: skipBrowser
+}, async t => {
+  const { createMuseEngine } = await import('../muse-engine.mjs');
+  const http = await import('node:http');
+  const threadA = '/thread/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const pngData = `data:image/png;base64,${PNG_BYTES.toString('base64')}`;
+  let mode = 'approval_after_thumb';
+  let sendClicks = 0;
+
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/send-hit') {
+      sendClicks++;
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    if (mode === 'approval_after_thumb') {
+      res.end(`<!doctype html><html><body><main>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="m1">第一条</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="m2">待审批文本</div>
+        <div data-testid="hatch-chat-attachment-presentation-image">
+          <button id="tbtn" type="button"><img src="${pngData}" style="width:200px;height:200px"></button>
+        </div>
+        <textarea></textarea>
+      </main><script>
+        document.getElementById('tbtn').addEventListener('click', () => {
+          const dlg = document.createElement('div');
+          dlg.setAttribute('role', 'dialog');
+          dlg.innerHTML = '<h3>工具权限请求</h3><p>允许执行搜索工具吗？</p><button>Allow once</button><button>Deny</button>';
+          document.body.appendChild(dlg);
+        });
+      </script></body></html>`);
+      return;
+    }
+    if (mode === 'block_send') {
+      res.end(`<!doctype html><html><body><main>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="m1">第一条</div>
+        <textarea></textarea>
+        <button id="send-btn" aria-label="Send" onclick="fetch('/send-hit')">Send</button>
+      </main>
+      <div role="dialog"><h3>工具权限请求</h3><p>允许执行搜索工具吗？</p><button>Allow once</button><button>Deny</button></div>
+      </body></html>`);
+      return;
+    }
+    res.end(`<!doctype html><html><body><main>
+      <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="m1">第一条</div>
+      <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="m2">第二条</div>
+      <textarea></textarea>
+    </main><script>
+      setTimeout(() => {
+        const d = document.createElement('div');
+        d.className = 'hatch-chat-groupable-bubble hatch-agent-bubble-bg';
+        d.dataset.messageId = 'm3';
+        d.textContent = '第三条延迟消息';
+        document.querySelector('main').appendChild(d);
+      }, 200);
+    </script></body></html>`);
+  });
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { srv.closeAllConnections?.(); srv.close(resolve); }));
+  const origin = `http://127.0.0.1:${srv.address().port}`;
+  const engRoot = await mkdtemp(join(parent, 'muse-p103-eng-'));
+  const engine = createMuseEngine(engRoot, { museOrigin: origin });
+  t.after(async () => {
+    await engine.close?.();
+    await rm(engRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+  });
+
+  // P1-03: Approval dialog appearing after thumbnail click aborts sync delivery and keeps cursor.
+  const syncBlocked = await engine.syncThread({
+    account: { cookies: { hatch_sess: 'test' } },
+    threadUrl: `${origin}${threadA}`,
+    expectedBubbleCount: 1,
+    expectedMediaCount: 0
+  });
+  assert.equal(syncBlocked.catchUpStatus, 'pending_approval');
+  assert.equal(syncBlocked.catchUp, null);
+  assert.equal(syncBlocked.museSyncCursor, null);
+
+  // P1-03: runTurn must NOT click send when catch-up detects pending_approval.
+  mode = 'block_send';
+  sendClicks = 0;
+  await assert.rejects(
+    engine.runTurn({
+      account: { cookies: { hatch_sess: 'test' } },
+      threadUrl: `${origin}${threadA}`,
+      expectedBubbleCount: 1,
+      prompt: '新一轮消息',
+      timeoutMs: 5000
+    }),
+    err => err.code === 'pending_approval' && err.promptSent === false
+  );
+  assert.equal(sendClicks, 0);
+
+  // N-01: Verify runTurn captures cursor at reply-stabilization snapshot using REAL TURBOPACK hook
+  // (a 3rd bubble inserted during readQuotaFromTurbopack MUST fire, NOT advance cursor, and be fetched once on next sync).
+  mode = 'n01_cursor';
+  let n01QuotaInjected = false;
+  let n01Phase = 'turn';
+  const n01Thread = '/thread/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const n01Srv = http.createServer((req, res) => {
+    if (req.url === '/__n01_injected') {
+      n01QuotaInjected = true;
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    if (n01Phase === 'sync') {
+      res.end(`<!doctype html><html><body><main>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="m1">第一条</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="m2">第二条回复</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="m3">额度读取期间新到</div>
+        <textarea></textarea>
+      </main></body></html>`);
+      return;
+    }
+    res.end(`<!doctype html><html><body><main>
+      <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="m1">第一条</div>
+      <textarea></textarea>
+      <button id="send-btn" aria-label="Send" onclick="
+        if (!window.__sent) {
+          window.__sent = true;
+          const r = document.createElement('div');
+          r.className = 'hatch-chat-groupable-bubble hatch-agent-bubble-bg';
+          r.dataset.messageId = 'm2';
+          r.textContent = '第二条回复';
+          document.querySelector('main').appendChild(r);
+        }
+      ">Send</button>
+    </main><script>
+      Object.defineProperty(window, 'TURBOPACK', {
+        configurable: true,
+        get() {
+          if (!window.__n01Added && window.__sent) {
+            window.__n01Added = true;
+            const d = document.createElement('div');
+            d.className = 'hatch-chat-groupable-bubble hatch-agent-bubble-bg';
+            d.dataset.messageId = 'm3';
+            d.textContent = '额度读取期间新到';
+            document.querySelector('main').appendChild(d);
+            fetch('/__n01_injected').catch(() => {});
+          }
+          return undefined;
+        }
+      });
+    </script></body></html>`);
+  });
+  await new Promise(resolve => n01Srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { n01Srv.closeAllConnections?.(); n01Srv.close(resolve); }));
+  const n01Origin = `http://127.0.0.1:${n01Srv.address().port}`;
+  const n01EngRoot = await mkdtemp(join(parent, 'muse-n01-eng-'));
+  const n01Engine = createMuseEngine(n01EngRoot, { museOrigin: n01Origin });
+  t.after(async () => {
+    await n01Engine.close?.();
+    await rm(n01EngRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+  });
+  const n01Turn = await n01Engine.runTurn({
+    account: { cookies: { hatch_sess: 'test' } },
+    threadUrl: `${n01Origin}${n01Thread}`,
+    expectedBubbleCount: 0,
+    prompt: '测试游标快照',
+    timeoutMs: 12_000
+  });
+  assert.equal(n01QuotaInjected, true, 'TURBOPACK quota read hook MUST have actually fired');
+  assert.equal(n01Turn.museBubbleCount, 2);
+  assert.equal(n01Turn.museSyncCursor?.bubbleCount, 2, 'cursor must NOT advance to bubble 3 inserted during quota read');
+  assert.equal(n01Turn.text.includes('额度读取期间新到'), false);
+  // Subsequent sync fetches the late bubble once, and a second sync does not duplicate it.
+  n01Phase = 'sync';
+  const n01Sync1 = await n01Engine.syncThread({
+    account: { cookies: { hatch_sess: 'test' } },
+    threadUrl: `${n01Origin}${n01Thread}`,
+    expectedBubbleCount: n01Turn.museBubbleCount,
+    expectedCursor: n01Turn.museSyncCursor
+  });
+  assert.equal(n01Sync1.catchUpStatus, 'ok');
+  assert.equal(n01Sync1.catchUp?.text, '额度读取期间新到');
+  const n01Sync2 = await n01Engine.syncThread({
+    account: { cookies: { hatch_sess: 'test' } },
+    threadUrl: `${n01Origin}${n01Thread}`,
+    expectedBubbleCount: n01Sync1.museBubbleCount,
+    expectedCursor: n01Sync1.museSyncCursor
+  });
+  assert.equal(n01Sync2.catchUpStatus, 'ok');
+  assert.equal(n01Sync2.catchUp, null);
+
+  // N-02 & P2-05: muse-chat syncThread persists quota & rotatedCookies on pending_approval/generating early return,
+  // and passes persisted excludeGaps from failed catch-up turn to the next sync then clears them.
+  let syncCalls = 0;
+  let lastExcludeGaps = null;
+  const driver = {
+    async runTurn() {
+      return {
+        threadUrl: `https://muse.ai${threadA}`,
+        text: '当轮回复',
+        museBubbleCount: 2,
+        museSyncCursor: { bubbleCount: 2, tailItems: [{ id: 'cur1', fp: '', index: 1 }] },
+        deliveredBubbleItems: [{ id: 'cur1', fp: '' }],
+        catchUp: null,
+        catchUpFailed: true,
+        catchUpStatus: 'error',
+        missing: 0,
+        missingVideo: 0,
+        media: [],
+        quota: null,
+        rotatedCookies: { hatch_sess: 'init-n02' },
+        downloadDir: null
+      };
+    },
+    async syncThread(params) {
+      syncCalls++;
+      lastExcludeGaps = params.excludeGaps;
+      if (syncCalls === 1) {
+        return {
+          threadUrl: `https://muse.ai${threadA}`,
+          museBubbleCount: 1,
+          museSyncCursor: null,
+          catchUp: null,
+          catchUpStatus: 'pending_approval',
+          quota: { weeklyUsedPct: 42, exhausted: false },
+          rotatedCookies: { hatch_sess: 'rot-on-blocked-sync' },
+          downloadDir: null
+        };
+      }
+      if (syncCalls === 2) {
+        return {
+          threadUrl: `https://muse.ai${threadA}`,
+          museBubbleCount: 1,
+          museSyncCursor: null,
+          catchUp: null,
+          catchUpStatus: 'generating',
+          quota: { weeklyUsedPct: 55, exhausted: false },
+          rotatedCookies: { hatch_sess: 'rot-on-generating-sync' },
+          downloadDir: null
+        };
+      }
+      return {
+        threadUrl: `https://muse.ai${threadA}`,
+        museBubbleCount: 3,
+        museSyncCursor: { bubbleCount: 3, tailItems: [{ id: 'later', fp: '', index: 2 }] },
+        catchUp: { text: '补拉遗漏', museBubbleCount: 3, media: [], missing: 0 },
+        catchUpStatus: 'ok',
+        quota: null,
+        rotatedCookies: {},
+        downloadDir: null
+      };
+    },
+    async close() {}
+  };
+  const env = await setup(t, driver);
+  await env.http('/api/admin/muse-chat/config', { method: 'PUT', body: { enabled: true } });
+  const impRes = await env.http('/api/admin/muse-chat/accounts', { method: 'POST', body: { mode: 'batch', batchText: 'N02Acct | hatch_sess=init-n02' } });
+  const accId = impRes.body.accounts[0].id;
+  const created = (await env.http('/api/muse-chat/threads', { method: 'POST', body: {}, actor: 'member' })).body.thread;
+  await env.http(`/api/muse-chat/threads/${created.id}/messages`, { method: 'POST', body: { text: '第一轮' }, actor: 'member' });
+  await waitTurnIdle(env, created.id, 'member');
+
+  const readAcc = async () => {
+    const raw = JSON.parse(await readFile(join(env.root, 'muse', 'accounts.json'), 'utf8'));
+    return raw.accounts.find(a => a.id === accId);
+  };
+  // First sync: pending_approval WITH quota & rotatedCookies -> must persist both without adding messages.
+  const blockedSync1 = await env.http(`/api/muse-chat/threads/${created.id}/sync`, { method: 'POST', actor: 'member' });
+  assert.equal(blockedSync1.body.pendingApproval, true);
+  assert.equal(blockedSync1.body.added, 0);
+  const acc1 = await readAcc();
+  assert.equal(acc1.cookies.hatch_sess, 'rot-on-blocked-sync');
+  assert.equal(acc1.quota?.weeklyUsedPct, 42);
+
+  // Second sync: generating WITH quota & rotatedCookies -> must persist both without adding messages.
+  const blockedSync2 = await env.http(`/api/muse-chat/threads/${created.id}/sync`, { method: 'POST', actor: 'member' });
+  assert.equal(blockedSync2.body.generating, true);
+  assert.equal(blockedSync2.body.added, 0);
+  const acc2 = await readAcc();
+  assert.equal(acc2.cookies.hatch_sess, 'rot-on-generating-sync');
+  assert.equal(acc2.quota?.weeklyUsedPct, 55);
+
+  // Third sync (P2-05): receives persisted excludeGaps from failed catch-up turn and clears after success.
+  const okSyncRes = await env.http(`/api/muse-chat/threads/${created.id}/sync`, { method: 'POST', actor: 'member' });
+  assert.equal(okSyncRes.body.added, 1);
+  assert.deepEqual(lastExcludeGaps, [{ deliveredItems: [{ id: 'cur1', fp: '' }] }]);
+  assert.equal(okSyncRes.body.thread.museCatchUpGaps, undefined);
+  assert.equal(okSyncRes.body.thread.museSyncCursor, undefined);
+});
+
+test('round-3 DOM regressions: scoped media, multi-dialog preview, approval gating, cursor unmount/mutation, partial gap (P1-02/P1-03/P2-03/P2-05)', {
+  timeout: 60_000, skip: skipBrowser
+}, async t => {
+  const { COLLECT_UNSYNCED_JS, ATTACHMENTS_JS, extractMuseReplyMedia, waitForMuseReply } = await import('../muse-engine.mjs');
+  const root = await mkdtemp(join(parent, 'muse-r3-dom-'));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }));
+
+  const makeSvgDataUrl = (w, h, color) =>
+    `data:image/svg+xml;base64,${Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><rect width="${w}" height="${h}" fill="${color}"/></svg>`).toString('base64')}`;
+
+  await withBrowser(root, 'http://127.0.0.1', 'luma_session=test', async page => {
+    // 1. P1-02: Dynamic sidebar attachment after <main> must be ignored by ATTACHMENTS_JS while main attachment is collected.
+    const mainImg = `data:image/png;base64,${PNG_BYTES.toString('base64')}`;
+    const sideImg = makeSvgDataUrl(300, 300, '#ff0000');
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble chat-user-bubble">本轮提问</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">
+            <div data-testid="hatch-chat-attachment-presentation-image"><img src="${mainImg}"></div>
+          </div>
+        </main>
+        <aside>
+          <div data-testid="hatch-chat-attachment-presentation-image"><img src="${sideImg}"></div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg"><img src="${sideImg}"></div>
+        </aside>
+      \`;
+    `);
+    const turnAtts = JSON.parse(await page.js(`${ATTACHMENTS_JS}(0)`));
+    assert.equal(turnAtts.length, 1);
+    assert.equal(turnAtts[0].src, mainImg);
+
+    // 2. P1-02: Two simultaneous new dialogs (200px target vs 400px unrelated).
+    const thumbImg = makeSvgDataUrl(64, 64, '#111111');
+    const targetImg = makeSvgDataUrl(200, 200, '#00aa44');
+    const decoyImg = makeSvgDataUrl(400, 400, '#cc0022');
+    // 2a. Unbound multi-dialog -> ambiguous -> MUST NOT deliver decoy 400px image.
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div data-testid="hatch-chat-attachment-presentation-image">
+            <button id="thumb-ambig"><img src="${thumbImg}" width="64" height="64"></button>
+          </div>
+        </main>
+      \`;
+      document.getElementById('thumb-ambig').addEventListener('click', () => {
+        const d1 = document.createElement('div');
+        d1.setAttribute('role', 'dialog');
+        d1.innerHTML = '<img src="${targetImg}" style="width:200px;height:200px">';
+        const d2 = document.createElement('div');
+        d2.setAttribute('role', 'dialog');
+        d2.innerHTML = '<img src="${decoyImg}" style="width:400px;height:400px">';
+        document.body.appendChild(d1);
+        document.body.appendChild(d2);
+      });
+    `);
+    const dlAmbig = await mkdtemp(join(root, 'dl-ambig-'));
+    const ambigRes = await extractMuseReplyMedia(page, [{ tid: 'image', src: thumbImg, w: 64, h: 64 }], dlAmbig, {});
+    assert.equal(ambigRes.media.length, 0, 'ambiguous multi-dialog preview must not deliver unrelated 400px image');
+    assert.equal(ambigRes.missing, 1);
+
+    // 2b. Bound multi-dialog (aria-controls -> target dialog) -> delivers 200px target image.
+    const targetPng = PNG_BYTES.toString('base64');
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div data-testid="hatch-chat-attachment-presentation-image">
+            <button id="thumb-bound" aria-controls="dlg-target"><img src="${thumbImg}" width="64" height="64"></button>
+          </div>
+        </main>
+      \`;
+      document.getElementById('thumb-bound').addEventListener('click', () => {
+        const d1 = document.createElement('div');
+        d1.id = 'dlg-target';
+        d1.setAttribute('role', 'dialog');
+        d1.innerHTML = '<img id="img-target" style="width:200px;height:200px">';
+        const d2 = document.createElement('div');
+        d2.id = 'dlg-decoy';
+        d2.setAttribute('role', 'dialog');
+        d2.innerHTML = '<img src="${decoyImg}" style="width:400px;height:400px">';
+        document.body.appendChild(d1);
+        document.body.appendChild(d2);
+        // Generate real 200x200 PNG via canvas so sniffAttachmentMime accepts it.
+        const c = document.createElement('canvas');
+        c.width = 200; c.height = 200;
+        c.getContext('2d').fillStyle = '#00aa44';
+        c.getContext('2d').fillRect(0, 0, 200, 200);
+        document.getElementById('img-target').src = c.toDataURL('image/png');
+      });
+    `);
+    const dlBound = await mkdtemp(join(root, 'dl-bound-'));
+    const boundRes = await extractMuseReplyMedia(page, [{ tid: 'image', src: thumbImg, w: 64, h: 64 }], dlBound, {});
+    assert.equal(boundRes.media.length, 1);
+    assert.equal(boundRes.media[0].width, 200);
+
+    // 3. P1-03: Text + approval appearing together must NOT emit streaming or timed_out text.
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble chat-user-bubble">执行查询</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="p1">待审批阶段文字</div>
+          <div role="dialog" aria-modal="true">
+            <p>Allow tool web_search to run?</p>
+            <button>Allow once</button>
+            <button>Deny</button>
+          </div>
+        </main>
+      \`;
+    `);
+    const patches = [];
+    await assert.rejects(
+      waitForMuseReply(page, {
+        baselineSrcs: new Set(),
+        baseUserCount: 0,
+        baseAgentCount: 0,
+        timeoutMs: 900,
+        autoApproveSafeTools: false,
+        onProgress: patch => patches.push(patch)
+      }),
+      err => err.code === 'pending_approval'
+    );
+    assert.equal(patches.some(p => typeof p.text === 'string' && p.text.includes('待审批阶段文字')), false, 'must not emit pending text in streaming or timed_out');
+
+    // 4. P2-03: Cursor unmatched ([A, B] -> [C, D]), ID gained, same-ID appended text, equal-count media swap.
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="a">A</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="b">B</div>
+        </main>
+      \`;
+    `);
+    const curAB = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(0, 0)`)).cursor;
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="c">C</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="d">D</div>
+        </main>
+      \`;
+    `);
+    const unmatchedCD = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(2, 0, ${JSON.stringify(curAB)})`));
+    assert.equal(unmatchedCD.cursorMatched, false);
+    assert.equal(unmatchedCD.cursor, null);
+
+    // 4b. Keyless old message gains ID after history unmount + new message arrives.
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">旧消息一</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">旧消息二</div>
+        </main>
+      \`;
+    `);
+    const curKeyless = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(0, 0)`)).cursor;
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="srv-2">旧消息二</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="srv-3">获得ID后的新消息</div>
+        </main>
+      \`;
+    `);
+    const gainedIdRes = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(2, 0, ${JSON.stringify(curKeyless)})`));
+    assert.equal(gainedIdRes.cursorMatched, true);
+    assert.equal(gainedIdRes.text, '获得ID后的新消息');
+
+    // 4c. Same-ID bubble appends text -> delta delivered once, then empty on next sync.
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="m-edit">初始内容</div>
+        </main>
+      \`;
+    `);
+    const curBeforeEdit = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(0, 0)`)).cursor;
+    await page.js(`
+      document.querySelector('[data-message-id="m-edit"]').textContent = '初始内容\\n\\n追加的新段落';
+    `);
+    const editedRes = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(1, 0, ${JSON.stringify(curBeforeEdit)})`));
+    assert.equal(editedRes.cursorMatched, true);
+    assert.equal(editedRes.text, '追加的新段落');
+    const afterEditRes = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(1, 0, ${JSON.stringify(editedRes.cursor)})`));
+    assert.equal(afterEditRes.text, '');
+
+    // 4d. Equal-count media swap (img1 unmounted, img2 added elsewhere, total media count stays 1).
+    const swapImg1 = makeSvgDataUrl(100, 100, '#112233');
+    const swapImg2 = makeSvgDataUrl(100, 100, '#445566');
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="ms1">
+            <p>第一条</p>
+            <div data-testid="hatch-chat-attachment-presentation-image"><img src="${swapImg1}"></div>
+          </div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="ms2"><p>第二条</p></div>
+        </main>
+      \`;
+    `);
+    const curMedia1 = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(0, 0)`)).cursor;
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="ms2">
+            <p>第二条</p>
+            <div data-testid="hatch-chat-attachment-presentation-image"><img src="${swapImg2}"></div>
+          </div>
+        </main>
+      \`;
+    `);
+    const swapRes = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(2, 1, ${JSON.stringify(curMedia1)})`));
+    assert.equal(swapRes.attachments.length, 1);
+    assert.equal(swapRes.attachments[0].src, swapImg2);
+
+    // 5. P2-05: Partial unmount of delivered gap [C, D] -> C unmounted, page has [A, B, D, E] -> returns ONLY B and E.
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="ga">A</div>
+        </main>
+      \`;
+    `);
+    const curA = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(0, 0)`)).cursor;
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="ga">A</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="gb">B</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="gd">D</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="ge">E</div>
+        </main>
+      \`;
+    `);
+    const gapPartialRes = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(1, 0, ${JSON.stringify(curA)}, [], [], ${JSON.stringify([
+      { deliveredItems: [{ id: 'gc', fp: 'C|len:1|m:0' }, { id: 'gd', fp: 'D|len:1|m:0' }] }
+    ])})`));
+    assert.equal(gapPartialRes.text, 'B\n\nE');
+  });
+});
+
+test('round-3 engine & service regressions: late pre-turn reply, quota-time approval, scroll overlap, empty cookie snapshot (N-01/P1-03/P2-03/N-02)', {
+  timeout: 90_000, skip: skipBrowser
+}, async t => {
+  const { default: http } = await import('node:http');
+  const { createMuseEngine } = await import('../muse-engine.mjs');
+  const root = await mkdtemp(join(parent, 'muse-r3-eng-'));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }));
+
+  // 6. N-01 (late pre-turn reply on click Send) + P1-03 (approval injected during TURBOPACK quota read) + P2-03 (scroll-up history load).
+  const r3Thread = '/thread/cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  let r3Mode = 'late_preturn_send';
+  let r3QuotaApprovalInjected = false;
+  let r3ShowApproval = false;
+  const r3Srv = http.createServer((req, res) => {
+    if (req.url === '/__r3_quota_approval') {
+      r3QuotaApprovalInjected = true;
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    if (r3Mode === 'late_preturn_send') {
+      res.end(`<!doctype html><html><body><main>
+        <div class="hatch-chat-groupable-bubble chat-user-bubble">U1</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="a1">首轮回复</div>
+        <textarea></textarea>
+        <button id="send-btn" aria-label="Send" onclick="
+          if (!window.__sent) {
+            window.__sent = true;
+            const m = document.querySelector('main');
+            const late = document.createElement('div');
+            late.className = 'hatch-chat-groupable-bubble hatch-agent-bubble-bg';
+            late.dataset.messageId = 'a-late';
+            late.textContent = '发送瞬间迟到的旧回复';
+            const u2 = document.createElement('div');
+            u2.className = 'hatch-chat-groupable-bubble chat-user-bubble';
+            u2.textContent = 'U2';
+            const a2 = document.createElement('div');
+            a2.className = 'hatch-chat-groupable-bubble hatch-agent-bubble-bg';
+            a2.dataset.messageId = 'a2';
+            a2.textContent = '第二轮正常回复';
+            m.insertBefore(late, document.querySelector('textarea'));
+            m.insertBefore(u2, document.querySelector('textarea'));
+            m.insertBefore(a2, document.querySelector('textarea'));
+          }
+        ">Send</button>
+      </main></body></html>`);
+      return;
+    }
+    if (r3Mode === 'late_preturn_sync') {
+      res.end(`<!doctype html><html><body><main>
+        <div class="hatch-chat-groupable-bubble chat-user-bubble">U1</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="a1">首轮回复</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="a-late">发送瞬间迟到的旧回复</div>
+        <div class="hatch-chat-groupable-bubble chat-user-bubble">U2</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="a2">第二轮正常回复</div>
+        <textarea></textarea>
+      </main></body></html>`);
+      return;
+    }
+    if (r3Mode === 'approval_during_quota') {
+      res.end(`<!doctype html><html><body><main>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="q1">初始回复</div>
+        <textarea></textarea>
+        <button id="send-btn" aria-label="Send" onclick="
+          if (!window.__sent) {
+            window.__sent = true;
+            const u = document.createElement('div');
+            u.className = 'hatch-chat-groupable-bubble chat-user-bubble';
+            u.textContent = '提问';
+            const a = document.createElement('div');
+            a.className = 'hatch-chat-groupable-bubble hatch-agent-bubble-bg';
+            a.dataset.messageId = 'q2';
+            a.textContent = '额度期遇审批的回复';
+            const m = document.querySelector('main');
+            m.insertBefore(u, document.querySelector('textarea'));
+            m.insertBefore(a, document.querySelector('textarea'));
+          }
+        ">Send</button>
+      </main><script>
+        Object.defineProperty(window, 'TURBOPACK', {
+          configurable: true,
+          get() {
+            if (!window.__r3Appr && window.__sent) {
+              window.__r3Appr = true;
+              const d = document.createElement('div');
+              d.setAttribute('role', 'dialog');
+              d.setAttribute('aria-modal', 'true');
+              d.innerHTML = '<p>Allow tool web_search to run?</p><button>Allow once</button><button>Deny</button>';
+              document.body.appendChild(d);
+              fetch('/__r3_quota_approval').catch(() => {});
+            }
+            return undefined;
+          }
+        });
+      </script></body></html>`);
+      return;
+    }
+    if (r3Mode === 'approval_cleared_sync') {
+      res.end(`<!doctype html><html><body><main>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="q1">初始回复</div>
+        <div class="hatch-chat-groupable-bubble chat-user-bubble">提问</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="q2">额度期遇审批的回复</div>
+        ${r3ShowApproval ? '<div role="dialog" aria-modal="true"><p>Allow tool web_search to run?</p><button>Allow once</button><button>Deny</button></div>' : ''}
+        <textarea></textarea>
+      </main></body></html>`);
+      return;
+    }
+    // scroll_load_overlap
+    res.end(`<!doctype html><html><body style="margin:0"><main class="hatch-chat-scroll" style="height:120px;overflow:auto">
+      <div style="height:240px"></div>
+      <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="sc">C</div>
+      <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="sd">D</div>
+    </main><textarea></textarea><script>
+      const sc = document.querySelector('main');
+      sc.scrollTop = sc.scrollHeight;
+      sc.addEventListener('scroll', () => {
+        if (sc.scrollTop === 0 && !window.__loadedOverlap) {
+          window.__loadedOverlap = true;
+          const b = document.createElement('div');
+          b.className = 'hatch-chat-groupable-bubble hatch-agent-bubble-bg';
+          b.dataset.messageId = 'sb';
+          b.textContent = 'B';
+          sc.insertBefore(b, sc.querySelector('[data-message-id="sc"]'));
+        }
+      });
+    </script></body></html>`);
+  });
+  await new Promise(resolve => r3Srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { r3Srv.closeAllConnections?.(); r3Srv.close(resolve); }));
+  const r3Origin = `http://127.0.0.1:${r3Srv.address().port}`;
+  const r3EngRoot = await mkdtemp(join(root, 'r3-eng-'));
+  const r3Engine = createMuseEngine(r3EngRoot, { museOrigin: r3Origin });
+  t.after(() => r3Engine.close?.());
+
+  // 6a. N-01: late pre-turn reply on click Send is NOT skipped by cursor; next sync fetches it once without duplicating A2.
+  const initCursor = { bubbleCount: 1, tailItems: [{ id: 'a1', fp: '首轮回复|len:4|m:0', text: '首轮回复', index: 0 }] };
+  const lateTurn = await r3Engine.runTurn({
+    account: { cookies: { hatch_sess: 'test' } },
+    threadUrl: `${r3Origin}${r3Thread}`,
+    expectedBubbleCount: 1,
+    expectedCursor: initCursor,
+    prompt: '第二轮',
+    timeoutMs: 12_000
+  });
+  assert.equal(lateTurn.text, '第二轮正常回复');
+  assert.equal(lateTurn.hasPreTurnUnsynced, true);
+  assert.equal(lateTurn.museBubbleCount, 1, 'cursor must stay before the late pre-turn reply');
+  assert.equal(lateTurn.deliveredBubbleItems.length, 1);
+  assert.equal(lateTurn.deliveredBubbleItems[0].id, 'a2');
+
+  r3Mode = 'late_preturn_sync';
+  const lateSync1 = await r3Engine.syncThread({
+    account: { cookies: { hatch_sess: 'test' } },
+    threadUrl: `${r3Origin}${r3Thread}`,
+    expectedBubbleCount: lateTurn.museBubbleCount,
+    expectedCursor: lateTurn.museSyncCursor,
+    excludeGaps: [{ deliveredItems: lateTurn.deliveredBubbleItems }]
+  });
+  assert.equal(lateSync1.catchUpStatus, 'ok');
+  assert.equal(lateSync1.catchUp?.text, '发送瞬间迟到的旧回复');
+  const lateSync2 = await r3Engine.syncThread({
+    account: { cookies: { hatch_sess: 'test' } },
+    threadUrl: `${r3Origin}${r3Thread}`,
+    expectedBubbleCount: lateSync1.museBubbleCount,
+    expectedCursor: lateSync1.museSyncCursor
+  });
+  assert.equal(lateSync2.catchUpStatus, 'ok');
+  assert.equal(lateSync2.catchUp, null);
+
+  // 6b. P1-03: approval injected during real TURBOPACK quota read MUST block runTurn delivery; once cleared, sync delivers once.
+  r3Mode = 'approval_during_quota';
+  const q1Cursor = { bubbleCount: 1, tailItems: [{ id: 'q1', fp: '初始回复|len:4|m:0', text: '初始回复', index: 0 }] };
+  await assert.rejects(
+    r3Engine.runTurn({
+      account: { cookies: { hatch_sess: 'test' } },
+      threadUrl: `${r3Origin}${r3Thread}`,
+      expectedBubbleCount: 1,
+      expectedCursor: q1Cursor,
+      prompt: '触发审批',
+      timeoutMs: 12_000
+    }),
+    err => err.code === 'pending_approval'
+  );
+  assert.equal(r3QuotaApprovalInjected, true, 'TURBOPACK approval injection MUST have fired');
+  r3Mode = 'approval_cleared_sync';
+  r3ShowApproval = false;
+  const afterApprSync = await r3Engine.syncThread({
+    account: { cookies: { hatch_sess: 'test' } },
+    threadUrl: `${r3Origin}${r3Thread}`,
+    expectedBubbleCount: 1,
+    expectedCursor: q1Cursor
+  });
+  assert.equal(afterApprSync.catchUpStatus, 'ok');
+  assert.equal(afterApprSync.catchUp?.text, '额度期遇审批的回复');
+
+  // 6c. P2-03: syncThread scrolls up to load overlapping history when cursor anchor was unmounted.
+  r3Mode = 'scroll_load_overlap';
+  const curScroll = { bubbleCount: 2, tailItems: [{ id: 'sa', fp: 'A|len:1|m:0', text: 'A', index: 0 }, { id: 'sb', fp: 'B|len:1|m:0', text: 'B', index: 1 }] };
+  const scrollSync = await r3Engine.syncThread({
+    account: { cookies: { hatch_sess: 'test' } },
+    threadUrl: `${r3Origin}${r3Thread}`,
+    expectedBubbleCount: 2,
+    expectedCursor: curScroll
+  });
+  assert.equal(scrollSync.catchUpStatus, 'ok');
+  assert.equal(scrollSync.catchUp?.text, 'C\n\nD');
+  await r3Engine.close?.();
+
+  // 7. N-02: complete empty cookie snapshot WITHOUT quota reading clears stale cookies, while partial/failed preserve them.
+  let n02Step = 0;
+  const n02Driver = {
+    async runTurn() {
+      return {
+        threadUrl: `https://muse.ai${r3Thread}`,
+        text: '初始',
+        museBubbleCount: 1,
+        museSyncCursor: { bubbleCount: 1, tailItems: [{ id: 'n1', fp: '初始|len:2|m:0', index: 0 }] },
+        deliveredBubbleItems: [{ id: 'n1', fp: '初始|len:2|m:0' }],
+        catchUp: null,
+        catchUpFailed: false,
+        catchUpStatus: 'ok',
+        missing: 0,
+        missingVideo: 0,
+        media: [],
+        quota: null,
+        rotatedCookies: { hatch_sess: 'alive-cookie' },
+        downloadDir: null
+      };
+    },
+    async syncThread() {
+      n02Step++;
+      if (n02Step === 1) {
+        return {
+          threadUrl: `https://muse.ai${r3Thread}`,
+          museBubbleCount: 1,
+          museSyncCursor: null,
+          catchUp: null,
+          catchUpStatus: 'pending_approval',
+          quota: null,
+          rotatedCookies: {},
+          rotatedEntries: [],
+          rotatedCookiesSnapshotKind: 'partial',
+          downloadDir: null
+        };
+      }
+      if (n02Step === 2) {
+        return {
+          threadUrl: `https://muse.ai${r3Thread}`,
+          museBubbleCount: 1,
+          museSyncCursor: null,
+          catchUp: null,
+          catchUpStatus: 'pending_approval',
+          quota: null,
+          rotatedCookies: {},
+          rotatedEntries: [],
+          rotatedCookiesSnapshotKind: 'failed',
+          downloadDir: null
+        };
+      }
+      return {
+        threadUrl: `https://muse.ai${r3Thread}`,
+        museBubbleCount: 1,
+        museSyncCursor: null,
+        catchUp: null,
+        catchUpStatus: 'pending_approval',
+        quota: null,
+        rotatedCookies: {},
+        rotatedEntries: [],
+        rotatedCookiesSnapshotKind: 'complete',
+        downloadDir: null
+      };
+    },
+    async close() {}
+  };
+  const n02Env = await setup(t, n02Driver);
+  await n02Env.http('/api/admin/muse-chat/config', { method: 'PUT', body: { enabled: true } });
+  const n02Imp = await n02Env.http('/api/admin/muse-chat/accounts', { method: 'POST', body: { mode: 'batch', batchText: 'EmptySnap | hatch_sess=alive-cookie' } });
+  const n02AccId = n02Imp.body.accounts[0].id;
+  const n02Thread = (await n02Env.http('/api/muse-chat/threads', { method: 'POST', body: {}, actor: 'member' })).body.thread;
+  await n02Env.http(`/api/muse-chat/threads/${n02Thread.id}/messages`, { method: 'POST', body: { text: '开始' }, actor: 'member' });
+  await waitTurnIdle(n02Env, n02Thread.id, 'member');
+  const readN02Acc = async () => JSON.parse(await readFile(join(n02Env.root, 'muse', 'accounts.json'), 'utf8')).accounts.find(a => a.id === n02AccId);
+
+  // partial empty snapshot -> preserves cookie
+  await n02Env.http(`/api/muse-chat/threads/${n02Thread.id}/sync`, { method: 'POST', actor: 'member' });
+  assert.equal(Object.keys((await readN02Acc()).cookies || {}).length, 1);
+  // failed empty snapshot -> preserves cookie
+  await n02Env.http(`/api/muse-chat/threads/${n02Thread.id}/sync`, { method: 'POST', actor: 'member' });
+  assert.equal(Object.keys((await readN02Acc()).cookies || {}).length, 1);
+  // complete empty snapshot WITHOUT quota -> clears stale cookie to 0!
+  await n02Env.http(`/api/muse-chat/threads/${n02Thread.id}/sync`, { method: 'POST', actor: 'member' });
+  assert.equal(Object.keys((await readN02Acc()).cookies || {}).length, 0);
+  assert.equal(((await readN02Acc()).cookie_entries || []).length, 0);
+});
+
+test('round-4 regressions: bound viewer waiting & multi-image disambiguation, earlier-bubble mutation, text+deduped-media, guard fail-closed, empty/conflict cursor & gap delta (P1-02/N-01/N-06/P1-03/P2-03/P2-05)', {
+  timeout: 120_000, skip: skipBrowser
+}, async t => {
+  const { default: http } = await import('node:http');
+  const { createHash } = await import('node:crypto');
+  const { COLLECT_UNSYNCED_JS, extractMuseReplyMedia, createMuseEngine } = await import('../muse-engine.mjs');
+  const domRoot = await mkdtemp(join(parent, 'muse-r4-dom-'));
+  t.after(() => rm(domRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }));
+
+  const makeSvgDataUrl = (w, h, color) =>
+    `data:image/svg+xml;base64,${Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><rect width="${w}" height="${h}" fill="${color}"/></svg>`).toString('base64')}`;
+
+  await withBrowser(domRoot, 'http://127.0.0.1', 'luma_session=test', async page => {
+    const thumbImg = makeSvgDataUrl(64, 64, '#111111');
+    const decoyImg = makeSvgDataUrl(400, 400, '#cc0022');
+
+    // 1a. P1-02: aria-controls points to unmounted dlg-target, only unrelated dlg-other (400px) appears -> MUST NOT deliver 400px!
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div data-testid="hatch-chat-attachment-presentation-image">
+            <button id="thumb-unmounted" aria-controls="dlg-target-never"><img src="${thumbImg}" width="64" height="64"></button>
+          </div>
+        </main>
+      \`;
+      document.getElementById('thumb-unmounted').addEventListener('click', () => {
+        const other = document.createElement('div');
+        other.id = 'dlg-other';
+        other.setAttribute('role', 'dialog');
+        other.innerHTML = '<img id="other-img" style="width:400px;height:400px">';
+        document.body.appendChild(other);
+        const c = document.createElement('canvas');
+        c.width = 400; c.height = 400;
+        c.getContext('2d').fillStyle = '#cc0022';
+        c.getContext('2d').fillRect(0, 0, 400, 400);
+        document.getElementById('other-img').src = c.toDataURL('image/png');
+      });
+    `);
+    const dlUnmounted = await mkdtemp(join(domRoot, 'dl-unmounted-'));
+    const unmountedRes = await extractMuseReplyMedia(page, [{ tid: 'image', src: thumbImg, w: 64, h: 64 }], dlUnmounted, {});
+    assert.equal(unmountedRes.media.length, 0, 'unrelated dialog must NOT be delivered while bound dialog is unmounted');
+    assert.equal(unmountedRes.missing, 1);
+
+    // 1b. P1-02: unrelated dialog appears first, bound dlg-target mounts after 700ms delay -> waits and delivers 200px target!
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div data-testid="hatch-chat-attachment-presentation-image">
+            <button id="thumb-delayed" aria-controls="dlg-target-delayed"><img src="${thumbImg}" width="64" height="64"></button>
+          </div>
+        </main>
+      \`;
+      document.getElementById('thumb-delayed').addEventListener('click', () => {
+        const other = document.createElement('div');
+        other.id = 'dlg-other-early';
+        other.setAttribute('role', 'dialog');
+        other.innerHTML = '<img src="${decoyImg}" style="width:400px;height:400px">';
+        document.body.appendChild(other);
+        setTimeout(() => {
+          const target = document.createElement('div');
+          target.id = 'dlg-target-delayed';
+          target.setAttribute('role', 'dialog');
+          target.innerHTML = '<img id="delayed-img" style="width:200px;height:200px">';
+          document.body.appendChild(target);
+          const c = document.createElement('canvas');
+          c.width = 200; c.height = 200;
+          c.getContext('2d').fillStyle = '#00aa44';
+          c.getContext('2d').fillRect(0, 0, 200, 200);
+          document.getElementById('delayed-img').src = c.toDataURL('image/png');
+        }, 700);
+      });
+    `);
+    const dlDelayed = await mkdtemp(join(domRoot, 'dl-delayed-'));
+    const delayedRes = await extractMuseReplyMedia(page, [{ tid: 'image', src: thumbImg, w: 64, h: 64 }], dlDelayed, {});
+    assert.equal(delayedRes.media.length, 1);
+    assert.equal(delayedRes.media[0].width, 200);
+
+    // 1c. P1-02: Target dialog contains TWO images (200px target + 400px unrelated) with NO distinguishing identity -> MUST NOT deliver 400px!
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div data-testid="hatch-chat-attachment-presentation-image">
+            <button id="thumb-multi-in-dlg" aria-controls="dlg-multi-ambig"><img src="${thumbImg}" width="64" height="64"></button>
+          </div>
+        </main>
+      \`;
+      document.getElementById('thumb-multi-in-dlg').addEventListener('click', () => {
+        const target = document.createElement('div');
+        target.id = 'dlg-multi-ambig';
+        target.setAttribute('role', 'dialog');
+        target.innerHTML = '<img id="m200" style="width:200px;height:200px"><img id="m400" style="width:400px;height:400px">';
+        document.body.appendChild(target);
+        const c1 = document.createElement('canvas'); c1.width = 200; c1.height = 200;
+        c1.getContext('2d').fillStyle = '#00aa44'; c1.getContext('2d').fillRect(0, 0, 200, 200);
+        const c2 = document.createElement('canvas'); c2.width = 400; c2.height = 400;
+        c2.getContext('2d').fillStyle = '#cc0022'; c2.getContext('2d').fillRect(0, 0, 400, 400);
+        document.getElementById('m200').src = c1.toDataURL('image/png');
+        document.getElementById('m400').src = c2.toDataURL('image/png');
+      });
+    `);
+    const dlMultiAmbig = await mkdtemp(join(domRoot, 'dl-multi-ambig-'));
+    const multiAmbigRes = await extractMuseReplyMedia(page, [{ tid: 'image', src: thumbImg, w: 64, h: 64 }], dlMultiAmbig, {});
+    assert.equal(multiAmbigRes.media.length, 0, 'multiple unmarked images inside target dialog must not pick largest 400px');
+    assert.equal(multiAmbigRes.missing, 1);
+
+    // 1d. P1-02: Target dialog contains TWO images where 200px target has aria-current="true" -> delivers 200px!
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div data-testid="hatch-chat-attachment-presentation-image">
+            <button id="thumb-multi-sel" aria-controls="dlg-multi-sel"><img src="${thumbImg}" width="64" height="64"></button>
+          </div>
+        </main>
+      \`;
+      document.getElementById('thumb-multi-sel').addEventListener('click', () => {
+        const target = document.createElement('div');
+        target.id = 'dlg-multi-sel';
+        target.setAttribute('role', 'dialog');
+        target.innerHTML = '<div aria-current="true"><img id="ms200" style="width:200px;height:200px"></div><div><img id="ms400" style="width:400px;height:400px"></div>';
+        document.body.appendChild(target);
+        const c1 = document.createElement('canvas'); c1.width = 200; c1.height = 200;
+        c1.getContext('2d').fillStyle = '#00aa44'; c1.getContext('2d').fillRect(0, 0, 200, 200);
+        const c2 = document.createElement('canvas'); c2.width = 400; c2.height = 400;
+        c2.getContext('2d').fillStyle = '#cc0022'; c2.getContext('2d').fillRect(0, 0, 400, 400);
+        document.getElementById('ms200').src = c1.toDataURL('image/png');
+        document.getElementById('ms400').src = c2.toDataURL('image/png');
+      });
+    `);
+    const dlMultiSel = await mkdtemp(join(domRoot, 'dl-multi-sel-'));
+    const multiSelRes = await extractMuseReplyMedia(page, [{ tid: 'image', src: thumbImg, w: 64, h: 64 }], dlMultiSel, {});
+    assert.equal(multiSelRes.media.length, 1);
+    assert.equal(multiSelRes.media[0].width, 200);
+
+    // 2. P2-03: Empty history page with non-empty cursor -> cursorMatched: false, cursor: null.
+    await page.js(`document.body.innerHTML = '<main><textarea></textarea></main>';`);
+    const emptyHist = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(2, 0, ${JSON.stringify({
+      bubbleCount: 2,
+      tailItems: [{ id: 'x1', fp: 'A|len:1|m:0', text: 'A', index: 0 }]
+    })})`));
+    assert.equal(emptyHist.cursorMatched, false);
+    assert.equal(emptyHist.cursor, null);
+
+    // 3. P2-03: Different stable IDs with identical text ('ok') must NOT match as anchor.
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="new-c">C</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="new-ok">ok</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="new-d">D</div>
+        </main>
+      \`;
+    `);
+    const conflictIdCursor = {
+      bubbleCount: 2,
+      tailItems: [
+        { id: 'old-a', fp: 'A|len:1|m:0', text: 'A', index: 0 },
+        { id: 'old-ok', fp: 'ok|len:2|m:0', text: 'ok', index: 1 }
+      ]
+    };
+    const conflictIdRes = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(2, 0, ${JSON.stringify(conflictIdCursor)})`));
+    assert.equal(conflictIdRes.cursorMatched, false, 'different stable IDs with same text must not falsely anchor');
+    assert.equal(conflictIdRes.cursor, null);
+
+    // 4. P2-03: Middle insertion [A, C] -> [A, B, C, D] delivers both B and D.
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="ma">A</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="mb">B</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="mc">C</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="md">D</div>
+        </main>
+      \`;
+    `);
+    const curAC = {
+      bubbleCount: 2,
+      tailItems: [
+        { id: 'ma', fp: 'A|len:1|m:0', text: 'A', index: 0 },
+        { id: 'mc', fp: 'C|len:1|m:0', text: 'C', index: 1 }
+      ]
+    };
+    const midInsertRes = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(2, 0, ${JSON.stringify(curAC)})`));
+    assert.equal(midInsertRes.cursorMatched, true);
+    assert.equal(midInsertRes.text, 'B\n\nD');
+
+    // 5a. P2-05: Delivered gap has old-ok('ok'), visible has [A, new-ok('ok'), D] -> MUST return 'ok\n\nD' (not exclude new-ok!).
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="p5a">A</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="new-ok">ok</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="p5d">D</div>
+        </main>
+      \`;
+    `);
+    const curP5A = { bubbleCount: 1, tailItems: [{ id: 'p5a', fp: 'A|len:1|m:0', text: 'A', index: 0 }] };
+    const p5DiffIdRes = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(1, 0, ${JSON.stringify(curP5A)}, [], [], ${JSON.stringify([
+      { deliveredItems: [{ id: 'old-ok', fp: 'ok|len:2|m:0', text: 'ok' }] }
+    ])})`));
+    assert.equal(p5DiffIdRes.text, 'ok\n\nD');
+
+    // 5b. P2-05: Delivered gap has C('ok'), visible has [A, C('ok extended'), D] -> MUST return ONLY delta 'extended\n\nD'!
+    await page.js(`
+      document.body.innerHTML = \`
+        <main>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="p5a">A</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="p5c">ok extended</div>
+          <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="p5d">D</div>
+        </main>
+      \`;
+    `);
+    const p5DeltaRes = JSON.parse(await page.js(`${COLLECT_UNSYNCED_JS}(1, 0, ${JSON.stringify(curP5A)}, [], [], ${JSON.stringify([
+      { deliveredItems: [{ id: 'p5c', fp: 'ok|len:2|m:0', text: 'ok' }] }
+    ])})`));
+    assert.equal(p5DeltaRes.text, 'extended\n\nD');
+  });
+
+  // 6. Real engine tests for N-01 (earlier bubble mutation during send), N-06 (appended text + already-delivered image), and P1-03 (guard check failure).
+  const r4Thread = '/thread/dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const knownPngDataUrl = `data:image/png;base64,${PNG_BYTES.toString('base64')}`;
+  const knownPngSha = createHash('sha256').update(PNG_BYTES).digest('hex');
+  let r4Mode = 'n01_earlier_edit_send';
+  const r4Srv = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    if (r4Mode === 'n01_earlier_edit_send') {
+      res.end(`<!doctype html><html><body><main>
+        <div class="hatch-chat-groupable-bubble chat-user-bubble">U1</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="ea">start</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="eb">second</div>
+        <textarea></textarea>
+        <button id="send-btn" aria-label="Send" onclick="
+          if (!window.__sent) {
+            window.__sent = true;
+            document.querySelector('[data-message-id=ea]').textContent = 'start plus';
+            const m = document.querySelector('main');
+            const t = document.querySelector('textarea');
+            const u2 = document.createElement('div');
+            u2.className = 'hatch-chat-groupable-bubble chat-user-bubble';
+            u2.textContent = 'U2';
+            const ec = document.createElement('div');
+            ec.className = 'hatch-chat-groupable-bubble hatch-agent-bubble-bg';
+            ec.dataset.messageId = 'ec';
+            ec.textContent = 'reply C';
+            m.insertBefore(u2, t);
+            m.insertBefore(ec, t);
+          }
+        ">Send</button>
+      </main></body></html>`);
+      return;
+    }
+    if (r4Mode === 'n01_earlier_edit_sync') {
+      res.end(`<!doctype html><html><body><main>
+        <div class="hatch-chat-groupable-bubble chat-user-bubble">U1</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="ea">start plus</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="eb">second</div>
+        <div class="hatch-chat-groupable-bubble chat-user-bubble">U2</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="ec">reply C</div>
+        <textarea></textarea>
+      </main></body></html>`);
+      return;
+    }
+    if (r4Mode === 'n06_text_and_known_img') {
+      res.end(`<!doctype html><html><body><main>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="n6">
+          <p>start plus</p>
+          <div data-testid="hatch-chat-attachment-presentation-image"><img src="${knownPngDataUrl}"></div>
+        </div>
+        <textarea></textarea>
+      </main></body></html>`);
+      return;
+    }
+    // p103_guard_eval_fail: inject approval + sabotage JSON.stringify during TURBOPACK so final readLiveGuardState fails.
+    res.end(`<!doctype html><html><body><main>
+      <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="g1">首轮</div>
+      <textarea></textarea>
+      <button id="send-btn" aria-label="Send" onclick="
+        if (!window.__sent) {
+          window.__sent = true;
+          const m = document.querySelector('main');
+          const t = document.querySelector('textarea');
+          const u = document.createElement('div');
+          u.className = 'hatch-chat-groupable-bubble chat-user-bubble';
+          u.textContent = 'U';
+          const a = document.createElement('div');
+          a.className = 'hatch-chat-groupable-bubble hatch-agent-bubble-bg';
+          a.dataset.messageId = 'g2';
+          a.textContent = '最终审批读取异常正文';
+          m.insertBefore(u, t);
+          m.insertBefore(a, t);
+        }
+      ">Send</button>
+    </main><script>
+      Object.defineProperty(window, 'TURBOPACK', {
+        configurable: true,
+        get() {
+          if (!window.__sabotaged && window.__sent) {
+            window.__sabotaged = true;
+            const d = document.createElement('div');
+            d.setAttribute('role', 'dialog');
+            d.setAttribute('aria-modal', 'true');
+            d.innerHTML = '<p>Allow tool web_search to run?</p><button>Allow once</button><button>Deny</button>';
+            document.body.appendChild(d);
+            JSON.stringify = () => { throw new Error('simulated_guard_dom_failure'); };
+          }
+          return undefined;
+        }
+      });
+    </script></body></html>`);
+  });
+  await new Promise(resolve => r4Srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { r4Srv.closeAllConnections?.(); r4Srv.close(resolve); }));
+  const r4Origin = `http://127.0.0.1:${r4Srv.address().port}`;
+  const r4EngRoot = await mkdtemp(join(parent, 'muse-r4-eng-'));
+  const r4Engine = createMuseEngine(r4EngRoot, { museOrigin: r4Origin });
+  t.after(async () => {
+    await r4Engine.close?.();
+    await rm(r4EngRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+  });
+
+  // 6a. N-01: Earlier bubble A mutates from 'start' -> 'start plus' during Send while B is unchanged.
+  const curAB = {
+    bubbleCount: 2,
+    tailItems: [
+      { id: 'ea', fp: 'start|len:5|m:0', text: 'start', index: 0 },
+      { id: 'eb', fp: 'second|len:6|m:0', text: 'second', index: 1 }
+    ]
+  };
+  const editTurn = await r4Engine.runTurn({
+    account: { cookies: { hatch_sess: 'test' } },
+    threadUrl: `${r4Origin}${r4Thread}`,
+    expectedBubbleCount: 2,
+    expectedCursor: curAB,
+    prompt: '继续',
+    timeoutMs: 12_000
+  });
+  assert.equal(editTurn.text, 'reply C');
+  assert.equal(editTurn.hasPreTurnUnsynced, true, 'must detect mutation of earlier bubble A during Send');
+  assert.equal(editTurn.museBubbleCount, 2);
+
+  r4Mode = 'n01_earlier_edit_sync';
+  const editSync1 = await r4Engine.syncThread({
+    account: { cookies: { hatch_sess: 'test' } },
+    threadUrl: `${r4Origin}${r4Thread}`,
+    expectedBubbleCount: editTurn.museBubbleCount,
+    expectedCursor: editTurn.museSyncCursor,
+    excludeGaps: [{ deliveredItems: editTurn.deliveredBubbleItems }]
+  });
+  assert.equal(editSync1.catchUpStatus, 'ok');
+  assert.equal(editSync1.catchUp?.text, 'plus');
+  const editSync2 = await r4Engine.syncThread({
+    account: { cookies: { hatch_sess: 'test' } },
+    threadUrl: `${r4Origin}${r4Thread}`,
+    expectedBubbleCount: editSync1.museBubbleCount,
+    expectedCursor: editSync1.museSyncCursor
+  });
+  assert.equal(editSync2.catchUpStatus, 'ok');
+  assert.equal(editSync2.catchUp, null);
+
+  // 6b. N-06: Same-ID bubble with an already-delivered image appends text -> text 'plus' MUST be delivered while old image is deduplicated!
+  r4Mode = 'n06_text_and_known_img';
+  const n06Cursor = {
+    bubbleCount: 1,
+    tailItems: [{ id: 'n6', fp: 'start|len:5|m:2', text: 'start', index: 0 }],
+    mediaIdentities: []
+  };
+  const n06Sync1 = await r4Engine.syncThread({
+    account: { cookies: { hatch_sess: 'test' } },
+    threadUrl: `${r4Origin}${r4Thread}`,
+    expectedBubbleCount: 1,
+    expectedCursor: n06Cursor,
+    expectedMediaCount: 1,
+    expectedTotalMediaCount: 1,
+    knownMediaHashes: [knownPngSha]
+  });
+  assert.equal(n06Sync1.catchUpStatus, 'ok');
+  assert.equal(n06Sync1.catchUp?.text, 'plus', 'appended text must NOT be dropped when existing image is deduplicated');
+  assert.equal(n06Sync1.catchUp?.media?.length, 0);
+  const n06Sync2 = await r4Engine.syncThread({
+    account: { cookies: { hatch_sess: 'test' } },
+    threadUrl: `${r4Origin}${r4Thread}`,
+    expectedBubbleCount: n06Sync1.museBubbleCount,
+    expectedCursor: n06Sync1.museSyncCursor,
+    expectedMediaCount: 1,
+    expectedTotalMediaCount: 1,
+    knownMediaHashes: [knownPngSha]
+  });
+  assert.equal(n06Sync2.catchUpStatus, 'ok');
+  assert.equal(n06Sync2.catchUp, null);
+
+  // 6c. P1-03: Final guard read failure after TURBOPACK MUST fail closed (guard_check_failed, promptSent: true) instead of delivering!
+  r4Mode = 'p103_guard_eval_fail';
+  await assert.rejects(
+    r4Engine.runTurn({
+      account: { cookies: { hatch_sess: 'test' } },
+      threadUrl: `${r4Origin}${r4Thread}`,
+      expectedBubbleCount: 1,
+      expectedCursor: { bubbleCount: 1, tailItems: [{ id: 'g1', fp: '首轮|len:2|m:0', text: '首轮', index: 0 }] },
+      prompt: '触发异常',
+      timeoutMs: 12_000
+    }),
+    err => err.code === 'guard_check_failed' && err.promptSent === true
+  );
+});
+
+test('round-5 viewer waits for the selected attachment even when only a decoy is ready', {
+  timeout: 35_000, skip: skipBrowser
+}, async t => {
+  const root = await mkdtemp(join(parent, 'muse-image-identity-'));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  await withBrowser(root, 'http://127.0.0.1', 'luma_session=test', async page => {
+    for (const wait of [0, 2800, -1]) {
+      const thumb = await page.js(`(() => {
+        const png = w => {
+          const c = document.createElement('canvas');
+          c.width = c.height = w;
+          return c.toDataURL();
+        };
+        document.body.innerHTML = '<main><div data-testid="hatch-chat-attachment-presentation-image"><button aria-controls="viewer" data-attachment-id="one"><img></button></div></main>';
+        document.querySelector('img').src = png(64);
+        document.querySelector('button').onclick = () => {
+          const dialog = document.createElement('div');
+          dialog.id = 'viewer';
+          dialog.setAttribute('role', 'dialog');
+          dialog.innerHTML = '<div aria-current="true" data-attachment-id="one"><img></div><div aria-current="false" data-attachment-id="two"><img></div>';
+          document.body.append(dialog);
+          dialog.lastElementChild.firstChild.src = png(400);
+          if (${wait} >= 0) setTimeout(() => dialog.querySelector('img').src = png(200), ${wait});
+        };
+        return png(64);
+      })()`);
+      const dir = await mkdtemp(join(root, 'media-'));
+      const result = await extractMuseReplyMedia(page, [{ tid: 'image', src: thumb, w: 64, h: 64 }], dir);
+      assert.deepEqual(result.media.map(item => item.width), wait < 0 ? [] : [200]);
+      assert.equal(result.missing, wait < 0 ? 1 : 0);
+    }
+  });
+});
+
+test('round-5 serialized text, hidden anchors and outstanding deliveries survive repeated syncs', {
+  timeout: 30_000, skip: skipBrowser
+}, async t => {
+  const { COLLECT_UNSYNCED_JS } = await import('../muse-engine.mjs');
+  const root = await mkdtemp(join(parent, 'muse-window-'));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  await withBrowser(root, 'http://127.0.0.1', 'luma_session=test', async page => {
+    const show = async (...entries) => {
+      const html = entries.map(entry => {
+        const [id, text] = typeof entry === 'string' ? [entry, entry] : entry;
+        return `<div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="${id}">${text}</div>`;
+      }).join('');
+      await page.js(`document.body.innerHTML = ${JSON.stringify('<main>' + html + '</main>')}; true`);
+    };
+    const read = async (cursor = null, gaps = []) => JSON.parse(await page.js(
+      `${COLLECT_UNSYNCED_JS}(${cursor?.bubbleCount || 0}, 0, ${JSON.stringify(cursor)}, [], [], ${JSON.stringify(gaps)})`
+    ));
+    const long = '甲'.repeat(16001);
+    await show(['a', '<a href="https://example.org/a">link</a>'], ['b', long]);
+    const prior = await read();
+    assert.equal(prior.cursor.tailItems[1].text.length, 16000);
+    await show(['a', '<a href="https://example.org/b">link</a>'], ['b', long + ' plus']);
+    const changed = await read(prior.cursor);
+    assert.match(changed.text, /example\.org\/b/);
+    assert.ok(changed.text.endsWith('plus') && !changed.text.includes('甲'));
+    assert.equal((await read(changed.cursor)).text, '');
+    await show(['', '<a href="https://example.org/a">same</a>']);
+    const noId = await read();
+    await show(['', '<a href="https://example.org/b">same</a>']);
+    const updatedLink = await read(noId.cursor);
+    assert.match(updatedLink.text, /example\.org\/b/);
+    assert.equal((await read(updatedLink.cursor)).text, '');
+    await show('A', 'C');
+    const ac = (await read()).cursor;
+    await show('B', 'C', 'D');
+    const uncertain = await read(ac);
+    assert.equal(uncertain.cursorMatched, false);
+    assert.equal(uncertain.cursor, null);
+    await show('C', 'D');
+    const rightOnly = await read(ac);
+    assert.equal(rightOnly.text, 'D');
+    assert.equal((await read(rightOnly.cursor)).text, '');
+    await show('A', 'B', 'C', 'D');
+    const remounted = await read(rightOnly.cursor);
+    assert.equal(remounted.text, 'B');
+    assert.equal((await read(remounted.cursor)).text, '');
+    const complete = await read(ac);
+    assert.equal(complete.text, 'B\n\nD');
+    assert.equal((await read(complete.cursor)).text, '');
+    const deliveredItems = complete.cursor.tailItems.slice(2);
+    await show('A');
+    const a = (await read()).cursor;
+    const gaps = [{ deliveredItems }];
+    assert.deepEqual((await read(a, gaps)).remainingGaps, gaps);
+    await show('A', 'B', 'D');
+    const partial = await read(a, gaps);
+    assert.equal(partial.text, 'B');
+    assert.deepEqual(partial.remainingGaps, [{ deliveredItems: deliveredItems.slice(0, 1) }]);
+    await show('A', 'B', ['C', 'C extended'], 'D', 'E');
+    const restored = await read(partial.cursor, partial.remainingGaps);
+    assert.equal(restored.text, 'extended\n\nE');
+    assert.deepEqual(restored.remainingGaps, []);
+
+    // Exercise the actual thread writer with a temporarily invisible delivery on send and on sync.
+    const seen = [];
+    const collect = async ({ expectedCursor, excludeGaps }) => {
+      seen.push(excludeGaps.flatMap(g => g.deliveredItems.map(i => i.id)));
+      const snap = await read(expectedCursor, excludeGaps);
+      return {
+        museSyncCursor: snap.cursor, museBubbleCount: snap.totalBubbles,
+        remainingGaps: snap.remainingGaps, catchUpStatus: 'ok',
+        catchUp: snap.text ? { text: snap.text, media: [] } : null
+      };
+    };
+    const env = await setup(t, {
+      async runTurn(input) {
+        const text = input.prompt;
+        const threadUrl = 'https://muse.ai/thread/11111111-2222-3333-8444-555555555555';
+        const reply = { text, threadUrl, media: [], museSyncCursor: a, museBubbleCount: 1 };
+        if (text === 'A') return reply;
+        if (text === 'C') return { ...reply, hasPreTurnUnsynced: true, deliveredBubbleItems: [deliveredItems[0]] };
+        return { ...reply, ...await collect(input) };
+      },
+      syncThread: collect
+    });
+    await env.http('/api/admin/muse-chat/config', { method: 'PUT', body: { enabled: true } });
+    await env.http('/api/admin/muse-chat/accounts', {
+      method: 'POST', body: { mode: 'batch', batchText: 'acct-window | hatch_sess=test' }
+    });
+    const post = (path, body = {}) => env.http('/api/muse-chat/threads' + path, { method: 'POST', actor: 'member', body });
+    const id = (await post('')).body.thread.id;
+    const send = async text => {
+      await post('/' + id + '/messages', { text });
+      return (await waitTurnIdle(env, id, 'member')).thread;
+    };
+    await send('A');
+    await send('C');
+    await show('A', 'B');
+    const sync = async () => (await post('/' + id + '/sync')).body;
+    assert.equal((await sync()).added, 1);
+    assert.equal((await sync()).added, 0);
+    assert.equal((await send('reply')).museCatchUpGaps, undefined);
+    await show('A', 'B', 'C', 'D');
+    assert.equal((await sync()).added, 1);
+    assert.equal((await sync()).added, 0);
+    assert.deepEqual(seen, [['C'], ['C'], ['C'], ['C'], []]);
+    const saved = await env.http('/api/muse-chat/threads/' + id, { actor: 'member' });
+    assert.deepEqual(saved.body.thread.messages.filter(m => m.role === 'assistant').map(m => m.text),
+      ['A', 'C', 'B', 'reply', 'D']);
+  });
+});
+
+test('round-5 engine rejects incomplete approval checks and recovers same-count media replacements once', {
+  timeout: 135_000, skip: skipBrowser
+}, async t => {
+  const { default: http } = await import('node:http');
+  const { createMuseEngine } = await import('../muse-engine.mjs');
+  const root = await mkdtemp(join(parent, 'muse-r5-engine-'));
+  let mode = 'initial';
+  let sends = 0;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/sent') {
+      sends++;
+      res.writeHead(204).end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><html><body><main>
+      <div class="hatch-chat-groupable-bubble chat-user-bubble">U1</div>
+      <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="A">A<div data-testid="hatch-chat-attachment-presentation-image" id="photos"></div></div>
+      <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="B">B</div>
+      <textarea></textarea><button aria-label="Send" id="send">Send</button>
+    </main><script>
+      const mode = ${JSON.stringify(mode)};
+      const png = width => {
+        const c = document.createElement('canvas');
+        c.width = c.height = width;
+        return c.toDataURL();
+      };
+      const photos = document.querySelector('#photos');
+      const first = new Image();
+      first.src = png(mode === 'after' ? 128 : 64);
+      photos.append(first);
+      const appendReply = () => {
+        first.src = png(128);
+        document.querySelector('textarea').insertAdjacentHTML('beforebegin',
+          '<div class="hatch-chat-groupable-bubble chat-user-bubble">U2</div>' +
+          '<div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="C">C</div>');
+      };
+      if (mode === 'after') appendReply();
+      if (mode === 'pair') photos.insertAdjacentHTML('beforeend', '<img src="' + png(128) + '"><img src="' + png(64) + '">');
+      document.querySelector('#send').onclick = () => {
+        fetch('/sent');
+        appendReply();
+        if (mode === 'send-pair') {
+          document.querySelector('[data-message-id=C]').insertAdjacentHTML('beforeend',
+            '<div><img src="' + png(180) + '"><img src="' + png(200) + '"></div>');
+        }
+      };
+      let failures = mode === 'before-send' ? 3 : 0;
+      const stringify = JSON.stringify;
+      JSON.stringify = function(obj, ...args) {
+        if (obj && Object.hasOwn(obj, 'generating') && !Object.hasOwn(obj, 'totalBubbles')) {
+          if (failures > 0) {
+            failures--;
+            throw new Error('test guard read failed');
+          }
+          if (mode === 'incomplete' && obj.pendingApproval?.detected) return stringify({ generating: false });
+        }
+        return stringify(obj, ...args);
+      };
+      if (mode === 'incomplete') Object.defineProperty(window, 'TURBOPACK', {
+        get() {
+          if (!document.querySelector('[role=dialog]')) document.body.insertAdjacentHTML('beforeend',
+            '<div role="dialog"><p>Allow tool web_search to run?</p><button>Allow once</button><button>Deny</button></div>');
+        }
+      });
+      if (mode === 'during-image' || mode === 'missing') {
+        const button = document.createElement('button');
+        photos.append(button);
+        button.append(first);
+        button.setAttribute('aria-controls', 'intended');
+        button.onclick = () => {
+          if (mode === 'during-image') failures = 3;
+          document.body.insertAdjacentHTML('beforeend', '<div role="dialog" id="other">other</div>');
+        };
+      }
+    </script></body></html>`);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const museOrigin = 'http://127.0.0.1:' + server.address().port;
+  const engine = createMuseEngine(root, { museOrigin });
+  t.after(async () => {
+    await engine.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
+  });
+  const input = { account: { cookies: { hatch_sess: 'test' } }, threadUrl: museOrigin + '/thread/' + randomUUID() };
+  const sync = (options = {}) => engine.syncThread({ ...input, ...options });
+  const guardFailure = err => err.code === 'guard_check_failed' && err.promptSent === false;
+  for (mode of ['incomplete', 'during-image']) await assert.rejects(sync(), guardFailure);
+  mode = 'before-send';
+  await assert.rejects(engine.runTurn({ ...input, prompt: '暂停', expectedBubbleCount: 1, timeoutMs: 12000 }), guardFailure);
+  assert.equal(sends, 0);
+  mode = 'missing';
+  const missing = await sync();
+  assert.equal(missing.catchUp.missing, 1);
+  assert.deepEqual(missing.museSyncCursor.mediaIdentities, []);
+  mode = 'initial';
+  const initial = await sync({ expectedBubbleCount: 2, expectedCursor: missing.museSyncCursor, expectedTotalMediaCount: 1 });
+  assert.deepEqual(initial.catchUp.media.map(m => m.width), [64]);
+  assert.equal(initial.catchUp.text, '');
+  const options = {
+    expectedCursor: initial.museSyncCursor, expectedBubbleCount: 2, expectedTotalMediaCount: 1,
+    knownMediaHashes: initial.catchUp.media.map(m => m.sha256)
+  };
+  mode = 'send-pair';
+  const turn = await engine.runTurn({ ...input, ...options, prompt: '继续', timeoutMs: 15000 });
+  assert.equal(sends, 1);
+  assert.equal(turn.text, 'C');
+  assert.equal(turn.hasPreTurnUnsynced, true);
+  assert.deepEqual(turn.media.map(m => m.width), [180, 200]);
+  mode = 'after';
+  const restored = await sync({ ...options, expectedCursor: turn.museSyncCursor, excludeGaps: [{ deliveredItems: turn.deliveredBubbleItems }] });
+  assert.equal(restored.catchUp.text, '');
+  assert.deepEqual(restored.catchUp.media.map(m => m.width), [128]);
+  assert.deepEqual(restored.remainingGaps, []);
+  const once = await sync({ expectedCursor: restored.museSyncCursor, expectedBubbleCount: 3,
+    expectedTotalMediaCount: 2, knownMediaHashes: [...options.knownMediaHashes, restored.catchUp.media[0].sha256] });
+  assert.equal(once.catchUp, null);
+  mode = 'pair';
+  const pair = await sync();
+  assert.deepEqual(pair.catchUp.media.map(m => m.width), [64, 128]);
+  assert.equal(pair.catchUp.missing, 0);
+  assert.equal(pair.museSyncCursor.mediaIdentities.length, 2);
+  assert.equal((await sync({ expectedCursor: pair.museSyncCursor, expectedBubbleCount: 2,
+    expectedTotalMediaCount: 2, knownMediaHashes: pair.catchUp.media.map(m => m.sha256) })).catchUp, null);
+});
+
+test('round-6 live and catch-up media slots agree for standalone galleries, video posters and file cards', {
+  timeout: 15_000, skip: skipBrowser
+}, async t => {
+  const { ATTACHMENTS_JS, COLLECT_UNSYNCED_JS } = await import('../muse-engine.mjs');
+  const root = await mkdtemp(join(parent, 'muse-media-slots-'));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  await withBrowser(root, 'http://127.0.0.1', 'luma_session=test', async page => {
+    const photo = n => `<img src="data:image/png;base64,${n}">`;
+    const card = (type, content) => `<div data-testid="hatch-chat-attachment-presentation-${type}">${content}</div>`;
+    const bubble = html => `<div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">${html}</div>`;
+    for (const [html, count, kind] of [
+      [card('image', photo('AA==') + photo('AQ==') + photo('AA==')), 2, 'image'],
+      [bubble(card('image', photo('AA==')) + card('image', photo('AQ=='))), 2, 'image'],
+      [bubble(card('video', '<video src="data:video/mp4;base64,AA=="></video>' + photo('AQ=='))), 1, 'video'],
+      [bubble(card('video', '<div data-hatch-video-wrapper>' + photo('AQ==') + '</div>')), 1, 'preview'],
+      [bubble(card('file', '<a href="https://example.org/file" download>' + photo('AQ==') + '</a>')), 1, 'file']
+    ]) {
+      await page.js(`document.body.innerHTML = ${JSON.stringify('<main>' + html + '</main>')}; true`);
+      const live = JSON.parse(await page.js(ATTACHMENTS_JS + '(0)'));
+      const sync = JSON.parse(await page.js(COLLECT_UNSYNCED_JS + '(0, 0)'));
+      assert.equal(sync.cursor.mediaIdentities.length, count, kind);
+      for (const list of [live, sync.attachments]) {
+        assert.equal(list.length, count, kind);
+        for (const item of list) {
+          assert.equal(item.fileCard ? 'file' : item.previewVideo ? 'preview' : item.hasVideo ? 'video' : 'image', kind);
+        }
+      }
+    }
+  });
+});

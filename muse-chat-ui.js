@@ -1222,34 +1222,40 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       renderedThreadId = curThreadId;
     }
 
-    const activeIds = new Set();
-    const skillTurns = new Set(msgs.filter(m => m.role === 'user' && m.skills?.length && m.turnId).map(m => m.turnId));
-    msgs.forEach((msg, idx) => {
-      const id = msg.id || `idx-${idx}`;
-      activeIds.add(id);
-      const isLastUser = msg.role === 'user' && (idx === msgs.length - 1 || idx === msgs.length - 2);
-      const isFailedReply = msg.role === 'assistant' && ['failed', 'cancelled'].includes(msg.stage);
-      const canReuse = Boolean(isLastUser || isFailedReply || msg.skills?.length || skillTurns.has(msg.turnId));
-      const fp = messageFingerprint(msg, canReuse);
-      const existing = renderedMsgNodes.get(id);
-      if (existing && existing.fp === fp && existing.el.isConnected) {
-        return;
-      }
-      const nextNode = buildMessageNode(msg, canReuse);
-      if (existing && existing.el.isConnected) {
-        existing.el.replaceWith(nextNode);
-      } else {
-        box.append(nextNode);
-      }
-      renderedMsgNodes.set(id, { fp, el: nextNode });
-    });
-
+    const activeIds = new Set(msgs.map((msg, idx) => msg.id || `idx-${idx}`));
     for (const [id, entry] of [...renderedMsgNodes.entries()]) {
       if (!activeIds.has(id)) {
         entry.el.remove();
         renderedMsgNodes.delete(id);
       }
     }
+
+    const skillTurns = new Set(msgs.filter(m => m.role === 'user' && m.skills?.length && m.turnId).map(m => m.turnId));
+    let cursor = box.firstElementChild;
+    msgs.forEach((msg, idx) => {
+      const id = msg.id || `idx-${idx}`;
+      const isLastUser = msg.role === 'user' && (idx === msgs.length - 1 || idx === msgs.length - 2);
+      const isFailedReply = msg.role === 'assistant' && ['failed', 'cancelled'].includes(msg.stage);
+      const canReuse = Boolean(isLastUser || isFailedReply || msg.skills?.length || skillTurns.has(msg.turnId));
+      const fp = messageFingerprint(msg, canReuse);
+      const existing = renderedMsgNodes.get(id);
+      let node;
+      if (existing && existing.fp === fp && existing.el.isConnected) {
+        node = existing.el;
+      } else {
+        node = buildMessageNode(msg, canReuse);
+        if (existing && existing.el.isConnected) {
+          existing.el.replaceWith(node);
+          if (cursor === existing.el) cursor = node;
+        }
+        renderedMsgNodes.set(id, { fp, el: node });
+      }
+      if (node !== cursor) {
+        box.insertBefore(node, cursor);
+      } else {
+        cursor = cursor.nextElementSibling;
+      }
+    });
 
     applyMsgSearchState();
     if (!preserveScroll || nearBottom) {
@@ -2013,6 +2019,10 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       }
       if (data.added > 0) {
         toast(data.mediaCount > 0 ? `已同步新消息（含 ${data.mediaCount} 个附件）` : '已同步 Muse 最新消息');
+      } else if (data.pendingApproval) {
+        toast('Muse 正在等待工具权限确认，暂未同步未完成内容');
+      } else if (data.generating) {
+        toast('Muse 仍在生成中，请稍后再同步');
       } else {
         toast('暂无新的 Muse 消息或附件');
       }

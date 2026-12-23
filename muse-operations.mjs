@@ -4,7 +4,7 @@ import { HttpError } from './storage.mjs';
 import { EXT_TO_MIME, museSideThreadUrl } from './muse-engine.mjs';
 
 export const MUSE_MEDIA_NAME_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]{2,5}$/;
-const TURN_ID_RE = /^mturn-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const RUN_ID_RE = /^m(?:turn|sync)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const DELETION_ID_RE = /^mdelete-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const terminal = new Set(['completed', 'failed', 'cancelled']);
 const reasons = {
@@ -54,7 +54,7 @@ export function createMuseOperations(chatDir, mediaDir, writeJsonAtomic) {
     const files = new Set(await readdir(mediaDir));
     for (const name of await readdir(runDir)) {
       const id = name.slice(0, -5);
-      if (!name.endsWith('.json') || (!TURN_ID_RE.test(id) && !DELETION_ID_RE.test(id))) continue;
+      if (!name.endsWith('.json') || (!RUN_ID_RE.test(id) && !DELETION_ID_RE.test(id))) continue;
       try {
         const record = JSON.parse(await readFile(join(runDir, name), 'utf8'));
         if (record?.id !== id || !Array.isArray(record.media)) continue;
@@ -68,7 +68,7 @@ export function createMuseOperations(chatDir, mediaDir, writeJsonAtomic) {
   })();
 
   async function save(thread, message) {
-    if (!message || !TURN_ID_RE.test(message.turnId)) return;
+    if (!message || !RUN_ID_RE.test(message.turnId)) return;
     await ready;
     const current = runs.get(message.turnId);
     const status = terminal.has(message.stage) ? message.stage : 'running';

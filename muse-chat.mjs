@@ -327,17 +327,33 @@ export function createMuseChat(storageRoot, {
   }
 
   async function settleThreadQuota(thread) {
-    const msg = thread.messages?.at(-1);
-    if (!msg?.pendingQuotaDate) return;
-    await quota.recordTurnUsage(thread.authorId, {
-      ...msg.usage,
-      turnId: msg.turnId,
-      threadId: thread.id,
-      acceptedDate: msg.pendingQuotaDate
-    });
-    delete msg.pendingQuotaDate;
-    await writeThread(thread);
-    removePendingQuotaThread(thread.authorId, thread.id);
+    const pendingMsgs = (thread.messages || []).filter(m => m?.pendingQuotaDate);
+    if (!pendingMsgs.length) {
+      removePendingQuotaThread(thread.authorId, thread.id);
+      return;
+    }
+    let firstError = null;
+    for (const msg of pendingMsgs) {
+      try {
+        await quota.recordTurnUsage(thread.authorId, {
+          ...msg.usage,
+          turnId: msg.turnId,
+          threadId: thread.id,
+          acceptedDate: msg.pendingQuotaDate
+        });
+        delete msg.pendingQuotaDate;
+        await writeThread(thread);
+      } catch (err) {
+        if (!firstError) firstError = err;
+      }
+    }
+    const stillPending = (thread.messages || []).some(m => m?.pendingQuotaDate);
+    if (stillPending) {
+      addPendingQuotaThread(thread.authorId, thread.id);
+    } else {
+      removePendingQuotaThread(thread.authorId, thread.id);
+    }
+    if (firstError) throw firstError;
   }
 
   async function settlePendingQuota(userId) {
@@ -466,7 +482,7 @@ export function createMuseChat(storageRoot, {
           await settleThreadQuota(thread);
         } catch (err) {
           console.error('Muse 历史对话额度补结失败', thread.id, err.code || err.name, err.message);
-          if (thread.messages?.at(-1)?.pendingQuotaDate) addPendingQuotaThread(thread.authorId, thread.id);
+          if (thread.messages?.some(m => m?.pendingQuotaDate)) addPendingQuotaThread(thread.authorId, thread.id);
         }
         if (thread.status === 'running') {
           thread.status = 'idle';
@@ -546,13 +562,26 @@ export function createMuseChat(storageRoot, {
           priorMediaHashes.push(att.sha256);
         }
       }
-      expectedTotalMediaCount += Number(msg.usage?.hiddenImages || 0) + Number(msg.usage?.hiddenVideos || 0);
+      if (Array.isArray(msg.hiddenMediaHashes) && msg.hiddenMediaHashes.length) {
+        let newHidden = 0;
+        for (const h of msg.hiddenMediaHashes) {
+          if (typeof h === 'string' && h && !priorMediaHashes.includes(h)) {
+            priorMediaHashes.push(h);
+            newHidden++;
+          }
+        }
+        expectedTotalMediaCount += newHidden;
+      } else {
+        expectedTotalMediaCount += Number(msg.usage?.hiddenImages || 0) + Number(msg.usage?.hiddenVideos || 0);
+      }
     }
     return { priorMediaHashes, priorUploadHashes, expectedMediaCount, expectedTotalMediaCount };
   }
 
-  async function stageDeliveredMedia(items, quotaSnap, committedFiles) {
+  async function stageDeliveredMedia(items, quotaSnap, committedFiles, knownHashes = null) {
     const deliveredAttachments = [];
+    const hiddenMediaHashes = [];
+    const seenHidden = new Set(knownHashes || []);
     let deliveredImages = 0;
     let deliveredVideos = 0;
     let hiddenImages = 0;
@@ -592,11 +621,15 @@ export function createMuseChat(storageRoot, {
         mime = sniffed;
         isVideo = mime.startsWith('video/');
       }
+      const sha256 = item.sha256 || createHash('sha256').update(await readFile(item.tempPath)).digest('hex');
       const allowed = isFile || (isVideo ? quotaSnap.allowVideoDelivery : quotaSnap.allowImageDelivery);
       if (!allowed) {
+        await unlink(item.tempPath).catch(() => {});
+        if (seenHidden.has(sha256)) continue;
+        seenHidden.add(sha256);
+        hiddenMediaHashes.push(sha256);
         if (isVideo) hiddenVideos++;
         else hiddenImages++;
-        await unlink(item.tempPath).catch(() => {});
         continue;
       }
       const rawExt = extname(item.tempPath).toLowerCase();
@@ -607,7 +640,6 @@ export function createMuseChat(storageRoot, {
       const dstPath = join(mediaDir, mediaName);
       await copyFile(item.tempPath, dstPath);
       committedFiles.push({ mediaName, dstPath });
-      const sha256 = item.sha256 || createHash('sha256').update(await readFile(dstPath)).digest('hex');
       let duration = null;
       if (isVideo) {
         duration = Number.isFinite(item.duration) && item.duration > 0 ? item.duration : null;
@@ -632,7 +664,7 @@ export function createMuseChat(storageRoot, {
         savedGenerationId: null
       });
     }
-    return { deliveredAttachments, deliveredImages, deliveredVideos, hiddenImages, hiddenVideos, extraMissing, extraMissingVideo };
+    return { deliveredAttachments, deliveredImages, deliveredVideos, hiddenImages, hiddenVideos, hiddenMediaHashes, extraMissing, extraMissingVideo };
   }
 
   function buildSyncedMessage(catchUp, staged, ts) {
@@ -655,7 +687,30 @@ export function createMuseChat(storageRoot, {
       createdAt: ts,
       updatedAt: ts
     };
+    if (staged.hiddenMediaHashes?.length) {
+      msg.hiddenMediaHashes = staged.hiddenMediaHashes;
+    }
     return msg;
+  }
+
+  function saveSyncProgress(thread, result, retryMedia, isTurn = false) {
+    if (!result.catchUpFailed) {
+      if (Number.isInteger(result.museBubbleCount)) {
+        thread.museBubbleCount = isTurn ? result.museBubbleCount : Math.max(thread.museBubbleCount || 0, result.museBubbleCount);
+      }
+      if (result.museSyncCursor) {
+        thread.museSyncCursor = retryMedia
+          ? { ...result.museSyncCursor, mediaIdentities: [], retryMedia: true }
+          : result.museSyncCursor;
+      }
+    }
+    const remaining = result.catchUpFailed ? thread.museCatchUpGaps : result.remainingGaps;
+    const gaps = Array.isArray(remaining) ? [...remaining] : [];
+    if ((result.catchUpFailed || result.hasPreTurnUnsynced) && result.deliveredBubbleItems?.length) {
+      gaps.push({ deliveredItems: result.deliveredBubbleItems });
+    }
+    if (gaps.length) thread.museCatchUpGaps = gaps;
+    else delete thread.museCatchUpGaps;
   }
 
   function logMissingAttachments(label, turnId, source, extraMissing) {
@@ -682,12 +737,15 @@ export function createMuseChat(storageRoot, {
 
   function creatorThreadView(thread) {
     if (!thread || typeof thread !== 'object') return thread;
+    const { museSyncCursor: _cursor, museCatchUpGaps: _gaps, ...rest } = thread;
     return {
-      ...thread,
+      ...rest,
       accountLabel: sanitizeCreatorAccountLabel(thread.accountLabel, thread.accountId),
       // Older threads stored bundle statistics on shared badges as well.
-      messages: (thread.messages || []).map(msg =>
-        Array.isArray(msg.skills) ? { ...msg, skills: msg.skills.map(skillBadge) } : msg)
+      messages: (thread.messages || []).map(msg => {
+        const { hiddenMediaHashes: _hidden, ...msgRest } = msg;
+        return Array.isArray(msgRest.skills) ? { ...msgRest, skills: msgRest.skills.map(skillBadge) } : msgRest;
+      })
     };
   }
 
@@ -979,6 +1037,7 @@ export function createMuseChat(storageRoot, {
       let initialAccount;
       let quotaSnap;
       let turnPayload;
+      let rawLocalThread;
       let upstream;
 
       try {
@@ -1071,6 +1130,8 @@ export function createMuseChat(storageRoot, {
             latest.accountLabel = sanitizeCreatorAccountLabel(initialAccount.label, initialAccount.id);
             latest.museThreadUrl = null;
             latest.museBubbleCount = 0;
+            delete latest.museSyncCursor;
+            delete latest.museCatchUpGaps;
           }
           latest.status = 'running';
           latest.activeTurnId = turnId;
@@ -1082,6 +1143,7 @@ export function createMuseChat(storageRoot, {
           return latest;
         });
 
+        rawLocalThread = savedThread;
         turnPayload = {
           thread: creatorThreadView(savedThread),
           turnId,
@@ -1126,7 +1188,7 @@ export function createMuseChat(storageRoot, {
         quotaSnap,
         initialAccount,
         schedulerLease,
-        localThread: turnPayload.thread,
+        localThread: rawLocalThread,
         controller
       }).catch(error => console.error('Muse 对话执行失败', turnId, error.code || error.name)).finally(finishTurn);
       return turnPayload;
@@ -1211,6 +1273,8 @@ export function createMuseChat(storageRoot, {
               await withThreadLock(threadId, async () => {
                 const t = await readThreadRaw(user.id, threadId);
                 t.museThreadUrl = null;
+                delete t.museSyncCursor;
+                delete t.museCatchUpGaps;
                 t.accountId = currentAccount.id;
                 t.accountLabel = sanitizeCreatorAccountLabel(currentAccount.label, currentAccount.id);
                 const msg = t.messages.find(m => m.id === assistantMessageId);
@@ -1250,6 +1314,8 @@ export function createMuseChat(storageRoot, {
               route: frozenRoute,
               threadUrl: localThread.museThreadUrl || null,
               expectedBubbleCount: localThread.museBubbleCount || 0,
+              expectedCursor: localThread.museSyncCursor || null,
+              excludeGaps: localThread.museCatchUpGaps || [],
               expectedMediaCount,
               expectedTotalMediaCount,
               knownMediaHashes: priorMediaHashes,
@@ -1347,6 +1413,9 @@ export function createMuseChat(storageRoot, {
             t.activeTurnId = null;
             const msg = t.messages.find(m => m.id === assistantMessageId);
             if (msg) {
+              if (err.code === 'pending_approval' || err.code === 'generating' || err.code === 'thread_mismatch' || err.code === 'guard_check_failed') {
+                msg.text = '';
+              }
               msg.stage = 'failed';
               msg.error = isProxyErr ? PROXY_PUBLIC_MESSAGE : (err.message || 'Muse 对话失败。');
               msg.failureKind = failureKindForError(err);
@@ -1371,14 +1440,18 @@ export function createMuseChat(storageRoot, {
 
         try {
           if (result.catchUp) {
-            catchUpStaged = await stageDeliveredMedia(result.catchUp.media || [], quotaSnap, committedFiles);
+            catchUpStaged = await stageDeliveredMedia(result.catchUp.media || [], quotaSnap, committedFiles, priorMediaHashes);
           }
-          const staged = await stageDeliveredMedia(result.media || [], quotaSnap, committedFiles);
+          const combinedKnown = catchUpStaged?.hiddenMediaHashes?.length
+            ? [...priorMediaHashes, ...catchUpStaged.hiddenMediaHashes]
+            : priorMediaHashes;
+          const staged = await stageDeliveredMedia(result.media || [], quotaSnap, committedFiles, combinedKnown);
           deliveredAttachments = staged.deliveredAttachments;
           const deliveredImages = staged.deliveredImages;
           const deliveredVideos = staged.deliveredVideos;
           hiddenImages = staged.hiddenImages;
           hiddenVideos = staged.hiddenVideos;
+          const hiddenMediaHashes = staged.hiddenMediaHashes || [];
           extraMissing = staged.extraMissing;
           extraMissingVideo = staged.extraMissingVideo;
 
@@ -1389,8 +1462,9 @@ export function createMuseChat(storageRoot, {
               t.accountId = currentAccount.id;
               t.accountLabel = sanitizeCreatorAccountLabel(currentAccount.label, currentAccount.id);
             }
-            if (Number.isInteger(result.museBubbleCount)) {
-              t.museBubbleCount = result.museBubbleCount;
+            saveSyncProgress(t, result, extraMissing || catchUpStaged?.extraMissing, true);
+            if (result.catchUpFailed) {
+              console.warn('Muse 本轮前补拉未完成，保留原同步进度', turnId, result.catchUpStatus || 'error');
             }
             t.status = 'idle';
             t.activeTurnId = null;
@@ -1417,6 +1491,9 @@ export function createMuseChat(storageRoot, {
                 hiddenImages,
                 hiddenVideos
               };
+              if (hiddenMediaHashes.length) {
+                msg.hiddenMediaHashes = hiddenMediaHashes;
+              }
               if (deliveredImages || deliveredVideos || hiddenImages || hiddenVideos) {
                 msg.pendingQuotaDate = quotaSnap.acceptedDate;
               }
@@ -1612,20 +1689,83 @@ export function createMuseChat(storageRoot, {
         const refreshed = await accounts.getInternal(account.id);
         account = { ...refreshed, route: frozenRoute };
 
+        const persistSyncAccountState = async () => {
+          const successCheck = {
+            ok: true,
+            category: 'ok',
+            checkedAt: Math.floor(now() / 1000),
+            routeSig: routeSignature(frozenRoute),
+            sessionGen: account.session_gen || 0
+          };
+          const isCompleteCookieSnapshot =
+            syncRes?.rotatedCookiesSnapshotKind === 'complete' &&
+            Array.isArray(syncRes?.rotatedEntries);
+          const hasCookieUpdate = Boolean(
+            isCompleteCookieSnapshot ||
+            (syncRes?.rotatedCookies && Object.keys(syncRes.rotatedCookies).length) ||
+            (Array.isArray(syncRes?.rotatedEntries) && syncRes.rotatedEntries.length) ||
+            (Array.isArray(syncRes?.revokedEntries) && syncRes.revokedEntries.length) ||
+            (Array.isArray(syncRes?.rotatedOps) && syncRes.rotatedOps.length)
+          );
+          if (syncRes?.quota) {
+            await accounts.recordQuota(account.id, syncRes.quota, {
+              ok: true,
+              note: syncRes.quota.exhausted ? '官网额度已用尽' : '',
+              rotatedCookies: syncRes.rotatedCookies,
+              rotatedExpiries: syncRes.rotatedExpiries,
+              rotatedEntries: syncRes.rotatedEntries,
+              revokedEntries: syncRes.revokedEntries,
+              rotatedOps: syncRes.rotatedOps,
+              rotatedCookiesSnapshotKind: syncRes.rotatedCookiesSnapshotKind,
+              expectedCookieRev: account.cookie_rev ?? 0,
+              synced: true,
+              proxyCheck: successCheck
+            }).catch(() => {});
+          } else if (hasCookieUpdate) {
+            await accounts.recordOutcome(account.id, {
+              ok: true,
+              rotatedCookies: syncRes.rotatedCookies,
+              rotatedExpiries: syncRes.rotatedExpiries,
+              rotatedEntries: syncRes.rotatedEntries,
+              revokedEntries: syncRes.revokedEntries,
+              rotatedOps: syncRes.rotatedOps,
+              rotatedCookiesSnapshotKind: syncRes.rotatedCookiesSnapshotKind,
+              expectedCookieRev: account.cookie_rev ?? 0,
+              synced: true,
+              proxyCheck: successCheck
+            }).catch(() => {});
+          }
+        };
+
         syncRes = await engine.syncThread({
           account,
           route: frozenRoute,
           threadUrl: initial.museThreadUrl,
           expectedBubbleCount: initial.museBubbleCount || 0,
+          expectedCursor: initial.museSyncCursor || null,
+          excludeGaps: initial.museCatchUpGaps || [],
           expectedMediaCount,
           expectedTotalMediaCount,
           knownMediaHashes: priorMediaHashes,
           knownUploadHashes: priorUploadHashes
         });
 
+        if (syncRes?.catchUpStatus === 'pending_approval' || syncRes?.catchUpStatus === 'generating') {
+          await persistSyncAccountState();
+          return {
+            synced: false,
+            added: 0,
+            mediaCount: 0,
+            pendingApproval: syncRes.catchUpStatus === 'pending_approval',
+            generating: syncRes.catchUpStatus === 'generating',
+            thread: creatorThreadView(await readThreadRaw(user.id, threadId)),
+            quota: await quota.status(user.id)
+          };
+        }
+
         let staged = null;
         if (syncRes?.catchUp) {
-          staged = await stageDeliveredMedia(syncRes.catchUp.media || [], quotaSnap, committedFiles);
+          staged = await stageDeliveredMedia(syncRes.catchUp.media || [], quotaSnap, committedFiles, priorMediaHashes);
         }
 
         let added = 0;
@@ -1636,6 +1776,7 @@ export function createMuseChat(storageRoot, {
           if (t.status === 'running') {
             throw httpError(409, '该对话正在运行中，请等待当前回复完成。', 'thread_busy');
           }
+          const hadGaps = Array.isArray(t.museCatchUpGaps) && t.museCatchUpGaps.length > 0;
           if (staged && isSyncableCatchUp(syncRes.catchUp, staged)) {
             const ts = now();
             syncMsg = buildSyncedMessage(syncRes.catchUp, staged, ts);
@@ -1644,9 +1785,7 @@ export function createMuseChat(storageRoot, {
               syncMsg.pendingQuotaDate = quotaSnap.acceptedDate;
             }
             t.messages.push(syncMsg);
-            if (Number.isInteger(syncRes.museBubbleCount)) {
-              t.museBubbleCount = Math.max(t.museBubbleCount || 0, syncRes.museBubbleCount);
-            }
+            saveSyncProgress(t, syncRes, staged.extraMissing);
             t.version = (t.version || 1) + 1;
             t.updatedAt = ts;
             await writeThread(t, syncMsg);
@@ -1657,6 +1796,22 @@ export function createMuseChat(storageRoot, {
               addPendingQuotaThread(user.id, threadId);
               await settleThreadQuota(t);
             }
+          } else if (hadGaps && (syncRes?.catchUpStatus ?? 'ok') === 'ok') {
+            const nextCursorHasItems = Boolean(
+              syncRes.museSyncCursor &&
+              (syncRes.museSyncCursor.bubbleCount > 0 || syncRes.museSyncCursor.tailItems?.length)
+            );
+            const hadNonEmptyHistory = Boolean(
+              (t.museBubbleCount || 0) > 0 ||
+              t.museSyncCursor?.bubbleCount > 0 ||
+              t.museSyncCursor?.tailItems?.length
+            );
+            if (!hadNonEmptyHistory || nextCursorHasItems) {
+              saveSyncProgress(t, syncRes, staged?.extraMissing);
+              t.version = (t.version || 1) + 1;
+              t.updatedAt = now();
+              await writeThread(t);
+            }
           }
           return t;
         });
@@ -1664,37 +1819,7 @@ export function createMuseChat(storageRoot, {
         if (syncMsg) {
           logMissingAttachments('Muse 手动同步附件未完成', syncMsg.turnId, syncRes.catchUp, staged?.extraMissing || 0);
         }
-        const successCheck = {
-          ok: true,
-          category: 'ok',
-          checkedAt: Math.floor(now() / 1000),
-          routeSig: routeSignature(frozenRoute),
-          sessionGen: account.session_gen || 0
-        };
-        if (syncRes?.quota) {
-          await accounts.recordQuota(account.id, syncRes.quota, {
-            ok: true,
-            note: syncRes.quota.exhausted ? '官网额度已用尽' : '',
-            rotatedCookies: syncRes.rotatedCookies,
-            rotatedExpiries: syncRes.rotatedExpiries,
-            rotatedEntries: syncRes.rotatedEntries,
-            rotatedCookiesSnapshotKind: syncRes.rotatedCookiesSnapshotKind,
-            expectedCookieRev: account.cookie_rev ?? 0,
-            synced: true,
-            proxyCheck: successCheck
-          }).catch(() => {});
-        } else if (syncRes?.rotatedCookies && Object.keys(syncRes.rotatedCookies).length) {
-          await accounts.recordOutcome(account.id, {
-            ok: true,
-            rotatedCookies: syncRes.rotatedCookies,
-            rotatedExpiries: syncRes.rotatedExpiries,
-            rotatedEntries: syncRes.rotatedEntries,
-            rotatedCookiesSnapshotKind: syncRes.rotatedCookiesSnapshotKind,
-            expectedCookieRev: account.cookie_rev ?? 0,
-            synced: true,
-            proxyCheck: successCheck
-          }).catch(() => {});
-        }
+        await persistSyncAccountState();
         return {
           synced: true,
           added,
