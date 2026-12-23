@@ -12,7 +12,8 @@ const isRecord = value => Boolean(value) && typeof value === 'object' && !Array.
 const isCount = value => Number.isSafeInteger(value) && value >= 0;
 const isId = value => typeof value === 'string' && value.trim().length > 0;
 const isKind = kind => kind === 'image' || kind === 'video';
-const isDate = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+const isDate = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+  Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
 const own = (record, key) => Object.hasOwn(record, key) ? record[key] : undefined;
 const check = (condition, message, status = 400) => {
   if (!condition) throw new HttpError(status, message);
@@ -91,16 +92,11 @@ function totals(jobs, kind, date, limit, category, exempt = false) {
 // 账本版本 2 移除个人 API Key，并支持带生效日期的全局默认额度。
 function upgrade(saved) {
   if (saved?.version === 2 && isRecord(saved.users)) {
-    const defaults = saved.defaults;
-    if (defaults !== null && defaults !== undefined) {
-      if (!isRecord(defaults) || !validLimits(defaults) || !isDate(defaults.effectiveDate) ||
-        !Number.isFinite(defaults.updatedAt) || !isCount(defaults.previousImageDaily) ||
-        !isCount(defaults.previousVideoDaily) || !validCategories(defaults.previousCategoryLimits) ||
-        !validRevision(defaults.revision, defaults.limitsVersioned)) {
-        throw new Error('每日额度账本格式不正确。');
-      }
+    const next = { version: 2, defaults: saved.defaults ?? null, users: saved.users };
+    for (const key of ['rollbackBatchId', 'rollbackSnapshot', 'restoredBatchId']) {
+      if (Object.hasOwn(saved, key)) next[key] = saved[key];
     }
-    return { version: 2, defaults: defaults ?? null, users: saved.users };
+    return next;
   }
   if (saved?.version !== 1 || !isRecord(saved.users)) throw new Error('每日额度账本格式不正确。');
   const users = {};
@@ -116,9 +112,252 @@ function upgrade(saved) {
   return { version: 2, defaults: null, users };
 }
 
+function validDefaults(defaults) {
+  return defaults === null || (validLimits(defaults) && isDate(defaults.effectiveDate) &&
+    Number.isFinite(defaults.updatedAt) && isCount(defaults.previousImageDaily) &&
+    isCount(defaults.previousVideoDaily) && validCategories(defaults.previousCategoryLimits) &&
+    validRevision(defaults.revision, defaults.limitsVersioned));
+}
+
+// 在线迁移和离线转换必须对最终写入的全部规则与任务执行相同检查。
+export function validateAccessLedger(saved) {
+  const requireValid = condition => {
+    if (!condition) throw new Error('每日额度账本格式不正确。');
+  };
+  requireValid(saved?.version === 2 && isRecord(saved.users) && validDefaults(saved.defaults ?? null));
+  const jobOwners = new Map();
+  for (const [userId, account] of Object.entries(saved.users)) {
+    requireValid(isId(userId) && isRecord(account) && isRecord(account.jobs) && (account.limits === null || validLimits(account.limits, true)));
+    const inherited = account.limits?.inheritedDefaults;
+    if (inherited !== undefined) {
+      requireValid(isRecord(inherited) && Object.keys(inherited).length > 0 && Object.entries(inherited).every(
+        ([key, value]) => (key === 'imageDaily' || key === 'videoDaily') && value === true));
+    }
+    requireValid(validRevision(account.limitsRevision, account.limitsVersioned));
+    for (const [jobId, job] of Object.entries(account.jobs)) {
+      requireValid(isId(jobId) && job?.jobId === jobId && job.userId === userId && isKind(job.kind) &&
+        isDate(job.acceptedDate) && Number.isFinite(job.acceptedAt) &&
+        isCount(job.amount) && job.amount > 0 && !jobOwners.has(jobId));
+      requireValid(job.status === 'pending' ? job.actual === null && job.settledAt === null :
+        Number.isFinite(job.settledAt) && (job.status === 'released' ? job.actual === 0 :
+          job.status === 'settled' && isCount(job.actual) && job.actual > 0 && job.actual <= job.amount));
+      requireValid(job.category === undefined || validCategory(job.category));
+      jobOwners.set(jobId, userId);
+    }
+  }
+  return jobOwners;
+}
+
+function validSnapshot(snap) {
+  return isRecord(snap) && snap.version === 2 && isId(snap.batchId) && isId(snap.targetFile) &&
+    validDefaults(snap.defaults) && isRecord(snap.users) &&
+    Object.entries(snap.users).every(([id, user]) => isId(id) && isRecord(user) && user.limits?.inheritedDefaults === undefined &&
+      (user.limits === null || validLimits(user.limits, true)) &&
+      validRevision(user.limitsRevision, user.limitsVersioned));
+}
+
+function hasRollbackMarkers(saved) {
+  return Object.hasOwn(saved, 'rollbackBatchId') || Object.hasOwn(saved, 'rollbackSnapshot') ||
+    Object.values(saved.users).some(account => Object.hasOwn(account, 'rollbackBatchId') ||
+      account.limits?.inheritedDefaults !== undefined);
+}
+
+export const ROLLBACK_SNAPSHOT_FILENAME = 'api-access.rollback-snapshot.json';
+
+export function applyRollbackSnapshot(saved, externalSnapshot = null, {
+  ledgerBatchId = null,
+  ledgerFile = 'api-access.json',
+  today = null,
+  confirmedBatchId = null
+} = {}) {
+  let restoredUsers = 0;
+  const snap = externalSnapshot ?? saved.rollbackSnapshot;
+  if (!validSnapshot(snap)) {
+    return { changed: false, restoredUsers: 0, ignored: true, reason: 'invalid_snapshot' };
+  }
+  if (!hasRollbackMarkers(saved) && saved.restoredBatchId === snap.batchId) {
+    return { changed: false, restoredUsers: 0, ignored: true, reason: 'already_restored' };
+  }
+  const ledgerBatchIds = new Set();
+  if (typeof ledgerBatchId === 'string' && ledgerBatchId) ledgerBatchIds.add(ledgerBatchId);
+  if (typeof saved.rollbackBatchId === 'string' && saved.rollbackBatchId) ledgerBatchIds.add(saved.rollbackBatchId);
+  for (const acc of Object.values(saved.users || {})) {
+    if (isRecord(acc) && Object.hasOwn(acc, 'rollbackBatchId') && !isId(acc.rollbackBatchId)) {
+      return { changed: false, restoredUsers: 0, ignored: true, reason: 'batch_mismatch' };
+    }
+    if (isRecord(acc) && typeof acc.rollbackBatchId === 'string' && acc.rollbackBatchId) {
+      ledgerBatchIds.add(acc.rollbackBatchId);
+    }
+  }
+
+  if (Object.hasOwn(saved, 'rollbackBatchId') && !isId(saved.rollbackBatchId)) {
+    return { changed: false, restoredUsers: 0, ignored: true, reason: 'batch_mismatch' };
+  }
+  if (ledgerFile && snap.targetFile !== ledgerFile) {
+    return { changed: false, restoredUsers: 0, ignored: true, reason: 'target_file_mismatch' };
+  }
+  if (confirmedBatchId !== null && confirmedBatchId !== snap.batchId) {
+    return { changed: false, restoredUsers: 0, ignored: true, reason: 'batch_mismatch' };
+  }
+  if (ledgerBatchIds.size > 0) {
+    if (ledgerBatchIds.size > 1 || !ledgerBatchIds.has(snap.batchId)) {
+      return { changed: false, restoredUsers: 0, ignored: true, reason: 'batch_mismatch' };
+    }
+  }
+  const snapDefRev = isRecord(snap.defaults) && isCount(snap.defaults.revision) ? snap.defaults.revision : 0;
+  const curDefRev = isRecord(saved.defaults) && isCount(saved.defaults.revision) ? saved.defaults.revision : null;
+  let hasHigherRevision = curDefRev !== null && curDefRev > snapDefRev;
+  let hasLegacyMarker = Boolean(isRecord(saved.defaults) && saved.defaults.revision === undefined);
+  for (const [uid, acc] of Object.entries(saved.users || {})) {
+    if (!isRecord(acc)) continue;
+    if (isRecord(acc.limits?.inheritedDefaults)) hasLegacyMarker = true;
+    if (acc.limits !== null && acc.limitsRevision === undefined) hasLegacyMarker = true;
+    const sUser = own(snap.users, uid);
+    const sRev = sUser && isCount(sUser.limitsRevision) ? sUser.limitsRevision : 0;
+    if (isCount(acc.limitsRevision) && acc.limitsRevision > sRev) hasHigherRevision = true;
+  }
+  if (hasHigherRevision && !hasLegacyMarker && !ledgerBatchIds.has(snap.batchId)) {
+    return { changed: false, restoredUsers: 0, ignored: true, reason: 'stale_snapshot' };
+  }
+
+  if (!ledgerBatchIds.size && confirmedBatchId !== snap.batchId) {
+    return { changed: false, restoredUsers: 0, ignored: true, reason: 'unverified_pairing' };
+  }
+
+  const snapDef = snap.defaults;
+  const curDef = isRecord(saved.defaults) ? saved.defaults : null;
+  if (!curDef && snapDef) {
+    saved.defaults = structuredClone(snapDef);
+  } else if (curDef) {
+    const missingFields = Boolean(
+      snapDef && (
+        (snapDef.revision !== undefined && curDef.revision === undefined) ||
+        (snapDef.limitsVersioned !== undefined && curDef.limitsVersioned === undefined) ||
+        (snapDef.categoryLimits?.length && curDef.categoryLimits === undefined) ||
+        (snapDef.previousCategoryLimits?.length && curDef.previousCategoryLimits === undefined)
+      )
+    );
+    const alreadyNewer = Boolean(
+      snapDef &&
+      isCount(curDef.revision) &&
+      isCount(snapDef.revision) &&
+      curDef.revision > snapDef.revision &&
+      !missingFields
+    );
+    const valueChanged = Boolean(
+      snapDef && (
+        curDef.updatedAt !== snapDef.updatedAt ||
+        curDef.imageDaily !== snapDef.imageDaily ||
+        curDef.videoDaily !== snapDef.videoDaily ||
+        curDef.previousImageDaily !== snapDef.previousImageDaily ||
+        curDef.previousVideoDaily !== snapDef.previousVideoDaily ||
+        curDef.effectiveDate !== snapDef.effectiveDate
+      )
+    );
+    const legacyEdited = !alreadyNewer && (!snapDef || valueChanged || missingFields);
+    if (legacyEdited) {
+      const nextDef = { ...curDef };
+      if (curDef.categoryLimits === undefined && snapDef?.categoryLimits?.length) {
+        nextDef.categoryLimits = structuredClone(snapDef.categoryLimits);
+      }
+      if (curDef.previousCategoryLimits === undefined && snapDef) {
+        const snapAlreadyEffective = !snapDef.effectiveDate ||
+          (isDate(curDef.effectiveDate) && curDef.effectiveDate > snapDef.effectiveDate) ||
+          (isDate(today) && today >= snapDef.effectiveDate && isDate(curDef.effectiveDate) && today < curDef.effectiveDate);
+        const activePrevCats = snapAlreadyEffective
+          ? snapDef.categoryLimits
+          : snapDef.previousCategoryLimits;
+        if (activePrevCats?.length) {
+          nextDef.previousCategoryLimits = structuredClone(activePrevCats);
+        }
+      }
+      const baseRev = Math.max(snapDef?.revision ?? 0, curDef.revision ?? 0);
+      nextDef.revision = baseRev + 1;
+      nextDef.limitsVersioned = Boolean(snapDef?.limitsVersioned || curDef.limitsVersioned || !snapDef || valueChanged);
+      saved.defaults = nextDef;
+    }
+  }
+
+  const snapUsers = snap.users;
+  for (const [userId, account] of Object.entries(saved.users)) {
+    if (!isRecord(account)) continue;
+    const snapUser = isRecord(own(snapUsers, userId)) ? snapUsers[userId] : null;
+    if (isRecord(account.limits?.inheritedDefaults)) {
+      const inherited = account.limits.inheritedDefaults;
+      if (inherited.imageDaily === true) account.limits.imageDaily = null;
+      if (inherited.videoDaily === true) account.limits.videoDaily = null;
+      delete account.limits.inheritedDefaults;
+      if (snapUser) {
+        if (account.limits.categoryLimits === undefined && snapUser.limits?.categoryLimits?.length) {
+          account.limits.categoryLimits = structuredClone(snapUser.limits.categoryLimits);
+        }
+        const maxRev = Math.max(account.limitsRevision ?? 0, snapUser.limitsRevision ?? 0);
+        if (snapUser.limitsRevision !== undefined && account.limitsRevision !== maxRev) {
+          account.limitsRevision = maxRev;
+        }
+        if (account.limitsRevision !== undefined) {
+          account.limitsVersioned = Boolean(snapUser.limitsVersioned || account.limitsVersioned);
+        }
+      }
+      restoredUsers++;
+      continue;
+    }
+    if (!snapUser) {
+      if (account.limits !== null && account.limitsRevision === undefined) {
+        account.limitsRevision = 1;
+        account.limitsVersioned = true;
+        restoredUsers++;
+      }
+      continue;
+    }
+    if (isCount(account.limitsRevision) && isCount(snapUser.limitsRevision) && account.limitsRevision > snapUser.limitsRevision) {
+      continue;
+    }
+    const prevLimits = snapUser.limits ?? null;
+    const curLimits = account.limits ?? null;
+    const sameNullness = (prevLimits === null) === (curLimits === null);
+    const sameBase = sameNullness && (
+      curLimits === null ||
+      (curLimits.imageDaily === prevLimits.imageDaily && curLimits.videoDaily === prevLimits.videoDaily)
+    );
+    const lostCategories = Boolean(
+      curLimits !== null &&
+      prevLimits?.categoryLimits?.length &&
+      curLimits.categoryLimits === undefined
+    );
+    if (!sameBase || lostCategories) {
+      if (lostCategories) {
+        curLimits.categoryLimits = structuredClone(prevLimits.categoryLimits);
+      }
+      const baseRev = Math.max(account.limitsRevision ?? 0, snapUser.limitsRevision ?? 0);
+      account.limitsRevision = baseRev + 1;
+      account.limitsVersioned = Boolean(snapUser.limitsVersioned || account.limitsVersioned || !sameBase);
+      restoredUsers++;
+    } else if (snapUser.limitsRevision !== undefined && account.limitsRevision === undefined) {
+      account.limitsRevision = snapUser.limitsRevision;
+      account.limitsVersioned = Boolean(snapUser.limitsVersioned);
+      restoredUsers++;
+    }
+  }
+
+  for (const account of Object.values(saved.users || {})) {
+    if (isRecord(account) && Object.hasOwn(account, 'rollbackBatchId')) {
+      delete account.rollbackBatchId;
+    }
+  }
+  delete saved.rollbackSnapshot;
+  delete saved.rollbackBatchId;
+  validateAccessLedger(saved);
+  saved.restoredBatchId = snap.batchId;
+  return { changed: true, restoredUsers, ignored: false };
+}
+
 export function createApiAccess(storageRoot, { isActiveUser, now = Date.now, categories = () => [], recoverCategory }) {
   const path = join(storageRoot, 'api-access.json');
-  const jobOwners = new Map();
+  const rollbackSnapshotPath = join(storageRoot, ROLLBACK_SNAPSHOT_FILENAME);
+  let jobOwners = new Map();
+  let recoveryPending = false;
+  const requireRecovered = () => check(!recoveryPending, '每日额度账本待恢复，暂时无法提交新任务或修改额度，请联系管理员。', 503);
   let state = { version: 2, defaults: null, users: {} };
   let queue = Promise.resolve();
 
@@ -126,27 +365,50 @@ export function createApiAccess(storageRoot, { isActiveUser, now = Date.now, cat
     let raw;
     try { raw = await readFile(path, 'utf8'); }
     catch (error) {
-      if (error.code === 'ENOENT') return;
-      throw error;
+      if (error.code !== 'ENOENT') throw error;
+      try {
+        await readFile(rollbackSnapshotPath);
+      } catch (snapshotError) {
+        if (snapshotError.code === 'ENOENT') return;
+        throw snapshotError;
+      }
+      recoveryPending = true;
+      console.warn('每日额度账本缺失但存在回滚快照，已暂停新预留。');
+      return;
     }
     const original = JSON.parse(raw);
-    const saved = upgrade(original);
-    const requireValid = condition => {
-      if (!condition) throw new Error('每日额度账本格式不正确。');
-    };
-    let migrated = original?.version !== 2;
+    let saved = upgrade(original);
+    jobOwners = validateAccessLedger(saved);
+    let migrated = original.version !== 2;
+    let snapshot;
+    let snapshotPresent = false;
+    try {
+      const snapRaw = await readFile(rollbackSnapshotPath, 'utf8');
+      snapshotPresent = true;
+      snapshot = JSON.parse(snapRaw);
+    } catch (error) {
+      if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+    }
     const today = beijingDate.format(now());
-    for (const [userId, account] of Object.entries(saved.users)) {
-      requireValid(isRecord(account) && isRecord(account.jobs) && (account.limits === null || validLimits(account.limits, true)));
-      requireValid(validRevision(account.limitsRevision, account.limitsVersioned));
-      for (const [jobId, job] of Object.entries(account.jobs)) {
-        requireValid(job?.jobId === jobId && job.userId === userId && isKind(job.kind) &&
-          isDate(job.acceptedDate) && Number.isFinite(job.acceptedAt) &&
-          isCount(job.amount) && job.amount > 0 && !jobOwners.has(jobId));
-        requireValid(job.status === 'pending' ? job.actual === null && job.settledAt === null :
-          Number.isFinite(job.settledAt) && (job.status === 'released' ? job.actual === 0 :
-            job.status === 'settled' && isCount(job.actual) && job.actual > 0 && job.actual <= job.amount));
-        requireValid(job.category === undefined || validCategory(job.category));
+    const marked = hasRollbackMarkers(saved);
+    let consumed = false;
+    if (snapshotPresent || marked) {
+      const next = structuredClone(saved);
+      const result = snapshotPresent && !validSnapshot(snapshot)
+        ? { ignored: true, reason: 'invalid_snapshot' }
+        : applyRollbackSnapshot(next, snapshot, { today });
+      if (result.ignored) {
+        // 旧程序写回后会丢失顶层批次。拒绝合并时不能仅凭通用上限继续发放额度。
+        recoveryPending = marked || (!isId(saved.restoredBatchId) && result.reason !== 'stale_snapshot');
+        if (recoveryPending) console.warn('每日额度账本待恢复，已暂停新预留并保留恢复材料。', result.reason);
+      } else {
+        saved = next;
+        consumed = snapshotPresent;
+        migrated = true;
+      }
+    }
+    for (const account of Object.values(saved.users)) {
+      for (const job of Object.values(account.jobs)) {
         if (!job.category && recoverCategory && (job.acceptedDate === today || job.status === 'pending')) {
           const category = await recoverCategory(job);
           if (validCategory(category)) {
@@ -154,12 +416,15 @@ export function createApiAccess(storageRoot, { isActiveUser, now = Date.now, cat
             migrated = true;
           }
         }
-        jobOwners.set(jobId, userId);
       }
     }
     state = saved;
-    // 旧版账本含个人 Key 哈希；加载后立即原子迁移，保留额度与任务记录。
-    if (migrated) await saveState(saved);
+    if (migrated && !recoveryPending) await saveState(saved);
+    if (consumed) {
+      await unlink(rollbackSnapshotPath).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+    }
   })();
 
   const accountFor = userId => own(state.users, userId) ?? accountDefaults;
@@ -230,6 +495,7 @@ export function createApiAccess(storageRoot, { isActiveUser, now = Date.now, cat
     };
     return {
       userId: user.id, date, imageDaily, videoDaily, exempt,
+      ...(recoveryPending ? { recoveryPending: true } : {}),
       defaultImageDaily: defaults.imageDaily, defaultVideoDaily: defaults.videoDaily,
       image: summary('image', imageDaily), video: summary('video', videoDaily),
       categories: rows,
@@ -290,6 +556,7 @@ export function createApiAccess(storageRoot, { isActiveUser, now = Date.now, cat
       const rows = uniqueCategories(catalogue, defaults.categoryLimits, saved?.categoryLimits)
         .map(({ kind, category }) => ({ kind, category, limit: limitFor(defaults, kind, category) }));
       return { revision: saved?.revision ?? 0, imageDaily: defaults.imageDaily, videoDaily: defaults.videoDaily,
+        ...(recoveryPending ? { recoveryPending: true } : {}),
         ...(rows.length ? { categories: rows, categoryLimits: structuredClone(saved?.categoryLimits ?? []) } : {}),
         effectiveDate: pending?.effectiveDate ?? null,
         pendingImageDaily: pending?.imageDaily ?? null, pendingVideoDaily: pending?.videoDaily ?? null };
@@ -300,6 +567,7 @@ export function createApiAccess(storageRoot, { isActiveUser, now = Date.now, cat
         check((await activeAccount(adminId))?.role === 'admin', '仅管理员可以管理每日额度。', 403);
         const revision = state.defaults?.revision ?? 0;
         checkRevision(revision, input.expectedRevision, state.defaults?.limitsVersioned || input.categoryLimits !== undefined);
+        requireRecovered();
         const updatedAt = now();
         const today = beijingDate.format(updatedAt);
         const current = effectiveDefaults(today);
@@ -324,6 +592,7 @@ export function createApiAccess(storageRoot, { isActiveUser, now = Date.now, cat
         const custom = readLimits(limits, account.limits, true);
         const revision = account.limitsRevision ?? 0;
         checkRevision(revision, limits.expectedRevision, account.limitsVersioned || limits.categoryLimits !== undefined);
+        requireRecovered();
         const updated = { ...account, limits: custom, limitsRevision: revision + 1, limitsVersioned: limits.expectedRevision !== undefined };
         await saveState({ ...state, users: { ...state.users, [userId]: updated } });
         return statusFor(user, beijingDate.format(now()), true);
@@ -337,6 +606,7 @@ export function createApiAccess(storageRoot, { isActiveUser, now = Date.now, cat
         const account = accountFor(userId);
         const revision = account.limitsRevision ?? 0;
         checkRevision(revision, expectedRevision, account.limitsVersioned || account.limits?.categoryLimits?.length);
+        requireRecovered();
         if (account.limits !== null || (expectedRevision !== undefined && !account.limitsVersioned)) {
           const updated = { ...account, limits: null, limitsRevision: revision + 1, limitsVersioned: expectedRevision !== undefined };
           await saveState({ ...state, users: { ...state.users, [userId]: updated } });
@@ -359,6 +629,7 @@ export function createApiAccess(storageRoot, { isActiveUser, now = Date.now, cat
             return { ...existing, created: false };
           }
         }
+        requireRecovered();
         const acceptedAt = now();
         const acceptedDate = beijingDate.format(acceptedAt);
         const user = await activeAccount(userId);

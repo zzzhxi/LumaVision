@@ -240,6 +240,25 @@ node server.mjs
 
 额度账本 `api-access.json`、调度配置 `generation-scheduler.json` 与任务目录一起备份；「Muse 对话」使用独立额度（`muse-chat/` 下管理，视频按每 10 秒含 0.5 秒容差折算），在「管理后台 → Muse 生成服务」单独调节。
 
+### 回退到不支持分类额度的旧版本
+
+仅当目标旧版无法读取个人额度中的继承值（`null`）时才需要转换。旧版按类型计数，无法执行新版的分类上限。先停写并备份完整存储目录，在隔离副本上验证旧版可读取、写回和重新升级。保留新版源码以运行[离线转换脚本](scripts/convert-api-access-for-rollback.mjs)。
+
+1. 在新版源码根目录操作。将下面的路径换成私有副本中的账本路径。原地转换会先创建 `.bak-时间戳` 备份，再写入配套快照和兼容账本。
+
+   ```sh
+   node scripts/convert-api-access-for-rollback.mjs --input /private/copy/api-access.json --in-place
+   ```
+
+2. 保留同目录的 `api-access.rollback-snapshot.json`，记录转换批次。切换前确认旧版可读取转换后的账本。旧版运行期间产生的任务、用量与设置修改都需要保留。
+3. 重新升级前再次停写并备份。新版启动时会尝试合并最新账本和配套快照。若无法确认配对，先核查备份及批次。仅在确认属于同一次转换后，才可离线执行下列恢复命令。不要用历史账本覆盖最新数据。
+
+   ```sh
+   node scripts/convert-api-access-for-rollback.mjs --input /private/copy/api-access.json --in-place --restore --batch-id "已核实的批次号"
+   ```
+
+4. 核对分类上限、个人继承值、当天用量与待结算任务，再开放新任务。恢复材料异常时，系统可能暂停新预留和额度编辑，请保留原文件排查。
+
 ### 从独立引擎版升级
 
 升级前备份 LumaVision 存储根目录和旧引擎状态，先处理仍在旧引擎运行的任务。新版保留通用来源和已保存的生成记录。旧 Muse 视频任务已有站内成片时可在启动时核对恢复，已派发或提交结果未知且没有站内成片的任务保留待核对状态。旧引擎账号可由管理员通过账号池的备份导入入口重新导入。旧引擎任务和站内 Muse 对话使用各自的记录。
