@@ -1651,3 +1651,78 @@ test('review-5 P1-01, P1-03 & ms checked_at: re-importing exhausted session pres
   assert.equal(msLeased.id, msId);
   msAccs.release(msId);
 });
+
+test('re-importing changed labels or enabled state invalidates stale account edits', async t => {
+  const mod = await import('../muse-accounts.mjs');
+  const nowMs = 1_896_000_000_000;
+
+  // P2-08: Re-importing existing session with changed label/enabled bumps revision so stale edit returns 409.
+  const accs3 = mod.createMuseAccounts(await tempRoot(t, 'muse-p208-'), { fetchImpl: async () => new Response('', { status: 404 }), now: () => nowMs });
+  await accs3.ready;
+  const imp3 = await accs3.importAccounts({
+    mode: 'muse2api_json',
+    accounts: [{ label: 'OriginalLabel', enabled: true, cookies: { hatch_sess: 'rev-test-sess' } }]
+  });
+  const revId = imp3.accounts[0].id;
+  assert.equal(imp3.accounts[0].revision, 0);
+  const reimp = await accs3.importAccounts({
+    mode: 'muse2api_json',
+    accounts: [{ label: 'UpdatedByImport', enabled: true, cookies: { hatch_sess: 'rev-test-sess' } }]
+  });
+  const updatedAcc = reimp.accounts.find(a => a.id === revId);
+  assert.equal(updatedAcc.label, 'UpdatedByImport');
+  assert.equal(updatedAcc.revision, 1);
+  await assert.rejects(
+    accs3.updateAccount(revId, { label: 'StaleEdit', expectedRevision: 0 }),
+    err => err.status === 409 && err.code === 'revision_conflict'
+  );
+  assert.equal((await accs3.getPublic(revId)).label, 'UpdatedByImport');
+});
+
+test('cookie changes on import advance the account revision while identical imports and keepalive do not', async t => {
+  const mod = await import('../muse-accounts.mjs');
+  const nowMs = 1_896_100_000_000;
+
+  // P2-08: Cookie-only re-import (same label & enabled) bumps revision; identical re-import & keepalive do not.
+  const p208Root = await tempRoot(t, 'muse-p208-cookie-only-');
+  let keepaliveCalled = false;
+  const keepaliveFetch = async () => {
+    keepaliveCalled = true;
+    return new Response(JSON.stringify({ status: 'assigned', vm_state: 'RUNNING' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const accsRev = mod.createMuseAccounts(p208Root, { fetchImpl: keepaliveFetch, now: () => nowMs });
+  await accsRev.ready;
+  const impRev = await accsRev.importAccounts({
+    mode: 'muse2api_json',
+    accounts: [{ label: 'SameLabel', enabled: true, cookies: { hatch_sess: 'same-sess', cf_clearance: 'v1' } }]
+  });
+  const rid = impRev.accounts[0].id;
+  assert.equal(impRev.accounts[0].revision, 0);
+
+  // Identical re-import must NOT bump revision.
+  const dupImp = await accsRev.importAccounts({
+    mode: 'muse2api_json',
+    accounts: [{ label: 'SameLabel', enabled: true, cookies: { hatch_sess: 'same-sess', cf_clearance: 'v1' } }]
+  });
+  assert.equal(dupImp.accounts.find(a => a.id === rid).revision, 0);
+
+  // Normal keepalive must NOT bump revision.
+  await accsRev.renewSession(rid, { wakeVm: false, force: true });
+  assert.equal(keepaliveCalled, true);
+  assert.equal((await accsRev.getPublic(rid)).revision, 0);
+
+  // Changing ONLY one cookie value with identical label & enabled MUST bump revision -> stale edit 409.
+  const cookieImp = await accsRev.importAccounts({
+    mode: 'muse2api_json',
+    accounts: [{ label: 'SameLabel', enabled: true, cookies: { hatch_sess: 'same-sess', cf_clearance: 'v2' } }]
+  });
+  assert.equal(cookieImp.accounts.find(a => a.id === rid).revision, 1);
+  await assert.rejects(
+    accsRev.updateAccount(rid, { label: 'StaleOverwrite', expectedRevision: 0 }),
+    err => err.status === 409 && err.code === 'revision_conflict'
+  );
+  assert.equal((await accsRev.getInternal(rid)).cookies.cf_clearance, 'v2');
+});

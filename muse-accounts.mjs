@@ -278,6 +278,50 @@ function normalizeCookieEntry(entry) {
   };
 }
 
+function canonicalizeCookieEntriesForCompare(acc) {
+  const raw = Array.isArray(acc?.cookie_entries) && acc.cookie_entries.length
+    ? acc.cookie_entries
+    : entriesFromLegacy(acc?.cookies, acc?.cookie_meta, acc?.cookies_exp);
+  return normalizeCookieEntries(raw)
+    .map(e => ({
+      name: e.name,
+      value: e.value,
+      domain: (e.domain || '').toLowerCase(),
+      path: e.path || '/',
+      secure: e.secure !== false,
+      httpOnly: Boolean(e.httpOnly),
+      hostOnly: Boolean(e.hostOnly),
+      sameSite: e.sameSite || null,
+      expires: e.expires ?? null
+    }))
+    .sort((a, b) => (a.domain < b.domain ? -1 : a.domain > b.domain ? 1
+      : a.path < b.path ? -1 : a.path > b.path ? 1
+        : a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+function canonicalizeMapForCompare(obj) {
+  if (!obj || typeof obj !== 'object') return [];
+  return Object.entries(obj)
+    .filter(([, v]) => v !== undefined && v !== null && v !== '')
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+function editableAccountChanged(prev, next) {
+  if ((prev.label || '') !== (next.label || '')) return true;
+  if (Boolean(prev.enabled) !== Boolean(next.enabled)) return true;
+  if ((prev.detected_name || null) !== (next.detected_name || null)) return true;
+  if (JSON.stringify(canonicalizeCookieEntriesForCompare(prev)) !== JSON.stringify(canonicalizeCookieEntriesForCompare(next))) {
+    return true;
+  }
+  if (JSON.stringify(canonicalizeMapForCompare(prev.cookies)) !== JSON.stringify(canonicalizeMapForCompare(next.cookies))) {
+    return true;
+  }
+  if (JSON.stringify(canonicalizeMapForCompare(prev.cookies_exp)) !== JSON.stringify(canonicalizeMapForCompare(next.cookies_exp))) {
+    return true;
+  }
+  return false;
+}
+
 function normalizeCookieEntries(raw) {
   if (!Array.isArray(raw)) return [];
   const out = [];
@@ -2156,7 +2200,8 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
             const digest = sessDigest(item.cookies);
             const existingIdx = nextAccounts.findIndex(acc => sessDigest(acc.cookies) === digest);
             if (existingIdx >= 0) {
-              nextAccounts[existingIdx] = mergeAccountData(nextAccounts[existingIdx], {
+              const prev = nextAccounts[existingIdx];
+              const merged = mergeAccountData(prev, {
                 label: item.label || undefined,
                 detectedName: item.detected_name || undefined,
                 cookies: item.cookies,
@@ -2169,6 +2214,10 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
                 incomingQuotaExhaustedAt: item.quota_exhausted_at ?? null,
                 resetAnchor: true
               });
+              if (editableAccountChanged(prev, merged)) {
+                merged.revision = Number(prev.revision || 0) + 1;
+              }
+              nextAccounts[existingIdx] = merged;
               updated++;
             } else {
               let id = normalizeId(item.preferredId);
