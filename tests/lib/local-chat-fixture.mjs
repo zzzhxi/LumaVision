@@ -1,45 +1,37 @@
+// Local HTML regression fixtures for delayed bubbles, attachment previews and approval controls.
+// No live account validation, session deletion or upstream navigation.
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, existsSync } from 'node:fs';
-import { copyFile, mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import {
+  copyFile,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  unlink,
+  writeFile
+} from 'node:fs/promises';
 import { basename, extname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { connectCdp } from './muse-cdp.mjs';
-import { MuseAuthError, isMuseAllowedCookieDomain, mapMuseSubscriptionObject } from './muse-accounts.mjs';
-import { MuseProxyError, classifyChromiumProxyError } from './muse-proxy.mjs';
-import { HttpError, identify } from './storage.mjs';
+import { connectCdp, findChromiumBinary } from './test-cdp.mjs';
+import { MuseAuthError, isMuseAllowedCookieDomain } from '../../muse-accounts.mjs';
+import { MuseProxyError } from '../../muse-proxy.mjs';
+import {
+  MIME_TO_EXT,
+  MuseCancelledError,
+  MuseGatewayError,
+  MuseGenerationError,
+  MuseQuotaExhaustedError,
+  readVideoDuration,
+  referenceFileName,
+  sniffAttachmentMime
+} from '../../muse-media-utils.mjs';
 
-export const MAX_ATTACHMENTS = 10;
-export const MAX_ATTACHMENT_BYTES = 40 * 1024 * 1024;
-export const MAX_ATTACHMENTS_TOTAL_BYTES = 100 * 1024 * 1024;
-export const MAX_VIDEO_SECONDS = 120;
-const SMALL_EXTRACT_LIMIT = 10 * 1024 * 1024;
-
-export class MuseGatewayError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = 'MuseGatewayError';
-    this.code = 'muse_gateway_error';
-  }
-}
-
-export class MuseQuotaExhaustedError extends Error {
-  constructor(message = '该 Muse 账号官网额度已用尽。') {
-    super(message);
-    this.name = 'MuseQuotaExhaustedError';
-    this.code = 'muse_quota_exhausted';
-  }
-}
-
-export class MuseCancelledError extends Error {
-  constructor(message = '对话轮次已取消。') {
-    super(message);
-    this.name = 'MuseCancelledError';
-    this.code = 'turn_cancelled';
-  }
-}
-
-export const QUOTA_EXHAUSTED_RE = /额度不足|积分不足|out of credits|达到上限|token limit|weekly limit reached|usage limit reached/i;
+export const QUOTA_EXHAUSTED_RE = /额度不足|积分不足|out of credits|(?:额度|积分|用量|使用量|周额度|配额)已?达到上限|token limit|weekly limit reached|usage limit reached/i;
 
 export const MUSE_TRANSIENT_STATUS_WORDS = [
   '正在预热', '预热中', '空闲中', '已连接', '连接中', '正在连接', '仍在发送中', '发送中',
@@ -62,95 +54,94 @@ export function looksIncompleteReply(text, transientWords = MUSE_TRANSIENT_STATU
   return false;
 }
 
-export class MuseGenerationError extends Error {
-  constructor(message, options) {
-    super(message, options);
-    this.name = 'MuseGenerationError';
-    this.code = 'muse_generation_error';
+function mediaStatusPending(text) {
+  if (!text) return false;
+  if (/(?:未|没(?:有)?|无法|不能|未能)[^，,。！？!?；;\n]{0,16}(?:生成|制作|提供|完成)|(?:生成|制作|渲染|处理)[^，,。！？!?；;\n]{0,12}(?:失败|未成功)/i.test(text)) {
+    return false;
   }
+  const first = text.trim();
+  if (/(?:^|[，,。！!✅\s])(?:我(?:再|重新)?|再|重新)(?:发|发送)(?:你|您)?(?:一|这)次/i.test(first) ||
+      /^(?:here it is(?: again)?[.!,:]?\s*)?(?:i (?:re[- ]?sent|sent it again|will (?:re[- ]?send|send it again)))[.!\s]*$/i.test(first) ||
+      /(?:^|[，,。！!\s])(?:我(?:刚刚?|已经)?)?(?:(?:重新|再次)(?:导出|上传|发送|附上)|又(?:导出|上传|发送|附上))[^。！？!?\n]{0,90}(?:MP4|WEBM|MOV|视频|影片|短片|图片|附件|文件|封面|成片)/i.test(first)) return true;
+  return /\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|generated\s+.*image|verified\s+generated|artifact|(?:^|[，,。！!\s])(?:已(?:经)?(?:成功)?生成完?(?:了|毕|成)?|生成(?:好了|完了|完毕|完成)|已完成|做好了)(?:[，。！!✅\s]|$)|(?:视频|影片|短片|成片|图片|图像|封面)[^。！？!?\n]{0,40}(?:已(?:经)?(?:成功)?生成完?(?:了|毕|成)?|生成(?:成功|好了|完了|完毕|完成)|已(?:经)?完成|做好了)|这是(?:[^。！？!?\n]{0,20})?(?:封面|成片|视频文件|动画)(?:文件)?[。！!\s]*$|\b(?:video|clip|image|picture|animation)\b[^.\n]{0,60}\b(?:generated|created|rendered|completed|ready)\b/i.test(text);
 }
 
-function threadDeletionError(code) {
-  const error = new MuseGenerationError('无法确认 Muse 官网会话删除。');
-  error.code = code;
-  return error;
+const PENDING_MEDIA_REFUSAL_RE = /(?:未|没(?:有)?|无法|不能|未能)[^，,。！？!?；;\n]{0,16}(?:生成|制作|提供|完成)|(?:生成|制作|渲染|处理)[^，,。！？!?；;\n]{0,12}(?:失败|未成功)/i;
+const PENDING_MEDIA_BENIGN_NEG_ERR_RE = /(?:没有|未|无|暂未|暂无|并无|零)(?:出现|发生|收到|任何)?(?:报错|错误|出错|异常|失败)/gi;
+const PENDING_MEDIA_CONDITIONAL_RE = /(?:如果|若|倘若|要是)[^。！？!?\n]{0,36}(?:地区限制|地区不可用|受限|不可用|失败|报错|拦下)/gi;
+const PENDING_MEDIA_STOP_RE = /(?:不可用|不支持|暂不|暂未|出错|错误|报错|抱歉|对不起|受限|地区限制|额度不足|积分不足|已达到上限|请先|请提供|请问|请告诉|请确认|是否需要|要不要|可以帮您|可以帮你|您可以|你可以|可以给你|可以为您|可以为你|随时可以|如需|\b(?:cannot|can't|unable|unavailable|not\s+(?:yet\s+)?(?:available|supported)|failed|error|sorry|apologize|region|quota|credits?|would\s+you\s+like|please\s+(?:provide|clarify|confirm))\b)/i;
+const IN_PROGRESS_ZH_ACTION_RE = /(?:正在|还在|仍在|马上|立刻|现在|接下来|这就|下面|直接|先|开始|已开始|已启动|已提交|提交|我来|为您|为你|帮你|帮您|给你|给您)(?:先|去|来|直接|为您|为你|帮你|帮您|给你|给您){0,2}(?:生成|制作|创作|渲染|绘制|处理|导出|调用|准备|检查|确认|启动|查看|运行|开做)|(?:在生成|在运行|跑了大约|先确认一下|先检查一下|先查看一下|马上开做|请稍[等候片刻])/;
+const IN_PROGRESS_ZH_SUBJECT_RE = /(?:视频|影片|短片|短视频|成片|动画|图片|图像|插画|海报|配图|画面|封面|工具)/;
+const IN_PROGRESS_INPUT_REF_RE = /(?:根据|按|按照|基于|依据|用|参考|把)[^，,。；;]{0,40}(?:分镜图?|脚本|文案|提示词|大纲|方案|设定图|参考表)/gi;
+const IN_PROGRESS_TEXT_DELIVERABLE_RE = /(?:脚本|文案|(?<!图)分镜(?!图)|提示词|大纲|方案|教程|攻略|指南|代码|\b(?:prompt|script|storyboard|outline|code)\b)/i;
+const IN_PROGRESS_SHORT_RE = /^(?:好的[，,。]?\s*)?(?:(?:正在|还在|在)(?:为您|为你|帮你|帮您)?(?:生成|制作|渲染|绘制|处理|运行)(?:中)?(?:[，,]\s*(?:还没结束|(?:请)?稍[等候片刻]+))?|generating(?:\s+now)?(?:\s*,\s*please\s+wait)?)[。！!.\s]*$/i;
+const IN_PROGRESS_EN_ACTION_RE = /(?:^|[.!?]\s+)(?:generating|creating|rendering|checking|verifying)\b|\b(?:i(?:'m| am)\s+(?:currently\s+)?(?:generating|creating|rendering|making|producing|preparing|checking|verifying|calling|invoking|using)|currently\s+(?:generating|creating|rendering|making|producing|preparing|checking|verifying|calling|invoking|using)|i(?:'ll| will)\s+(?:generate|create|render|make|produce|prepare|check|verify|call|invoke|use)|let\s+me\s+(?:check|verify|confirm|generate|create|render|make)|starting\s+to\s+(?:generate|create|render|make)|working\s+on\s+(?:generating|creating|rendering|your))\b/i;
+const IN_PROGRESS_EN_SUBJECT_RE = /\b(?:videos?|clips?|animations?|images?|pictures?|illustrations?|posters?|media|tools?)\b/i;
+
+function stripBenignPendingClauses(segment) {
+  return String(segment || '')
+    .replace(PENDING_MEDIA_BENIGN_NEG_ERR_RE, '')
+    .replace(PENDING_MEDIA_CONDITIONAL_RE, '');
 }
 
-export function museSideThreadUrl(value) {
-  let url;
-  try {
-    url = new URL(value);
-  } catch {
+function hasOutputTextDeliverable(segment) {
+  return IN_PROGRESS_TEXT_DELIVERABLE_RE.test(String(segment || '').replace(IN_PROGRESS_INPUT_REF_RE, ''));
+}
+
+function mediaGenerationInProgress(segment) {
+  if (!segment || segment.length > 180) return false;
+  if (segment.includes('```') || /(?:^|\n)\s*(?:[-*•]|\d+\.|>|#)/.test(segment)) return false;
+  if (/[?？]\s*$/.test(segment)) return false;
+  if (hasOutputTextDeliverable(segment)) return false;
+  if (segment.length <= 40 && IN_PROGRESS_SHORT_RE.test(segment)) return true;
+  if (IN_PROGRESS_ZH_ACTION_RE.test(segment) && IN_PROGRESS_ZH_SUBJECT_RE.test(segment)) return true;
+  if (IN_PROGRESS_ZH_ACTION_RE.test(segment) && /(?:在生成|还在生成|仍在生成|提交生成|已提交|马上开做|还没结束)/.test(segment)) return true;
+  if (IN_PROGRESS_EN_ACTION_RE.test(segment) && IN_PROGRESS_EN_SUBJECT_RE.test(segment)) return true;
+  return false;
+}
+
+export function classifyPendingMediaReply(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return null;
+  const segments = trimmed.split(/\n{2,}/).map(s => s.trim()).filter(Boolean);
+  const last = segments.at(-1) || '';
+  if (!last) return null;
+  const lastCheck = stripBenignPendingClauses(last);
+  if (PENDING_MEDIA_REFUSAL_RE.test(lastCheck) || PENDING_MEDIA_STOP_RE.test(lastCheck)) {
     return null;
   }
-  if (url.origin !== 'https://muse.ai' || url.username || url.password ||
-    !/^\/thread\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(url.pathname)) {
-    return null;
+  if (mediaStatusPending(trimmed)) return 'artifact_pending';
+  if (mediaGenerationInProgress(last)) return 'in_progress';
+  if (segments.length > 1 &&
+      !last.includes('```') &&
+      !/(?:^|\n)\s*(?:[-*•]|\d+\.|>|#)/.test(last) &&
+      !/[?？]\s*$/.test(last) &&
+      !hasOutputTextDeliverable(last) &&
+      segments.slice(0, -1).some(seg => {
+        const segCheck = stripBenignPendingClauses(seg);
+        return !PENDING_MEDIA_REFUSAL_RE.test(segCheck) &&
+          !PENDING_MEDIA_STOP_RE.test(segCheck) &&
+          mediaGenerationInProgress(seg);
+      })) {
+    return 'in_progress';
   }
-  return new URL(url.pathname, url.origin);
+  return null;
 }
 
-// Executed inside the isolated Muse tab. Destructive controls are scoped to the
-// active side-chat row, its menu, and the confirmation dialog opened by that menu.
-function threadDeletionAction(path, step) {
-  if (location.origin !== 'https://muse.ai') return null;
-  const rowSelector = '[data-testid="hatch-side-chats-panel-content"] [data-testid="hatch-thread-row"]';
-  const actionLabels = /^(?:更多对话操作|更多對話操作|More thread actions)$/i;
-  const deleteLabels = /^(?:删除|刪除|删除(?:旁聊|对话|会话)|刪除(?:旁聊|對話|會話)|Delete(?: (?:side chat|chat|thread|conversation))?)$/i;
-  const visible = node => node.getClientRects().length > 0 && getComputedStyle(node).visibility !== 'hidden';
-  const label = node => (node.getAttribute('aria-label') || node.innerText || '').trim();
-  const dialogs = [...document.querySelectorAll('dialog[open],[role="alertdialog"],[role="dialog"]')].filter(visible);
-  const atTarget = location.pathname === path;
-
-  if (step === 'removed' || step === 'verified') {
-    if (dialogs.length || document.readyState !== 'complete') return null;
-    if (step === 'verified' && window.__lumaMuseDeletionBeforeNavigation) return null;
-    const missing = atTarget && [...document.querySelectorAll('main h1,main h2,[role="alert"]')].some(node =>
-      visible(node) && /^(?:找不到(?:此|该)?(?:旁聊|对话|会话)|(?:旁聊|对话|会话)不存在|(?:Chat|Thread|Conversation) (?:not found|no longer available))[。.!]?$/i.test(label(node)));
-    if (missing) return true;
-    return !atTarget && Boolean(document.querySelector('[data-hatch-composer-root] textarea, textarea')) &&
-      (step === 'verified' || window.__lumaMuseDeletionRow?.isConnected === false);
+export function classifyChromiumProxyError(errorText, route = null) {
+  const text = String(errorText || '');
+  if (!text) return null;
+  const proxyId = route?.proxyId ?? null;
+  if (/ERR_PROXY_AUTH_UNSUPPORTED|ERR_PROXY_AUTHENTICATION_REQUIRED/i.test(text)) {
+    return new MuseProxyError('proxy_auth_failed', '代理认证失败，请检查代理服务配置。', { proxyId });
   }
-
-  if (!atTarget) return null;
-  const selected = [...document.querySelectorAll(rowSelector)].filter(row =>
-    row.getAttribute('aria-current') === 'page' || row.getAttribute('aria-selected') === 'true');
-  const row = selected.length === 1 ? selected[0] : null;
-  if (!row) return null;
-
-  function point(node) {
-    if (!node || !visible(node) || node.matches(':disabled,[aria-disabled="true"]')) return null;
-    const rect = node.getBoundingClientRect();
-    const x = rect.left + rect.width / 2;
-    const y = rect.top + rect.height / 2;
-    return rect.width && rect.height && node.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+  if (/ERR_PROXY_CONNECTION_FAILED|ERR_TUNNEL_CONNECTION_FAILED|ERR_NO_SUPPORTED_PROXIES|ERR_SOCKS_CONNECTION_FAILED|ERR_MANDATORY_PROXY_CONFIGURATION_FAILED/i.test(text)) {
+    return new MuseProxyError('proxy_connect_failed', '代理连接失败，请检查本地代理进程与上游状态。', { proxyId });
   }
-
-  if (step === 'row') {
-    row.scrollIntoView({ block: 'nearest' });
-    window.__lumaMuseDeletionRow = row;
-    return point(row);
-  }
-
-  const triggers = [...row.querySelectorAll('button[aria-haspopup="menu"]')].filter(node => actionLabels.test(label(node)));
-  const trigger = triggers.length === 1 ? triggers[0] : null;
-  if (step === 'menu') return dialogs.length ? null : point(trigger);
-  if (step === 'delete') {
-    if (dialogs.length || trigger?.getAttribute('aria-expanded') !== 'true') return null;
-    const menu = document.getElementById(trigger.getAttribute('aria-controls'));
-    if (menu?.getAttribute('role') !== 'menu' || !visible(menu)) return null;
-    const actions = [...menu.querySelectorAll('[role="menuitem"]')].filter(node => deleteLabels.test(label(node)));
-    return actions.length === 1 ? point(actions[0]) : null;
-  }
-
-  if (dialogs.length !== 1) return null;
-  const dialog = dialogs[0];
-  const heading = dialog.getAttribute('aria-label') || document.getElementById(dialog.getAttribute('aria-labelledby'))?.innerText ||
-    dialog.querySelector('h1,h2,h3')?.innerText || '';
-  if (!/^(?:删除|刪除).*?(?:旁聊|对话|對話|会话|會話|聊天)|^Delete\b.*\b(?:chat|thread|conversation)\b/i.test(heading.trim())) return null;
-  const actions = [...dialog.querySelectorAll('button')].filter(node => deleteLabels.test(label(node)));
-  return actions.length === 1 ? point(actions[0]) : null;
+  return null;
 }
+
+const SMALL_EXTRACT_LIMIT = 10 * 1024 * 1024;
 
 /**
  * Parse Muse Settings -> Usage text across English, Simplified Chinese and Traditional Chinese.
@@ -248,310 +239,6 @@ export function filterNewAttachments(atts, baselineSrcs = new Set()) {
     if (a.previewVideo) return Boolean(a.src && !seen.has(a.src));
     return Boolean(checkSrc && !seen.has(checkSrc));
   });
-}
-
-export const MIME_TO_EXT = {
-  'image/jpeg': '.jpg',
-  'image/png': '.png',
-  'image/gif': '.gif',
-  'image/webp': '.webp',
-  'image/heic': '.heic',
-  'image/heif': '.heif',
-  'image/avif': '.avif',
-  'video/mp4': '.mp4',
-  'video/quicktime': '.mov',
-  'video/webm': '.webm',
-  'video/3gpp': '.3gp',
-  'audio/mpeg': '.mp3',
-  'audio/wav': '.wav',
-  'audio/mp4': '.m4a',
-  'audio/ogg': '.ogg',
-  'audio/flac': '.flac',
-  'audio/aac': '.aac',
-  'audio/opus': '.opus',
-  'application/pdf': '.pdf',
-  'application/msword': '.doc',
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx'
-};
-
-export const EXT_TO_MIME = Object.fromEntries(
-  Object.entries(MIME_TO_EXT).map(([mime, ext]) => [ext, mime])
-);
-
-const MIME_ALIASES = {
-  'image/jpg': 'image/jpeg',
-  'image/pjpeg': 'image/jpeg',
-  'video/x-m4v': 'video/mp4',
-  'video/mov': 'video/quicktime',
-  'audio/mp3': 'audio/mpeg',
-  'audio/x-mp3': 'audio/mpeg',
-  'audio/mpeg3': 'audio/mpeg',
-  'audio/x-wav': 'audio/wav',
-  'audio/wave': 'audio/wav',
-  'audio/vnd.wave': 'audio/wav',
-  'audio/x-m4a': 'audio/mp4',
-  'audio/m4a': 'audio/mp4',
-  'audio/x-flac': 'audio/flac',
-  'audio/x-aac': 'audio/aac',
-  'audio/aacp': 'audio/aac'
-};
-
-const GENERIC_MIMES = new Set([
-  '',
-  'application/octet-stream',
-  'binary/octet-stream',
-  'application/binary',
-  'application/unknown'
-]);
-
-function httpError(status, message, code) {
-  const err = new HttpError(status, message);
-  if (code) err.code = code;
-  return err;
-}
-
-export function sniffAttachmentMime(head, originalName = '', declaredMime = '') {
-  const core = identify(head);
-  if (core) return core.mime;
-  if (head.length < 4) return null;
-  if (head.subarray(0, 4).toString('ascii') === 'RIFF' && head.subarray(8, 12).toString('ascii') === 'WAVE') {
-    return 'audio/wav';
-  }
-  if (head.length >= 12 && head.subarray(4, 8).toString('ascii') === 'ftyp') {
-    const brand = head.subarray(8, 12).toString('ascii');
-    if (brand === 'qt  ') return 'video/quicktime';
-    if (brand === 'M4A ' || brand === 'M4B ') return 'audio/mp4';
-    if (['heic', 'heix', 'hevc', 'heim', 'heis'].includes(brand)) return 'image/heic';
-    if (['mif1', 'msf1', 'heif'].includes(brand)) return 'image/heif';
-    if (brand === 'avif' || brand === 'avis') return 'image/avif';
-    if (brand.startsWith('3g')) return 'video/3gpp';
-    return 'video/mp4';
-  }
-  if (head.subarray(0, 3).toString('ascii') === 'ID3' ||
-      (head[0] === 0xff && [0xfb, 0xf3, 0xf2].includes(head[1]))) {
-    return 'audio/mpeg';
-  }
-  if (head[0] === 0xff && (head[1] === 0xf1 || head[1] === 0xf9)) {
-    return 'audio/aac';
-  }
-  if (head.subarray(0, 4).toString('ascii') === 'OggS') {
-    return head.subarray(0, 96).includes(Buffer.from('OpusHead')) ? 'audio/opus' : 'audio/ogg';
-  }
-  if (head.subarray(0, 4).toString('ascii') === 'fLaC') {
-    return 'audio/flac';
-  }
-  if (head.subarray(0, 5).toString('ascii') === '%PDF-') {
-    return 'application/pdf';
-  }
-  if (head.length >= 8 && head.subarray(0, 8).equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]))) {
-    return 'application/msword';
-  }
-  if (head.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))) {
-    const ext = extname(originalName || '').toLowerCase();
-    const normDeclared = MIME_ALIASES[declaredMime] || declaredMime;
-    if (ext === '.docx' || normDeclared === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
-      return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-    }
-  }
-  return null;
-}
-
-async function readRange(fh, offset, length) {
-  const buf = Buffer.allocUnsafe(length);
-  const { bytesRead } = await fh.read(buf, 0, length, offset);
-  return buf.subarray(0, bytesRead);
-}
-
-/**
- * Parse MP4/MOV/3GP moov/mvhd duration in seconds using box-skipping (<4 KiB RAM).
- */
-export async function parseMp4Duration(fh, totalSize) {
-  async function findBox(start, end, targetType) {
-    let pos = start;
-    while (pos + 8 <= end) {
-      const hdr = await readRange(fh, pos, Math.min(16, end - pos));
-      if (hdr.length < 8) return null;
-      let size = hdr.readUInt32BE(0);
-      const kind = hdr.subarray(4, 8).toString('ascii');
-      let headerLen = 8;
-      if (size === 1) {
-        if (hdr.length < 16) return null;
-        size = Number(hdr.readBigUInt64BE(8));
-        headerLen = 16;
-      } else if (size === 0) {
-        size = end - pos;
-      }
-      if (!Number.isFinite(size) || size < headerLen || pos + size > end) return null;
-      if (kind === targetType) return { body: pos + headerLen, end: pos + size };
-      pos += size;
-    }
-    return null;
-  }
-
-  const moov = await findBox(0, totalSize, 'moov');
-  if (!moov) return null;
-  const mvhd = await findBox(moov.body, moov.end, 'mvhd');
-  if (!mvhd || mvhd.end - mvhd.body < 20) return null;
-  const data = await readRange(fh, mvhd.body, Math.min(40, mvhd.end - mvhd.body));
-  const version = data[0];
-  if (version === 1) {
-    if (data.length < 32) return null;
-    const scale = data.readUInt32BE(20);
-    const rawDuration = data.readBigUInt64BE(24);
-    if (!scale || rawDuration === 0n || rawDuration === 0xffffffffffffffffn) return null;
-    const seconds = Number(rawDuration) / scale;
-    return Number.isFinite(seconds) && seconds > 0 && seconds <= 86400 ? seconds : null;
-  }
-  if (version !== 0) return null;
-  const scale = data.readUInt32BE(12);
-  const rawDuration = data.readUInt32BE(16);
-  if (!scale || rawDuration === 0 || rawDuration === 0xffffffff) return null;
-  const seconds = rawDuration / scale;
-  return Number.isFinite(seconds) && seconds > 0 && seconds <= 86400 ? seconds : null;
-}
-
-/**
- * Parse WebM EBML Segment/Info duration in seconds from the initial header slice.
- */
-export async function parseWebmDuration(fh, totalSize) {
-  const sampleSize = Math.min(totalSize, 256 * 1024);
-  const data = await readRange(fh, 0, sampleSize);
-
-  function readVint(pos, end, keepMarker = false) {
-    if (pos >= end || !data[pos]) throw new Error('invalid EBML vint');
-    let width = 1;
-    while (width <= 8 && !(data[pos] & (0x80 >> (width - 1)))) width++;
-    if (width > 8 || pos + width > end) throw new Error('truncated EBML vint');
-    let val = 0n;
-    for (let i = 0; i < width; i++) val = (val << 8n) | BigInt(data[pos + i]);
-    if (!keepMarker) {
-      const mask = (1n << BigInt(7 * width)) - 1n;
-      val &= mask;
-      if (val === mask) val = null;
-    }
-    return [val === null ? null : Number(val), pos + width];
-  }
-
-  function* elements(start, end, allowTruncatedContainer = false) {
-    let pos = start;
-    while (pos < end) {
-      const [tag, afterTag] = readVint(pos, end, true);
-      const [size, body] = readVint(afterTag, end, false);
-      let stop = size === null ? end : body + size;
-      if (allowTruncatedContainer && stop > end) stop = end;
-      if (stop > end || stop <= pos) throw new Error('invalid EBML size');
-      yield [tag, body, stop];
-      pos = stop;
-    }
-  }
-
-  try {
-    for (const [tag, body, end] of elements(0, data.length, true)) {
-      if (tag !== 0x18538067) continue;
-      for (const [sTag, sBody, sEnd] of elements(body, end, true)) {
-        if (sTag !== 0x1549a966) continue;
-        let scale = 1_000_000;
-        let duration = null;
-        for (const [iTag, iBody, iEnd] of elements(sBody, sEnd)) {
-          const len = iEnd - iBody;
-          if (iTag === 0x2ad7b1 && len > 0 && len <= 8) {
-            let v = 0n;
-            for (let i = iBody; i < iEnd; i++) v = (v << 8n) | BigInt(data[i]);
-            scale = Number(v);
-          } else if (iTag === 0x4489 && (len === 4 || len === 8)) {
-            duration = len === 4 ? data.readFloatBE(iBody) : data.readDoubleBE(iBody);
-          }
-        }
-        return duration !== null && scale ? (duration * scale) / 1e9 : null;
-      }
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-export async function readVideoDuration(filePath, mime = '') {
-  const info = await stat(filePath).catch(error => {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  });
-  if (!info?.size) return null;
-  const fh = await open(filePath, 'r');
-  try {
-    const isWebm = String(mime || '').toLowerCase() === 'video/webm' || extname(filePath).toLowerCase() === '.webm';
-    const duration = isWebm
-      ? await parseWebmDuration(fh, info.size)
-      : await parseMp4Duration(fh, info.size);
-    return Number.isFinite(duration) && duration > 0 ? duration : null;
-  } catch {
-    return null;
-  } finally {
-    await fh.close();
-  }
-}
-
-export async function validateAttachment(filePath, declaredMime = '', originalName = '') {
-  const info = await stat(filePath);
-  if (!info.size || info.size > MAX_ATTACHMENT_BYTES) {
-    throw httpError(413, `单个参考素材大小必须在 1 字节至 ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MiB 之间。`);
-  }
-  const fh = await open(filePath, 'r');
-  try {
-    const head = await readRange(fh, 0, Math.min(512, info.size));
-    const rawDeclared = String(declaredMime || '').split(';', 1)[0].trim().toLowerCase();
-    const normDeclared = MIME_ALIASES[rawDeclared] || rawDeclared;
-    const sniffed = sniffAttachmentMime(head, originalName, normDeclared);
-    const suffix = extname(originalName).toLowerCase();
-    const expected = EXT_TO_MIME[suffix] || ({ '.jpeg': 'image/jpeg', '.m4v': 'video/mp4' })[suffix];
-    // Legacy Office formats share the same compound-file signature.
-    const otherOffice = sniffed === 'application/msword' && ['.xls', '.ppt'].includes(suffix);
-    if (!sniffed || otherOffice) {
-      if (expected || Object.hasOwn(MIME_TO_EXT, normDeclared)) {
-        throw httpError(415, '上传文件的内容与声明类型不匹配。');
-      }
-      // Opaque references stay private, download-only and outside the media library.
-      return { mime: 'application/octet-stream', ext: '.bin', kind: 'document', size: info.size, duration: null };
-    }
-    if (!GENERIC_MIMES.has(normDeclared) && normDeclared !== sniffed) {
-      throw httpError(415, '上传文件的内容与声明类型不匹配。');
-    }
-    const kind = sniffed.startsWith('image/') ? 'image'
-      : sniffed.startsWith('video/') ? 'video'
-        : sniffed.startsWith('audio/') ? 'audio' : 'document';
-    let duration = null;
-    if (kind === 'video') {
-      duration = sniffed === 'video/webm'
-        ? await parseWebmDuration(fh, info.size)
-        : await parseMp4Duration(fh, info.size);
-      if (duration === null || !Number.isFinite(duration) || duration <= 0) {
-        throw httpError(400, '无法确认参考视频时长，请提供含有效时长的 MP4/MOV/WebM/3GP 文件。');
-      }
-      if (duration > MAX_VIDEO_SECONDS) {
-        throw httpError(400, `参考视频时长 ${Math.round(duration)} 秒，超过 ${MAX_VIDEO_SECONDS} 秒限制。`);
-      }
-    }
-    return { mime: sniffed, ext: MIME_TO_EXT[sniffed], kind, size: info.size, duration };
-  } finally {
-    await fh.close();
-  }
-}
-
-export function findChromiumBinary() {
-  const envPath = (process.env.LUMA_MUSE_CHROMIUM || process.env.MUSE2API_CHROMIUM || '').trim();
-  if (envPath) return envPath;
-  const candidates = process.platform === 'win32'
-    ? [
-      'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-      'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-      'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-      'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
-    ]
-    : ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/snap/bin/chromium'];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return process.platform === 'win32' ? 'chrome.exe' : 'chromium';
 }
 
 // Selectors anchored to upstream/muse2api/releases/f7f5be5fce4d4e3a4f7240a09ac95c02ed60ff46/engine.py
@@ -818,36 +505,6 @@ export const ATTACHMENTS_JS = `(function(baseUserCount){
   return JSON.stringify(list);
 })`;
 
-const QUOTA_SETTINGS_JS = `(() => {
-  const visible = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
-  const labels = ['Settings', '設定', '设置'];
-  const b = [...document.querySelectorAll('[data-testid="hatch-dock-more"]')].find(visible)
-    || [...document.querySelectorAll('button,[role=button]')].find(e =>
-      visible(e) && labels.includes((e.getAttribute('aria-label') || '').trim()));
-  if (!b) return null;
-  const r = b.getBoundingClientRect();
-  return JSON.stringify({ x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) });
-})()`;
-
-const QUOTA_MENU_JS = `(() => {
-  const visible = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
-  const labels = ['Settings', '設定', '设置'];
-  const exact = e => labels.includes((e.textContent || '').trim());
-  const b = [...document.querySelectorAll('[role=menuitem]')].find(e =>
-    visible(e) && (exact(e) || [...e.querySelectorAll('span,div')].some(exact)))
-    || [...document.querySelectorAll('[role=menu] button,[role=menu] span,[role=menu] div')]
-      .find(e => visible(e) && exact(e));
-  if (!b) return null;
-  const r = b.getBoundingClientRect();
-  return JSON.stringify({ x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) });
-})()`;
-
-const QUOTA_DIALOG_JS = `(() => {
-  const d = [...document.querySelectorAll('[role=dialog],[aria-modal=true]')]
-    .find(e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden');
-  return d ? (d.innerText || '') : '';
-})()`;
-
 const DEFAULT_BLOCKED_URLS = [
   '*google-analytics.com*',
   '*googletagmanager.com*',
@@ -905,53 +562,7 @@ export const MUSE_PAGE_INIT_JS = `(() => {
       };
     }
 
-    // 2. Passive Turbopack chunk scanner for Server Action quota extraction.
-    function scanTpChunk(chunk) {
-      try {
-        if (!Array.isArray(chunk)) return;
-        for (var i = 0; i < chunk.length; i++) {
-          var item = chunk[i];
-          if (typeof item !== 'function') continue;
-          var src = Function.prototype.toString.call(item);
-          var mSub = /createServerReference\\)\\("([0-9a-f]{32,64})"[^)]*"fetchSubscriptionAction"\\)/.exec(src);
-          if (mSub) {
-            window.__lumaMuseSubActionId = mSub[1];
-            if (i > 0 && (typeof chunk[i - 1] === 'number' || typeof chunk[i - 1] === 'string')) {
-              window.__lumaMuseSubModId = chunk[i - 1];
-            }
-          }
-          var mPre = /\\.A\\((\\d+)\\)\\.then\\(\\(\\{preloadHatchSettingsData\\b/.exec(src);
-          if (mPre) window.__lumaMusePreloadModId = Number(mPre[1]);
-        }
-      } catch (e) {}
-    }
-    function wrapTpArray(arr) {
-      if (!arr || arr.__lumaWrapped) return arr;
-      try {
-        arr.__lumaWrapped = true;
-        for (var i = 0; i < arr.length; i++) scanTpChunk(arr[i]);
-        var origPush = arr.push;
-        if (typeof origPush === 'function') {
-          arr.push = function() {
-            for (var j = 0; j < arguments.length; j++) scanTpChunk(arguments[j]);
-            return origPush.apply(this, arguments);
-          };
-        }
-      } catch (e) {}
-      return arr;
-    }
-    var tpVal = globalThis.TURBOPACK;
-    if (tpVal) wrapTpArray(tpVal);
-    try {
-      Object.defineProperty(globalThis, 'TURBOPACK', {
-        configurable: true,
-        enumerable: true,
-        get: function() { return tpVal; },
-        set: function(v) { tpVal = wrapTpArray(v); }
-      });
-    } catch (e) {}
-
-    // 3. Passive fetch observer for same-origin Muse core 401 / checkpoint 403 invalidation.
+    // 2. Passive fetch observer for same-origin Muse core 401 / checkpoint 403 invalidation.
     var EXCLUDE_RE = /\\/(?:api\\/logout|api\\/auth\\/checkpoint\\/terminate|api\\/falco|api\\/metaconfig\\/exposure_sessionless|api\\/marketing\\/|_next\\/static|assets\\/|media\\/|preview|download)/i;
     var CORE_AUTH_PATH_RE = /^\\/(?:api\\/(?:session|auth|hatch|chat|thread|threads|account|user|subscription)(?:\\/|$)|thread\\/)/i;
     var INVALID_RE = /"type"\\s*:\\s*"checkpointRequired"|"error"\\s*:\\s*"Authentication required"|"invalidation"/i;
@@ -986,7 +597,7 @@ export const MUSE_PAGE_INIT_JS = `(() => {
       };
     }
 
-    // 4. Scoped DOM mutation timestamp: only current-turn reply bubbles & attachment nodes reset stability.
+    // 3. Scoped DOM mutation timestamp: only current-turn reply bubbles & attachment nodes reset stability.
     window.__lumaLastDomMutAt = Date.now();
     var REPLY_SEL = 'div[class*="hatch-chat-groupable-bubble"][class*="hatch-agent-bubble-bg"],[data-testid^="hatch-chat-attachment-presentation-"]';
     var isBeforeTurnAnchor = function(turnAnchor, el, mut) {
@@ -1403,21 +1014,7 @@ function replyQuotaExhausted(text) {
     .replace(/[.!。！]+$/, '');
   return /^(?:you(?:'ve| have) (?:reached|exceeded|exhausted|hit|used up) )?(?:(?:your|the) )?(?:token|weekly|usage) limit(?: (?:has been |is )?(?:reached|exceeded|exhausted|full))?$/i.test(notice) ||
     /^(?:you(?:'re| are) )?out of credits$/i.test(notice) ||
-    /^(?:[您你]的?)?(?:当前)?(?:账[号户]的?)?(?:额度不足|积分不足|(?:额度|积分|用量|使用量)?已?达到上限)$/.test(notice);
-}
-
-const VIDEO_SUBJECT_RE = /(?:视频生成|生成视频|制作视频|视频创作|视频功能|video\s+generat\w*|generat(?:e|ing)\s+(?:a\s+)?videos?|creat(?:e|ing)\s+(?:a\s+)?videos?|muse\s+video)/i;
-const REGION_BLOCKED_RE = /(?:(?:在)?(?:您|你)?(?:当前|所在)?(?:地区|区域|国家)暂?(?:不可用|不支持|无法使用|未开放)|受(?:所在)?地区限制|地区限制|(?:not|no\s+longer)\s+(?:yet\s+)?(?:available|supported)\s+in\s+your\s+(?:region|country|area|location)|unavailable\s+in\s+your\s+(?:region|country|area|location)|geo[- ]?restricted|regional\s+restrictions?)/i;
-const META_DISCUSSION_RE = /(?:例如|比如|举例|意思是|for\s+example|if\s+you\s+see|means\s+that|when\s+a\s+user)/i;
-
-export function isVideoRegionBlockedReply(text) {
-  if (!text || typeof text !== 'string') return false;
-  const trimmed = text.trim();
-  if (!trimmed || trimmed.length > 600) return false;
-  if (trimmed.includes('```') || /(?:^|\n)\s*>/.test(trimmed)) return false;
-  if (/[?？]\s*$/.test(trimmed)) return false;
-  if (META_DISCUSSION_RE.test(trimmed)) return false;
-  return VIDEO_SUBJECT_RE.test(trimmed) && REGION_BLOCKED_RE.test(trimmed);
+    /^(?:[您你]的?)?(?:当前)?(?:账[号户]的?)?(?:额度不足|积分不足|(?:额度|积分|用量|使用量)已?达到上限)$/.test(notice);
 }
 
 const SERIALIZE_BUBBLE_JS = `
@@ -2202,82 +1799,6 @@ export const POLL_STATE_JS = `(function(baseAgentCount, baseUserCount, extraStop
   });
 })`;
 
-function mediaStatusPending(text) {
-  if (!text) return false;
-  if (/(?:未|没(?:有)?|无法|不能|未能)[^，,。！？!?；;\n]{0,16}(?:生成|制作|提供|完成)|(?:生成|制作|渲染|处理)[^，,。！？!?；;\n]{0,12}(?:失败|未成功)/i.test(text)) {
-    return false;
-  }
-  const first = text.trim();
-  // A brief "here it is again" can precede the re-sent card. Apply the
-  // existing bounded media grace, not a generic delay to all text replies.
-  if (/(?:^|[，,。！!✅\s])(?:我(?:再|重新)?|再|重新)(?:发|发送)(?:你|您)?(?:一|这)次/i.test(first) ||
-      /^(?:here it is(?: again)?[.!,:]?\s*)?(?:i (?:re[- ]?sent|sent it again|will (?:re[- ]?send|send it again)))[.!\s]*$/i.test(first) ||
-      /(?:^|[，,。！!\s])(?:我(?:刚刚?|已经)?)?(?:(?:重新|再次)(?:导出|上传|发送|附上)|又(?:导出|上传|发送|附上))[^。！？!?\n]{0,90}(?:MP4|WEBM|MOV|视频|影片|短片|图片|附件|文件|封面|成片)/i.test(first)) return true;
-  return /\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|generated\s+.*image|verified\s+generated|artifact|(?:^|[，,。！!\s])(?:已(?:经)?(?:成功)?生成完?(?:了|毕|成)?|生成(?:好了|完了|完毕|完成)|已完成|做好了)(?:[，。！!✅\s]|$)|(?:视频|影片|短片|成片|图片|图像|封面)[^。！？!?\n]{0,40}(?:已(?:经)?(?:成功)?生成完?(?:了|毕|成)?|生成(?:成功|好了|完了|完毕|完成)|已(?:经)?完成|做好了)|这是(?:[^。！？!?\n]{0,20})?(?:封面|成片|视频文件|动画)(?:文件)?[。！!\s]*$|\b(?:video|clip|image|picture|animation)\b[^.\n]{0,60}\b(?:generated|created|rendered|completed|ready)\b/i.test(text);
-}
-
-const PENDING_MEDIA_REFUSAL_RE = /(?:未|没(?:有)?|无法|不能|未能)[^，,。！？!?；;\n]{0,16}(?:生成|制作|提供|完成)|(?:生成|制作|渲染|处理)[^，,。！？!?；;\n]{0,12}(?:失败|未成功)/i;
-const PENDING_MEDIA_BENIGN_NEG_ERR_RE = /(?:没有|未|无|暂未|暂无|并无|零)(?:出现|发生|收到|任何)?(?:报错|错误|出错|异常|失败)/gi;
-const PENDING_MEDIA_CONDITIONAL_RE = /(?:如果|若|倘若|要是)[^。！？!?\n]{0,36}(?:地区限制|地区不可用|受限|不可用|失败|报错|拦下)/gi;
-const PENDING_MEDIA_STOP_RE = /(?:不可用|不支持|暂不|暂未|出错|错误|报错|抱歉|对不起|受限|地区限制|额度不足|积分不足|已达到上限|请先|请提供|请问|请告诉|请确认|是否需要|要不要|可以帮您|可以帮你|您可以|你可以|可以给你|可以为您|可以为你|随时可以|如需|\b(?:cannot|can't|unable|unavailable|not\s+(?:yet\s+)?(?:available|supported)|failed|error|sorry|apologize|region|quota|credits?|would\s+you\s+like|please\s+(?:provide|clarify|confirm))\b)/i;
-const IN_PROGRESS_ZH_ACTION_RE = /(?:正在|还在|仍在|马上|立刻|现在|接下来|这就|下面|直接|先|开始|已开始|已启动|已提交|提交|我来|为您|为你|帮你|帮您|给你|给您)(?:先|去|来|直接|为您|为你|帮你|帮您|给你|给您){0,2}(?:生成|制作|创作|渲染|绘制|处理|导出|调用|准备|检查|确认|启动|查看|运行|开做)|(?:在生成|在运行|跑了大约|先确认一下|先检查一下|先查看一下|马上开做|请稍[等候片刻])/;
-const IN_PROGRESS_ZH_SUBJECT_RE = /(?:视频|影片|短片|短视频|成片|动画|图片|图像|插画|海报|配图|画面|封面|工具)/;
-const IN_PROGRESS_INPUT_REF_RE = /(?:根据|按|按照|基于|依据|用|参考|把)[^，,。；;]{0,40}(?:分镜图?|脚本|文案|提示词|大纲|方案|设定图|参考表)/gi;
-const IN_PROGRESS_TEXT_DELIVERABLE_RE = /(?:脚本|文案|(?<!图)分镜(?!图)|提示词|大纲|方案|教程|攻略|指南|代码|\b(?:prompt|script|storyboard|outline|code)\b)/i;
-const IN_PROGRESS_SHORT_RE = /^(?:好的[，,。]?\s*)?(?:(?:正在|还在|在)(?:为您|为你|帮你|帮您)?(?:生成|制作|渲染|绘制|处理|运行)(?:中)?(?:[，,]\s*(?:还没结束|(?:请)?稍[等候片刻]+))?|generating(?:\s+now)?(?:\s*,\s*please\s+wait)?)[。！!.\s]*$/i;
-const IN_PROGRESS_EN_ACTION_RE = /(?:^|[.!?]\s+)(?:generating|creating|rendering|checking|verifying)\b|\b(?:i(?:'m| am)\s+(?:currently\s+)?(?:generating|creating|rendering|making|producing|preparing|checking|verifying|calling|invoking|using)|currently\s+(?:generating|creating|rendering|making|producing|preparing|checking|verifying|calling|invoking|using)|i(?:'ll| will)\s+(?:generate|create|render|make|produce|prepare|check|verify|call|invoke|use)|let\s+me\s+(?:check|verify|confirm|generate|create|render|make)|starting\s+to\s+(?:generate|create|render|make)|working\s+on\s+(?:generating|creating|rendering|your))\b/i;
-const IN_PROGRESS_EN_SUBJECT_RE = /\b(?:videos?|clips?|animations?|images?|pictures?|illustrations?|posters?|media|tools?)\b/i;
-
-function stripBenignPendingClauses(segment) {
-  return String(segment || '')
-    .replace(PENDING_MEDIA_BENIGN_NEG_ERR_RE, '')
-    .replace(PENDING_MEDIA_CONDITIONAL_RE, '');
-}
-
-function hasOutputTextDeliverable(segment) {
-  return IN_PROGRESS_TEXT_DELIVERABLE_RE.test(String(segment || '').replace(IN_PROGRESS_INPUT_REF_RE, ''));
-}
-
-function mediaGenerationInProgress(segment) {
-  if (!segment || segment.length > 180) return false;
-  if (segment.includes('```') || /(?:^|\n)\s*(?:[-*•]|\d+\.|>|#)/.test(segment)) return false;
-  if (/[?？]\s*$/.test(segment)) return false;
-  if (hasOutputTextDeliverable(segment)) return false;
-  if (segment.length <= 40 && IN_PROGRESS_SHORT_RE.test(segment)) return true;
-  if (IN_PROGRESS_ZH_ACTION_RE.test(segment) && IN_PROGRESS_ZH_SUBJECT_RE.test(segment)) return true;
-  if (IN_PROGRESS_ZH_ACTION_RE.test(segment) && /(?:在生成|还在生成|仍在生成|提交生成|已提交|马上开做|还没结束)/.test(segment)) return true;
-  if (IN_PROGRESS_EN_ACTION_RE.test(segment) && IN_PROGRESS_EN_SUBJECT_RE.test(segment)) return true;
-  return false;
-}
-
-export function classifyPendingMediaReply(text) {
-  const trimmed = String(text || '').trim();
-  if (!trimmed) return null;
-  const segments = trimmed.split(/\n{2,}/).map(s => s.trim()).filter(Boolean);
-  const last = segments.at(-1) || '';
-  if (!last) return null;
-  const lastCheck = stripBenignPendingClauses(last);
-  if (PENDING_MEDIA_REFUSAL_RE.test(lastCheck) || PENDING_MEDIA_STOP_RE.test(lastCheck)) {
-    return null;
-  }
-  if (mediaStatusPending(trimmed)) return 'artifact_pending';
-  if (mediaGenerationInProgress(last)) return 'in_progress';
-  if (segments.length > 1 &&
-      !last.includes('```') &&
-      !/(?:^|\n)\s*(?:[-*•]|\d+\.|>|#)/.test(last) &&
-      !/[?？]\s*$/.test(last) &&
-      !hasOutputTextDeliverable(last) &&
-      segments.slice(0, -1).some(seg => {
-        const segCheck = stripBenignPendingClauses(seg);
-        return !PENDING_MEDIA_REFUSAL_RE.test(segCheck) &&
-          !PENDING_MEDIA_STOP_RE.test(segCheck) &&
-          mediaGenerationInProgress(seg);
-      })) {
-    return 'in_progress';
-  }
-  return null;
-}
-
 export async function waitForMuseReply(page, {
   threadUrl, baselineSrcs, baseUserCount, baseAgentCount, timeoutMs, signal, onProgress,
   autoApproveSafeTools = false, transientStatusWords = MUSE_TRANSIENT_STATUS_WORDS,
@@ -2503,21 +2024,6 @@ export async function waitForMuseReply(page, {
   };
 }
 
-export function referenceFileName(value) {
-  let name = String(value || '').split(/[\\/]/).at(-1)
-    .replace(/[<>:"|?*\x00-\x1f]/g, '_').replace(/[ .]+$/, '');
-  if (!name) return 'reference.bin';
-  const suffix = extname(name);
-  const ext = Buffer.byteLength(suffix) <= 48 ? suffix : '';
-  let stem = '';
-  for (const char of name.slice(0, name.length - ext.length)) {
-    if ((stem + char + ext).length > 179 || Buffer.byteLength(stem + char + ext) > 239) break;
-    stem += char;
-  }
-  name = (stem + ext).replace(/[ .]+$/, '') || 'reference.bin';
-  return /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(name) ? '_' + name : name;
-}
-
 export async function attachMuseReferences(page, refsDir, attachments, signal) {
   const files = [];
   for (const [i, att] of attachments.entries()) {
@@ -2619,17 +2125,24 @@ export function buildCdpCookiesForAccount(account, nowSec = Math.floor(Date.now(
   return params;
 }
 
-export function createMuseEngine(storageRoot, {
+export function createLocalChatFixture(storageRoot, {
   chromiumExtraArgs = [],
   testProxyBypassList = null,
-  museOrigin = 'https://muse.ai'
+  museOrigin = 'http://127.0.0.1'
 } = {}) {
-  const museDir = join(storageRoot, 'muse');
+  const museDir = join(storageRoot, 'dom-fixture');
   const homeDir = join(museDir, 'home');
   const profileDir = join(museDir, 'profile');
   const downloadsDir = join(museDir, 'downloads');
-  const overridesPath = join(museDir, 'adapter-overrides.json');
-  const cleanOrigin = String(museOrigin || 'https://muse.ai').replace(/\/+$/, '');
+  const cleanOrigin = String(museOrigin).replace(/\/+$/, '');
+
+  assertLocalUrl(cleanOrigin);
+  function assertLocalUrl(url) {
+    const target = new URL(url);
+    if (!['http:', 'https:'].includes(target.protocol) || target.hostname !== '127.0.0.1') {
+      throw new Error('The DOM fixture only accepts loopback test pages.');
+    }
+  }
 
   let spawnedProc = null;
   let browserCdp = null;
@@ -2637,28 +2150,6 @@ export function createMuseEngine(storageRoot, {
   let startPromise = null;
   let closing = false;
   const activeContexts = new Set();
-  let cachedOverrides = { mtimeMs: -1, data: {} };
-
-  async function loadAdapterOverrides() {
-    try {
-      const info = await stat(overridesPath);
-      if (info.mtimeMs === cachedOverrides.mtimeMs) return cachedOverrides.data;
-      const raw = JSON.parse(await readFile(overridesPath, 'utf8'));
-      const strArr = v => Array.isArray(v) ? v.map(x => String(x || '').trim()).filter(Boolean).slice(0, 40) : [];
-      const data = raw && typeof raw === 'object' ? {
-        transientStatusWords: strArr(raw.transientStatusWords),
-        extraDangerKeywords: strArr(raw.extraDangerKeywords),
-        blockedUrlPatterns: strArr(raw.blockedUrlPatterns),
-        stopButtonSelectors: strArr(raw.stopButtonSelectors),
-        sendButtonSelectors: strArr(raw.sendButtonSelectors)
-      } : {};
-      cachedOverrides = { mtimeMs: info.mtimeMs, data };
-      return data;
-    } catch {
-      return {};
-    }
-  }
-
   async function ensureBrowser() {
     if (closing) throw new MuseGenerationError('服务正在关闭，无法启动浏览器。');
     if (spawnedProc && spawnedProc.exitCode === null && browserCdp && !browserCdp.closed) return browserCdp;
@@ -2673,10 +2164,8 @@ export function createMuseEngine(storageRoot, {
       for (const lockName of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
         await unlink(join(profileDir, lockName)).catch(() => {});
       }
-      const explicitPort = (process.env.LUMA_MUSE_CDP_PORT || '').trim();
-      const debugPort = explicitPort ? Number(explicitPort) : 0;
       const activePortFile = join(profileDir, 'DevToolsActivePort');
-      if (!explicitPort) await unlink(activePortFile).catch(() => {});
+      await unlink(activePortFile).catch(() => {});
 
       const env = {
         ...process.env,
@@ -2702,7 +2191,7 @@ export function createMuseEngine(storageRoot, {
         '--no-default-browser-check',
         '--autoplay-policy=no-user-gesture-required',
         '--window-size=1440,2400',
-        `--remote-debugging-port=${Number.isInteger(debugPort) ? debugPort : 0}`,
+        '--remote-debugging-port=0',
         '--remote-debugging-address=127.0.0.1',
         `--user-data-dir=${profileDir}`,
         ...(Array.isArray(chromiumExtraArgs) ? chromiumExtraArgs : []),
@@ -2732,29 +2221,16 @@ export function createMuseEngine(storageRoot, {
         if (!spawnedProc || spawnedProc.exitCode !== null) {
           throw new MuseGenerationError('无头浏览器启动失败或意外退出，请检查 Chromium 安装与环境权限。');
         }
-        if (explicitPort) {
-          try {
-            const info = await fetch(`http://127.0.0.1:${debugPort}/json/version`, { signal: AbortSignal.timeout(1000) }).then(r => r.json());
-            if (info?.webSocketDebuggerUrl) {
-              wsUrl = info.webSocketDebuggerUrl;
-              cachedCdpPort = String(debugPort);
-              break;
-            }
-          } catch {
-            // Keep polling until deadline.
+        try {
+          const raw = await readFile(activePortFile, 'utf8');
+          const [portLine, pathLine] = raw.trim().split(/\r?\n/);
+          if (portLine && pathLine) {
+            cachedCdpPort = portLine.trim();
+            wsUrl = `ws://127.0.0.1:${cachedCdpPort}${pathLine.trim()}`;
+            break;
           }
-        } else {
-          try {
-            const raw = await readFile(activePortFile, 'utf8');
-            const [portLine, pathLine] = raw.trim().split(/\r?\n/);
-            if (portLine && pathLine) {
-              cachedCdpPort = portLine.trim();
-              wsUrl = `ws://127.0.0.1:${cachedCdpPort}${pathLine.trim()}`;
-              break;
-            }
-          } catch {
-            // Wait for DevToolsActivePort.
-          }
+        } catch {
+          // Wait for DevToolsActivePort.
         }
         await delay(200);
       }
@@ -2786,12 +2262,12 @@ export function createMuseEngine(storageRoot, {
     }
   }
 
-  async function openIsolatedPage(turnDownloadDir, overrides = {}, { route = null } = {}) {
+  async function openIsolatedPage(turnDownloadDir, { route = null } = {}) {
     if (route?.mode === 'proxy' && !route.valid) {
       throw new MuseProxyError(route.errorCode || 'proxy_missing', route.errorMessage, { proxyId: route.proxyId });
     }
     const browser = await ensureBrowser();
-    let cdpPort = cachedCdpPort || (process.env.LUMA_MUSE_CDP_PORT || '').trim();
+    let cdpPort = cachedCdpPort;
     if (!cdpPort) {
       const raw = await readFile(join(profileDir, 'DevToolsActivePort'), 'utf8');
       cdpPort = raw.trim().split(/\r?\n/)[0].trim();
@@ -2818,7 +2294,7 @@ export function createMuseEngine(storageRoot, {
       await page.send('Network.enable');
       await page.send('Page.enable');
       await page.send('Runtime.enable');
-      const blocked = [...DEFAULT_BLOCKED_URLS, ...(overrides.blockedUrlPatterns || [])];
+      const blocked = DEFAULT_BLOCKED_URLS;
       await page.send('Network.setBlockedURLs', { urls: blocked }).catch(() => {});
       await page.send('Page.addScriptToEvaluateOnNewDocument', { source: MUSE_PAGE_INIT_JS }).catch(() => {});
       page.onEvent(ev => {
@@ -2848,6 +2324,7 @@ export function createMuseEngine(storageRoot, {
   }
 
   async function navigatePage(page, url, { route = null, timeoutMs = 20_000 } = {}) {
+    assertLocalUrl(url);
     const nav = await page.send('Page.navigate', { url }, timeoutMs);
     if (nav?.result?.errorText) {
       const pe = classifyChromiumProxyError(nav.result.errorText, route);
@@ -2969,135 +2446,6 @@ export function createMuseEngine(storageRoot, {
       throw new MuseGatewayError('Muse 页面网关连接超时 (Connecting...)');
     }
     throw new MuseGatewayError('muse.ai 页面加载超时（未就绪聊天输入框）。');
-  }
-
-  async function clickPoint(page, x, y) {
-    for (const type of ['mousePressed', 'mouseReleased']) {
-      await page.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
-    }
-  }
-
-  async function waitAndClick(page, expr, errorMsg, timeoutMs = 8000) {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const raw = await page.js(expr).catch(() => null);
-      if (raw) {
-        const pt = JSON.parse(raw);
-        await clickPoint(page, pt.x, pt.y);
-        return;
-      }
-      await delay(150);
-    }
-    throw new MuseGenerationError(errorMsg);
-  }
-
-  async function waitForDeletionAction(page, path, step, code, timeoutMs = 8000) {
-    const expr = `(${threadDeletionAction.toString()})(${JSON.stringify(path)},${JSON.stringify(step)})`;
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const result = await page.js(expr, { timeoutMs: 2000 }).catch(() => null);
-      if (result) return result;
-      await delay(180);
-    }
-    throw threadDeletionError(code);
-  }
-
-  async function readQuotaFromTurbopack(page, timeoutMs = 5000) {
-    try {
-      const raw = await page.js(`(async () => {
-        try {
-          var tpGlobal = globalThis.TURBOPACK;
-          if (!tpGlobal) return null;
-          if (!window.__lumaMuseTp && typeof tpGlobal.push === 'function') {
-            try {
-              tpGlobal.push(['__luma_init__', 999999991, function(ctx){ window.__lumaMuseTp = ctx; }]);
-              tpGlobal.push(['__luma_run__', { otherChunks: [], runtimeModuleIds: [999999991] }]);
-            } catch (e) {}
-          }
-          var tp = window.__lumaMuseTp;
-          if (tp && window.__lumaMusePreloadModId && typeof tp.A === 'function') {
-            await tp.A(window.__lumaMusePreloadModId).catch(function(){});
-          }
-          if (tp && window.__lumaMuseSubModId !== undefined && typeof tp.i === 'function') {
-            var fn = tp.i(window.__lumaMuseSubModId);
-            if (typeof fn === 'function') {
-              return await fn({ includeAgreement: true });
-            }
-          }
-          var aid = window.__lumaMuseSubActionId || '40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63';
-          if (tp && tp.c && typeof tp.c.values === 'function') {
-            for (var mod of tp.c.values()) {
-              var callServer = mod && mod.exports && mod.exports.callServer;
-              if (typeof callServer === 'function') {
-                return await callServer(aid, [{ includeAgreement: true }]);
-              }
-            }
-          }
-          return null;
-        } catch (e) {
-          return null;
-        }
-      })()`, { awaitPromise: true, timeoutMs }).catch(() => null);
-      if (!raw || typeof raw !== 'object') return null;
-      const mapped = mapMuseSubscriptionObject(raw, Math.floor(Date.now() / 1000));
-      return mapped ? { ...mapped, source: 'turbopack' } : null;
-    } catch {
-      return null;
-    }
-  }
-
-  async function readDetectedNameFromPage(page) {
-    try {
-      const name = await page.js(`(() => {
-        var bad = /^(?:settings?|new|menu|close|more|help|language|设置|設定|新建|新对话|菜单|关闭|更多|语言|語言|发送|send)$/i;
-        var btns = Array.from(document.querySelectorAll('[role="button"][aria-label], button[aria-label]'));
-        for (var i = 0; i < btns.length; i++) {
-          var b = btns[i];
-          var r = b.getBoundingClientRect();
-          if (!r.width || r.top > 120) continue;
-          var label = (b.getAttribute('aria-label') || '').trim();
-          if (!label || label.length > 48 || bad.test(label)) continue;
-          if (b.querySelector('img,video,canvas') || r.left > window.innerWidth * 0.6) return label;
-        }
-        return null;
-      })()`, { timeoutMs: 2000 }).catch(() => null);
-      return typeof name === 'string' && name.trim() ? name.trim().slice(0, 60) : null;
-    } catch {
-      return null;
-    }
-  }
-
-  async function readQuotaFromPage(page) {
-    await waitAndClick(page, QUOTA_SETTINGS_JS, '找不到设置入口（Settings／設定／设置）');
-    await waitAndClick(page, QUOTA_MENU_JS, '设置菜单未出现可识别的设置项');
-    const deadline = Date.now() + 12_000;
-    let firstFound = null;
-    let firstFoundAt = 0;
-    while (Date.now() < deadline) {
-      const txt = await page.js(QUOTA_DIALOG_JS).catch(() => '');
-      const parsed = parseMuseQuotaText(txt || '');
-      if (parsed.found) {
-        if (parsed.weeklyReset !== null || parsed.extraUsedPct !== null) {
-          const { found: _found, ...rest } = parsed;
-          return { ...rest, source: 'page', checkedAt: Math.floor(Date.now() / 1000) };
-        }
-        if (!firstFound) {
-          firstFound = parsed;
-          firstFoundAt = Date.now();
-        } else if (Date.now() - firstFoundAt >= 600) {
-          const { found: _found, ...rest } = parsed;
-          return { ...rest, source: 'page', checkedAt: Math.floor(Date.now() / 1000) };
-        }
-        await delay(300);
-        continue;
-      }
-      await delay(200);
-    }
-    if (firstFound) {
-      const { found: _found, ...rest } = firstFound;
-      return { ...rest, source: 'page', checkedAt: Math.floor(Date.now() / 1000) };
-    }
-    throw new MuseGenerationError('额度面板未读到有效用量；旧缓存未覆盖');
   }
 
   function parseExpectedThreadTarget(threadUrl) {
@@ -3405,7 +2753,7 @@ export function createMuseEngine(storageRoot, {
       if (route?.mode === 'proxy' && !route.valid) {
         throw new MuseProxyError(route.errorCode || 'proxy_missing', route.errorMessage, { proxyId: route.proxyId });
       }
-      const { browser, contextId, page } = await openIsolatedPage(null, {}, { route });
+      const { browser, contextId, page } = await openIsolatedPage(null, { route });
       let docStatus = 0;
       const unlisten = page.onEvent(ev => {
         if (ev.method === 'Network.responseReceived' && ev.params?.type === 'Document' && !docStatus) {
@@ -3431,98 +2779,6 @@ export function createMuseEngine(storageRoot, {
         await closeIsolatedPage(browser, contextId, page);
       }
     },
-    async deleteThread({ account, threadUrl, route = null }) {
-      const target = museSideThreadUrl(threadUrl);
-      if (!target) throw threadDeletionError('invalid_target');
-      const frozenRoute = route ?? account?.route ?? null;
-      const overrides = await loadAdapterOverrides();
-      const { browser, contextId, page } = await openIsolatedPage(null, overrides, { route: frozenRoute });
-      try {
-        await applyCookies(page, account);
-        await navigatePage(page, target.href, { route: frozenRoute, timeoutMs: 15_000 });
-        await waitWsReady(page, 25_000);
-        const path = target.pathname;
-        const row = await waitForDeletionAction(page, path, 'row', 'thread_unavailable', 35_000);
-        await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...row }, 4000);
-        for (const [step, code] of [
-          ['menu', 'delete_control_unavailable'],
-          ['delete', 'delete_control_unavailable'],
-          ['confirm', 'delete_confirmation_unavailable']
-        ]) {
-          const { x, y } = await waitForDeletionAction(page, path, step, code);
-          await clickPoint(page, x, y);
-        }
-        await waitForDeletionAction(page, path, 'removed', 'delete_not_verified', 15_000);
-        await page.js('window.__lumaMuseDeletionBeforeNavigation = true', { timeoutMs: 4000 });
-        const verification = await page.send('Page.navigate', { url: target.href }, 15_000);
-        if (verification.result?.errorText) {
-          const pe = classifyChromiumProxyError(verification.result.errorText, frozenRoute);
-          if (pe) throw pe;
-          throw threadDeletionError('delete_not_verified');
-        }
-        await waitForDeletionAction(page, path, 'verified', 'delete_not_verified', 20_000);
-      } finally {
-        await closeIsolatedPage(browser, contextId, page);
-      }
-    },
-    async testAccount({ account, route = null }) {
-      const frozenRoute = route ?? account?.route ?? null;
-      const overrides = await loadAdapterOverrides();
-      const { browser, contextId, page } = await openIsolatedPage(null, overrides, { route: frozenRoute });
-      try {
-        await applyCookies(page, account);
-        await navigatePage(page, `${cleanOrigin}/thread/new`, { route: frozenRoute });
-        await waitWsReady(page, 25_000);
-        const detectedName = await readDetectedNameFromPage(page);
-        let quota = await readQuotaFromTurbopack(page);
-        let quotaError = null;
-        if (!quota) {
-          try {
-            quota = await readQuotaFromPage(page);
-          } catch (err) {
-            quotaError = err.message || String(err);
-          }
-        }
-        const { cookies, expiries, entries, snapshotKind } = await readCookies(page);
-        return {
-          ok: true,
-          note: quota
-            ? `浏览器进入对话输入框正常（周额度已用 ${quota.weeklyUsedPct}%）`
-            : '浏览器进入对话输入框正常',
-          detectedName,
-          quota,
-          quotaError,
-          rotatedCookies: cookies,
-          rotatedExpiries: expiries,
-          rotatedEntries: entries,
-          rotatedCookiesSnapshotKind: snapshotKind
-        };
-      } finally {
-        await closeIsolatedPage(browser, contextId, page);
-      }
-    },
-    async checkQuota({ account, route = null }) {
-      const frozenRoute = route ?? account?.route ?? null;
-      const overrides = await loadAdapterOverrides();
-      const { browser, contextId, page } = await openIsolatedPage(null, overrides, { route: frozenRoute });
-      try {
-        await applyCookies(page, account);
-        await navigatePage(page, `${cleanOrigin}/thread/new`, { route: frozenRoute });
-        await waitWsReady(page, 25_000);
-        const quota = (await readQuotaFromTurbopack(page)) || (await readQuotaFromPage(page));
-        const { cookies, expiries, entries, snapshotKind } = await readCookies(page);
-        return {
-          ok: true,
-          quota,
-          rotatedCookies: cookies,
-          rotatedExpiries: expiries,
-          rotatedEntries: entries,
-          rotatedCookiesSnapshotKind: snapshotKind
-        };
-      } finally {
-        await closeIsolatedPage(browser, contextId, page);
-      }
-    },
     async runTurn({
       account,
       route = null,
@@ -3545,8 +2801,7 @@ export function createMuseEngine(storageRoot, {
       const turnDownloadDir = join(downloadsDir, turnKey);
       const refsDir = join(profileDir, `refs-${turnKey}`);
       const frozenRoute = route ?? account?.route ?? null;
-      const overrides = await loadAdapterOverrides();
-      const { browser, contextId, page } = await openIsolatedPage(turnDownloadDir, overrides, { route: frozenRoute });
+      const { browser, contextId, page } = await openIsolatedPage(turnDownloadDir, { route: frozenRoute });
       let promptSent = false;
 
       try {
@@ -3579,8 +2834,8 @@ export function createMuseEngine(storageRoot, {
         let postCatchUpCursor = expectedCursor || null;
         let postCatchUpBubbleCount = Number.isFinite(Number(expectedBubbleCount)) ? Number(expectedBubbleCount) : 0;
         let ranCatchUp = false;
-        const extraStopSelectors = overrides.stopButtonSelectors || [];
-        const extraDangerKeywords = overrides.extraDangerKeywords || [];
+        const extraStopSelectors = [];
+        const extraDangerKeywords = [];
         const verifyBound = threadUrl ? () => verifyBoundThreadUrl(page, threadUrl) : null;
         if (threadUrl && (expectedBubbleCount > 0 || expectedCursor)) {
           ranCatchUp = true;
@@ -3657,7 +2912,7 @@ export function createMuseEngine(storageRoot, {
         }
         let sent = 'no-button';
         const sendDeadline = Date.now() + 4000;
-        const sendExpr = `${CLICK_SEND_JS}(${JSON.stringify(overrides.sendButtonSelectors || [])})`;
+        const sendExpr = `${CLICK_SEND_JS}(${JSON.stringify([])})`;
         while (Date.now() < sendDeadline) {
           if (signal?.aborted) throw new MuseCancelledError();
           if (threadUrl) await verifyBoundThreadUrl(page, threadUrl);
@@ -3679,7 +2934,7 @@ export function createMuseEngine(storageRoot, {
         promptSent = true;
         onProgress?.({ stage: 'streaming' });
 
-        const transientWords = overrides.transientStatusWords?.length ? overrides.transientStatusWords : MUSE_TRANSIENT_STATUS_WORDS;
+        const transientWords = MUSE_TRANSIENT_STATUS_WORDS;
         const {
           capturedThreadUrl,
           lastText,
@@ -3724,7 +2979,7 @@ export function createMuseEngine(storageRoot, {
 
         await verifyEffective?.();
         await postReplyGuard();
-        const quota = await readQuotaFromTurbopack(page, 2000).catch(() => null);
+        const quota = await page.js('window.__fixtureQuota ?? null');
         const { cookies, expiries, entries, snapshotKind } = await readCookies(page);
         await verifyEffective?.();
         await postReplyGuard();
@@ -3747,6 +3002,7 @@ export function createMuseEngine(storageRoot, {
           catchUp,
           catchUpFailed,
           catchUpStatus, remainingGaps,
+          preTurnBubbleCount: postCatchUpBubbleCount,
           missing,
           missingVideo,
           missingByStage,
@@ -3789,8 +3045,7 @@ export function createMuseEngine(storageRoot, {
       const turnKey = randomUUID();
       const turnDownloadDir = join(downloadsDir, turnKey);
       const frozenRoute = route ?? account?.route ?? null;
-      const overrides = await loadAdapterOverrides();
-      const { browser, contextId, page } = await openIsolatedPage(turnDownloadDir, overrides, { route: frozenRoute });
+      const { browser, contextId, page } = await openIsolatedPage(turnDownloadDir, { route: frozenRoute });
       let keepDownloadDir = false;
       try {
         await applyCookies(page, account);
@@ -3805,8 +3060,8 @@ export function createMuseEngine(storageRoot, {
         await page.js(SCROLL_BOTTOM_JS).catch(() => {});
         const knownHashSet = new Set((knownMediaHashes || []).filter(Boolean));
         const uploadHashes = new Set((knownUploadHashes || []).filter(Boolean));
-        const extraStopSelectors = overrides.stopButtonSelectors || [];
-        const extraDangerKeywords = overrides.extraDangerKeywords || [];
+        const extraStopSelectors = [];
+        const extraDangerKeywords = [];
         const verifyBound = () => verifyBoundThreadUrl(page, threadUrl);
         let { status, catchUp, totalBubbles, cursor, pendingApproval, remainingGaps } = await collectUnsyncedFromPage(page, {
           expectedBubbleCount, expectedMediaCount, expectedTotalMediaCount, expectedCursor,
@@ -3823,7 +3078,7 @@ export function createMuseEngine(storageRoot, {
           throw err;
         }
         await verifyBound();
-        const quota = await readQuotaFromTurbopack(page, 2000).catch(() => null);
+        const quota = await page.js('window.__fixtureQuota ?? null');
         const { cookies, expiries, entries, snapshotKind } = await readCookies(page);
         await verifyBound();
         if (status === 'ok') {

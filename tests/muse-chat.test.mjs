@@ -9,7 +9,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../server.mjs';
 import { createMuseChat } from '../muse-chat.mjs';
 import { MuseAuthError } from '../muse-accounts.mjs';
-import { MuseCancelledError, MuseQuotaExhaustedError, attachMuseReferences, classifyPendingMediaReply, extractMuseReplyMedia, filterNewAttachments, museSideThreadUrl, parseMp4Duration, validateAttachment, waitForMuseReply } from '../muse-engine.mjs';
+import { MuseCancelledError, MuseGenerationError, MuseQuotaExhaustedError, museSideThreadUrl, parseMp4Duration, validateAttachment } from '../muse-media-utils.mjs';
+import { attachMuseReferences, classifyPendingMediaReply, extractMuseReplyMedia, filterNewAttachments, waitForMuseReply } from './lib/local-chat-fixture.mjs';
 import { HttpError } from '../storage.mjs';
 
 const parent = resolve('test-results');
@@ -50,6 +51,7 @@ async function setup(t, driverImpl) {
   let app = await createApp({
     storageRoot: root,
     museChatDriver: driverImpl,
+    museProtocolToken: '',
     museSessionFetch: sessionFetch
   });
   const start = async () => {
@@ -105,6 +107,7 @@ async function setup(t, driverImpl) {
       app = await createApp({
         storageRoot: root,
         museChatDriver: nextDriver,
+        museProtocolToken: '',
         museSessionFetch: sessionFetch
       });
       await start();
@@ -130,24 +133,22 @@ test('Muse deletion accepts only a side-chat UUID at the official HTTPS origin',
   assert.equal(museSideThreadUrl('https://name@muse.ai' + path), null);
 });
 
-test('missing Chromium returns an operation failure and leaves the website available', async t => {
+test('missing protocol credentials fail Muse operations and leave the website available', async t => {
   const env = await setup(t);
-  const previous = process.env.LUMA_MUSE_CHROMIUM;
-  process.env.LUMA_MUSE_CHROMIUM = join(env.root, 'missing-chromium');
-  t.after(() => {
-    if (previous === undefined) delete process.env.LUMA_MUSE_CHROMIUM;
-    else process.env.LUMA_MUSE_CHROMIUM = previous;
-  });
+  assert.equal(env.app.museChat.driverKind, 'protocol');
+  assert.equal((await env.app.museChat.protocolHealth()).mode, 'unconfigured');
   const imported = await env.http('/api/admin/muse-chat/accounts', {
     method: 'POST', body: { mode: 'batch', batchText: 'A | hatch_sess=offline-fixture' }
   });
   assert.equal(imported.status, 201);
   const path = '/api/admin/muse-chat/accounts/' + imported.body.accounts[0].id + '/test';
+  const accId = imported.body.accounts[0].id;
   for (let i = 0; i < 2; i++) {
     const result = await env.http(path, { method: 'POST' });
-    assert.equal(result.status, 200);
-    assert.equal(result.body.ok, false);
-    assert.match(result.body.note, /Chromium/);
+    assert.equal(result.status, 503);
+    assert.equal(result.body.code, 'protocol_unconfigured');
+    assert.match(result.body.error, /协议服务令牌/);
+    assert.equal((await env.app.museChat.accounts.getPublic(accId)).note, '');
     assert.equal((await env.http('/api/auth/me')).status, 200);
   }
 });
@@ -239,29 +240,147 @@ test('first-turn quota exhaustion keeps the old binding until the same thread ca
   ]);
 });
 
-test('one Muse turn per user even with two scheduler slots and two accounts', async t => {
-  let release;
-  const working = new Promise(resolve => { release = resolve; });
-  const env = await setup(t, { async runTurn() { await working; return { text: 'done', media: [] }; } });
-  t.after(release);
-  assert.equal((await env.http('/api/admin/muse-chat/config', { method: 'PUT', body: { enabled: true } })).status, 200);
-  assert.equal((await env.http('/api/admin/generation-scheduler', { method: 'PUT', body: { total: 2, perUser: 2 } })).status, 200);
-  assert.equal((await env.http('/api/admin/muse-chat/accounts', {
-    method: 'POST', body: { mode: 'batch', batchText: 'A | hatch_sess=fixture-a\nB | hatch_sess=fixture-b' }
-  })).status, 201);
-  const actor = env.users.member;
-  const [first, second] = await Promise.all([env.app.museChat.createThread(actor), env.app.museChat.createThread(actor)]);
-  const send = id => env.http('/api/muse-chat/threads/' + id + '/messages', {
-    actor: 'member', method: 'POST', body: { text: 'fixture' }
+test('Muse parallel turns follow scheduler perUser/total, isolate per-thread cancel, and preserve single-account mutex', async t => {
+  const gates = new Map();
+  let inflight = 0;
+  let peakInflight = 0;
+  const startedAccounts = [];
+  const env = await setup(t, {
+    async runTurn({ account, prompt, signal }) {
+      inflight++;
+      peakInflight = Math.max(peakInflight, inflight);
+      startedAccounts.push(account.id);
+      try {
+        if (prompt.startsWith('HOLD:')) {
+          const key = prompt.slice(5);
+          await new Promise((resolve, reject) => {
+            const onAbort = () => reject(new MuseCancelledError());
+            if (signal?.aborted) return onAbort();
+            signal?.addEventListener('abort', onAbort, { once: true });
+            gates.set(key, () => {
+              signal?.removeEventListener('abort', onAbort);
+              resolve();
+            });
+          });
+        }
+        return {
+          text: `done:${prompt}:${account.id}`,
+          threadUrl: `https://muse.ai/thread/t-${account.id}-${randomUUID()}`,
+          media: []
+        };
+      } finally {
+        inflight--;
+      }
+    }
   });
-  assert.equal((await send('mchat-' + randomUUID())).status, 404);
-  const results = await Promise.all([send(first.id), send(second.id)]);
-  assert.deepEqual(results.map(result => result.status).sort(), [202, 429]);
-  assert.equal(results.find(result => result.status === 429).body.code, 'user_busy');
-  release();
-  for (const thread of [first, second]) await waitTurnIdle(env, thread.id);
-  assert.equal((await send(second.id)).status, 202);
-  await waitTurnIdle(env, second.id);
+  const releaseAll = () => {
+    for (const fn of gates.values()) fn();
+    gates.clear();
+  };
+  t.after(releaseAll);
+  const waitGate = async key => {
+    for (let i = 0; i < 100; i++) {
+      if (gates.has(key)) return;
+      await delay(10);
+    }
+    throw new Error(`gate ${key} did not open`);
+  };
+
+  assert.equal((await env.http('/api/admin/muse-chat/config', { method: 'PUT', body: { enabled: true } })).status, 200);
+  assert.equal((await env.http('/api/admin/muse-chat/accounts', {
+    method: 'POST',
+    body: {
+      mode: 'batch',
+      batchText: 'A | hatch_sess=fixture-a\nB | hatch_sess=fixture-b\nC | hatch_sess=fixture-c\nD | hatch_sess=fixture-d'
+    }
+  })).status, 201);
+
+  const actor = env.users.member;
+  const threads = await Promise.all([0, 1, 2, 3].map(() => env.app.museChat.createThread(actor)));
+  const send = (id, text, who = 'member') => env.http('/api/muse-chat/threads/' + id + '/messages', {
+    actor: who, method: 'POST', body: { text }
+  });
+  assert.equal((await send('mchat-' + randomUUID(), 'missing')).status, 404);
+
+  // 1) perUser=1 still limits same user to 1 concurrent Muse turn even when total=4.
+  assert.equal((await env.http('/api/admin/generation-scheduler', { method: 'PUT', body: { total: 4, perUser: 1 } })).status, 200);
+  const r1 = await Promise.all([send(threads[0].id, 'HOLD:p1a'), send(threads[1].id, 'HOLD:p1b')]);
+  assert.deepEqual(r1.map(r => r.status).sort(), [202, 429]);
+  assert.equal(r1.find(r => r.status === 429).body.code, 'user_busy');
+  await waitGate(r1[0].status === 202 ? 'p1a' : 'p1b');
+  releaseAll();
+  for (const th of threads.slice(0, 2)) await waitTurnIdle(env, th.id);
+
+  // 2) total=4, perUser=2 lets same user run 2 threads concurrently on 2 distinct accounts,
+  //    rejects 3rd with 429 user_busy, rejects duplicate on running thread with 409 thread_busy,
+  //    and cancelling one thread only aborts that thread.
+  assert.equal((await env.http('/api/admin/generation-scheduler', { method: 'PUT', body: { total: 4, perUser: 2 } })).status, 200);
+  peakInflight = 0;
+  startedAccounts.length = 0;
+  const tA = await env.app.museChat.createThread(actor);
+  const tB = await env.app.museChat.createThread(actor);
+  const tC = await env.app.museChat.createThread(actor);
+  const [resA, resB] = await Promise.all([send(tA.id, 'HOLD:p2a'), send(tB.id, 'HOLD:p2b')]);
+  assert.equal(resA.status, 202);
+  assert.equal(resB.status, 202);
+  await Promise.all([waitGate('p2a'), waitGate('p2b')]);
+  assert.equal(peakInflight, 2);
+  assert.equal(new Set(startedAccounts).size, 2);
+
+  const dupSameThread = await send(tA.id, 'dup');
+  assert.equal(dupSameThread.status, 409);
+  assert.equal(dupSameThread.body.code, 'thread_busy');
+
+  const thirdUserTurn = await send(tC.id, 'third');
+  assert.equal(thirdUserTurn.status, 429);
+  assert.equal(thirdUserTurn.body.code, 'user_busy');
+
+  assert.equal((await env.http(`/api/muse-chat/threads/${tA.id}/cancel`, { actor: 'member', method: 'POST', body: {} })).status, 200);
+  const tAAfterCancel = await waitTurnIdle(env, tA.id);
+  assert.equal(tAAfterCancel.thread.messages.at(-1).stage, 'cancelled');
+  const tBStillRunning = await env.http(`/api/muse-chat/threads/${tB.id}`, { actor: 'member' });
+  assert.equal(tBStillRunning.body.thread.status, 'running');
+  gates.get('p2b')?.();
+  const tBAfterDone = await waitTurnIdle(env, tB.id);
+  assert.equal(tBAfterDone.thread.messages.at(-1).stage, 'completed');
+
+  // 3) total=4, perUser=4 allows 4-way parallel turns across 4 distinct pool accounts.
+  assert.equal((await env.http('/api/admin/generation-scheduler', { method: 'PUT', body: { total: 4, perUser: 4 } })).status, 200);
+  peakInflight = 0;
+  startedAccounts.length = 0;
+  const four = await Promise.all([0, 1, 2, 3].map(() => env.app.museChat.createThread(actor)));
+  const res4 = await Promise.all(four.map((th, i) => send(th.id, `HOLD:p4_${i}`)));
+  assert.deepEqual(res4.map(r => r.status), [202, 202, 202, 202]);
+  await Promise.all([0, 1, 2, 3].map(i => waitGate(`p4_${i}`)));
+  assert.equal(peakInflight, 4);
+  assert.equal(new Set(startedAccounts).size, 4);
+  releaseAll();
+  for (const th of four) await waitTurnIdle(env, th.id);
+
+  // 4) Single-account mutex still blocks two threads bound to the SAME Muse account (409 account_busy).
+  const boundAccountId = (await env.http(`/api/muse-chat/threads/${four[0].id}`, { actor: 'member' })).body.thread.accountId;
+  const allAccounts = (await env.http('/api/admin/muse-chat/accounts')).body.accounts;
+  for (const acc of allAccounts) {
+    if (acc.id !== boundAccountId) {
+      assert.equal((await env.http(`/api/admin/muse-chat/accounts/${acc.id}`, { method: 'PATCH', body: { enabled: false } })).status, 200);
+    }
+  }
+  const sameAccThread = await env.app.museChat.createThread(actor);
+  assert.equal((await send(sameAccThread.id, 'bind-same')).status, 202);
+  const sameBound = await waitTurnIdle(env, sameAccThread.id);
+  assert.equal(sameBound.thread.accountId, boundAccountId);
+  for (const acc of allAccounts) {
+    if (acc.id !== boundAccountId) {
+      assert.equal((await env.http(`/api/admin/muse-chat/accounts/${acc.id}`, { method: 'PATCH', body: { enabled: true } })).status, 200);
+    }
+  }
+  assert.equal((await send(four[0].id, 'HOLD:same_acc')).status, 202);
+  await waitGate('same_acc');
+  const busySameAcc = await send(sameAccThread.id, 'blocked-same-acc');
+  assert.equal(busySameAcc.status, 409);
+  assert.equal(busySameAcc.body.code, 'account_busy');
+  releaseAll();
+  await waitTurnIdle(env, four[0].id);
 });
 
 test('reference PDFs retain UTF-8 and ASCII filenames and their original bytes', async t => {
@@ -686,7 +805,7 @@ test('Muse waits for a delayed attachment after a resend, but completes ordinary
 }, async t => {
   const root = await mkdtemp(join(parent, 'muse-late-artifact-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const { MUSE_PAGE_INIT_JS } = await import('../muse-engine.mjs');
+  const { MUSE_PAGE_INIT_JS } = await import('./lib/local-chat-fixture.mjs');
   await withBrowser(root, 'http://127.0.0.1', 'luma_session=test', async page => {
     await page.js(MUSE_PAGE_INIT_JS);
     const opts = { baseUserCount: 0, baseAgentCount: 0, baselineSrcs: new Set(), timeoutMs: 7000 };
@@ -749,7 +868,7 @@ test('Muse waits through an in-progress media bubble until the clip arrives, and
 }, async t => {
   const root = await mkdtemp(join(parent, 'muse-in-progress-bubble-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const { MUSE_PAGE_INIT_JS } = await import('../muse-engine.mjs');
+  const { MUSE_PAGE_INIT_JS } = await import('./lib/local-chat-fixture.mjs');
   await withBrowser(root, 'http://127.0.0.1', 'luma_session=test', async page => {
     await page.js(MUSE_PAGE_INIT_JS);
     const setBubbles = texts => page.js(`(texts => {
@@ -1332,8 +1451,8 @@ test('service gate, verbatim multi-turn pinned account, LRU rotation, pre-send f
   assert.equal(imp.status, 201);
   assert.equal(imp.body.added, 2);
 
-  // Raise scheduler perUser to 2 -> Muse Chat still enforces per-user cap = 1!
-  await env.http('/api/admin/generation-scheduler', { method: 'PUT', body: { total: 2, perUser: 2 } });
+  // Keep scheduler perUser=1 with total=2 so member is still capped at 1 concurrent turn.
+  await env.http('/api/admin/generation-scheduler', { method: 'PUT', body: { total: 2, perUser: 1 } });
 
   // Thread 1: Turn 1 fails pre-send on first account, fails over to second account, binds account + threadUrl.
   const t1 = (await env.http('/api/muse-chat/threads', { actor: 'member', method: 'POST', body: {} })).body.thread;
@@ -2296,12 +2415,22 @@ test('memoryIsolationGuard prepends directive on first upstream turn only and ch
   await waitTurnIdle(env, thread.id, 'member');
   assert.equal(capturedPrompts[1], 'second prompt');
 
-  // Direct checkAccountQuota test: HTTP RSC success skips browser driver; HTML fallback invokes driver.checkQuota
+  // Direct checkAccountQuota test: prefers driver.checkQuota; falls back to HTTP RSC when driver lacks checkQuota
   const { createMuseChat } = await import('../muse-chat.mjs');
   const qRoot = await mkdtemp(join(parent, 'muse-checkquota-'));
   t.after(() => rm(qRoot, { recursive: true, force: true }));
-  let httpMode = 'rsc';
+  let httpCalls = 0;
   let driverCalls = 0;
+  const sessionFetch = async (url, init = {}) => {
+    if (String(url) === 'https://muse.ai/' && init.method === 'POST') {
+      httpCalls++;
+      const payload = JSON.stringify({
+        subscription: { tier: { name: 'Pro' }, usage: { state: 'ACTIVE', percentUsed: 33 } }
+      });
+      return new Response(`1:${payload}\n`, { status: 200, headers: { 'content-type': 'text/x-component' } });
+    }
+    return new Response('', { status: 404 });
+  };
   const chat = createMuseChat(qRoot, {
     isActiveUser: async () => null,
     driver: {
@@ -2311,38 +2440,33 @@ test('memoryIsolationGuard prepends directive on first upstream turn only and ch
       },
       async close() {}
     },
-    sessionFetch: async (url, init = {}) => {
-      if (String(url) === 'https://muse.ai/' && init.method === 'POST') {
-        if (httpMode === 'rsc') {
-          const payload = JSON.stringify({
-            subscription: { tier: { name: 'Pro' }, usage: { state: 'ACTIVE', percentUsed: 33 } }
-          });
-          return new Response(`1:${payload}\n`, { status: 200, headers: { 'content-type': 'text/x-component' } });
-        }
-        return new Response('<html>login</html>', { status: 200 });
-      }
-      return new Response('', { status: 404 });
-    }
+    sessionFetch
   });
   t.after(() => chat.close());
   await chat.ready;
   const imp = await chat.accounts.importAccounts({ mode: 'single', label: 'QAcc', cookieText: 'hatch_sess=q-sess' });
   const aid = imp.accounts[0].id;
 
-  const rHttp = await chat.checkAccountQuota(aid);
-  assert.equal(rHttp.ok, true);
-  assert.equal(rHttp.quota.weeklyUsedPct, 33);
-  assert.equal(driverCalls, 0);
-
-  httpMode = 'html';
   const rDriver = await chat.checkAccountQuota(aid);
   assert.equal(rDriver.ok, true);
   assert.equal(rDriver.quota.weeklyUsedPct, 77);
   assert.equal(driverCalls, 1);
+  assert.equal(httpCalls, 0);
+
+  const chatFallback = createMuseChat(qRoot, {
+    isActiveUser: async () => null,
+    driver: { async close() {} },
+    sessionFetch
+  });
+  t.after(() => chatFallback.close());
+  await chatFallback.ready;
+  const rHttp = await chatFallback.checkAccountQuota(aid);
+  assert.equal(rHttp.ok, true);
+  assert.equal(rHttp.quota.weeklyUsedPct, 33);
+  assert.equal(httpCalls, 1);
 });
 
 test('waitForMuseReply enforces auth invalidation, tool approval safety, incomplete stability and abort signal', { timeout: 25_000 }, async () => {
-  const { waitForMuseReply, MuseAuthError, MuseGenerationError, MuseCancelledError } = await import('../muse-engine.mjs');
 
   const makePage = stateGetter => {
     const calls = { approved: 0, stopped: false };
@@ -2497,7 +2621,7 @@ test('Muse UI preserves message DOM across polls, supports creator P1 controls a
 
 
 test('P0-01 CDP cookies preserve <1h expiry & session semantics, P0-02 masks email labels, and P0-04 rejects non-boolean config', async t => {
-  const { buildCdpCookiesForAccount } = await import('../muse-engine.mjs');
+  const { buildCdpCookiesForAccount } = await import('./lib/local-chat-fixture.mjs');
   const nowSec = 1_800_000_000;
   const cdpParams = buildCdpCookiesForAccount({
     cookie_entries: [
@@ -2573,35 +2697,47 @@ test('P0-01 CDP cookies preserve <1h expiry & session semantics, P0-02 masks ema
 });
 
 test('P1-03 rotated cookies survive HTTP->browser fallback, P1-05 waits on pending approval, and P2-03 isolates pending settlement errors', { timeout: 20_000 }, async t => {
-  // 1. P1-03: HTTP returns rotated Set-Cookie + HTML fallback -> browser receives rotated cookie even if fallback fails
+  // 1. P1-03: HTTP fallback persists rotated Set-Cookie; driver.checkQuota runs first when present and persists rotated cookies
   const { createMuseChat } = await import('../muse-chat.mjs');
-  const { waitForMuseReply, MuseGenerationError } = await import('../muse-engine.mjs');
   const qRoot = await mkdtemp(join(parent, 'muse-rot-fallback-'));
   t.after(() => rm(qRoot, { recursive: true, force: true }));
-  let seenBrowserCookie = null;
+  let seenDriverCookie = null;
   let driverShouldFail = true;
+  const sessionFetch = async () => new Response('<html>not-rsc</html>', {
+    status: 200,
+    headers: { 'set-cookie': 'hatch_sess=rotated-from-http; Path=/; HttpOnly' }
+  });
+  const chatHttpOnly = createMuseChat(qRoot, {
+    isActiveUser: async () => null,
+    driver: { async close() {} },
+    sessionFetch
+  });
+  t.after(() => chatHttpOnly.close());
+  await chatHttpOnly.ready;
+  const aid = (await chatHttpOnly.accounts.importAccounts({ mode: 'single', label: 'RotAcc', cookieText: 'hatch_sess=old-http' })).accounts[0].id;
+  const httpFailRes = await chatHttpOnly.checkAccountQuota(aid);
+  assert.equal(httpFailRes.ok, false);
+  assert.equal((await chatHttpOnly.accounts.getInternal(aid)).cookies.hatch_sess, 'rotated-from-http');
+  await chatHttpOnly.close();
+
   const chat = createMuseChat(qRoot, {
     isActiveUser: async () => null,
     driver: {
       async checkQuota({ account }) {
-        seenBrowserCookie = account.cookies.hatch_sess;
+        seenDriverCookie = account.cookies.hatch_sess;
         if (driverShouldFail) throw new Error('driver unreachable');
         return { quota: { plan: 'Pro', weeklyUsedPct: 12 }, rotatedCookies: { hatch_sess: 'rotated-from-browser' } };
       },
       async close() {}
     },
-    sessionFetch: async () => new Response('<html>not-rsc</html>', {
-      status: 200,
-      headers: { 'set-cookie': 'hatch_sess=rotated-from-http; Path=/; HttpOnly' }
-    })
+    sessionFetch
   });
   t.after(() => chat.close());
   await chat.ready;
-  const aid = (await chat.accounts.importAccounts({ mode: 'single', label: 'RotAcc', cookieText: 'hatch_sess=old-http' })).accounts[0].id;
 
   const failRes = await chat.checkAccountQuota(aid);
   assert.equal(failRes.ok, false);
-  assert.equal(seenBrowserCookie, 'rotated-from-http');
+  assert.equal(seenDriverCookie, 'rotated-from-http');
   assert.equal((await chat.accounts.getInternal(aid)).cookies.hatch_sess, 'rotated-from-http');
 
   driverShouldFail = false;
@@ -2665,7 +2801,7 @@ test('P0-04, P1-04, P1-06: real Chromium DOM checks for approval safety, fetch a
   timeout: 20_000,
   skip: skipBrowser
 }, async t => {
-  const { MUSE_PAGE_INIT_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('../muse-engine.mjs');
+  const { MUSE_PAGE_INIT_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('./lib/local-chat-fixture.mjs');
   const env = await setup(t);
   await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
     await page.send('Page.enable');
@@ -2884,40 +3020,49 @@ test('recheck P0-02 cancelTurn masks historical email labels & P1-03 retains ful
   // 2. P1-03: /api + HttpOnly attributes survive HTTP rotation -> browser fallback (fail & success) -> restart
   const { createMuseChat } = await import('../muse-chat.mjs');
   const { selectCookiesForUrl } = await import('../muse-accounts.mjs');
-  const { buildCdpCookiesForAccount } = await import('../muse-engine.mjs');
+  const { buildCdpCookiesForAccount } = await import('./lib/local-chat-fixture.mjs');
   const root = await mkdtemp(join(parent, 'muse-p103-attrs-'));
   t.after(() => rm(root, { recursive: true, force: true }));
 
   let cdpSeen = [];
   let driverMode = 'fail';
-  const makeChat = () => createMuseChat(root, {
+  const sessionFetch = async () => new Response('<html>fallback</html>', {
+    status: 200,
+    headers: { 'set-cookie': 'api_only=api-v1; Domain=muse.ai; Path=/api; HttpOnly; Secure' }
+  });
+  const makeChat = (withQuota = true) => createMuseChat(root, {
     isActiveUser: async () => null,
     driver: {
-      async checkQuota({ account }) {
-        cdpSeen = buildCdpCookiesForAccount(account);
-        if (driverMode === 'fail') throw new Error('driver down');
-        return {
-          quota: { plan: 'Pro', weeklyUsedPct: 25 },
-          rotatedCookies: { hatch_sess: 'sess-b2', api_only: 'api-v2' },
-          rotatedEntries: [
-            { name: 'hatch_sess', value: 'sess-b2', domain: '.muse.ai', path: '/', httpOnly: true, secure: true },
-            { name: 'api_only', value: 'api-v2', domain: 'muse.ai', path: '/api', httpOnly: true, hostOnly: true, secure: true }
-          ]
-        };
-      },
+      ...(withQuota ? {
+        async checkQuota({ account }) {
+          cdpSeen = buildCdpCookiesForAccount(account);
+          if (driverMode === 'fail') throw new Error('driver down');
+          return {
+            quota: { plan: 'Pro', weeklyUsedPct: 25 },
+            rotatedCookies: { hatch_sess: 'sess-b2', api_only: 'api-v2' },
+            rotatedEntries: [
+              { name: 'hatch_sess', value: 'sess-b2', domain: '.muse.ai', path: '/', httpOnly: true, secure: true },
+              { name: 'api_only', value: 'api-v2', domain: 'muse.ai', path: '/api', httpOnly: true, hostOnly: true, secure: true }
+            ]
+          };
+        }
+      } : {}),
       async close() {}
     },
-    sessionFetch: async () => new Response('<html>fallback</html>', {
-      status: 200,
-      headers: { 'set-cookie': 'api_only=api-v1; Domain=muse.ai; Path=/api; HttpOnly; Secure' }
-    })
+    sessionFetch
   });
 
-  let chat = makeChat();
+  // Fallback HTTP path retains /api+HttpOnly entry on disk
+  let chat = makeChat(false);
   await chat.ready;
   const aid = (await chat.accounts.importAccounts({ mode: 'single', label: 'AttrAcc', cookieText: 'hatch_sess=sess-init' })).accounts[0].id;
+  await chat.checkAccountQuota(aid);
+  await chat.close();
 
-  // Fail path: HTTP /api+HttpOnly entry forwarded into browser and retained on disk
+  chat = makeChat(true);
+  await chat.ready;
+
+  // Fail path: driver receives persisted /api+HttpOnly entry and retains it on disk
   await chat.checkAccountQuota(aid);
   const cdpApi = cdpSeen.find(c => c.name === 'api_only');
   assert.equal(cdpApi?.path, '/api');
@@ -2946,7 +3091,7 @@ test('recheck P0-04, P1-05, P1-06: Chromium DOM prose vs tool identity, bare All
   timeout: 20_000,
   skip: skipBrowser
 }, async t => {
-  const { MUSE_PAGE_INIT_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('../muse-engine.mjs');
+  const { MUSE_PAGE_INIT_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('./lib/local-chat-fixture.mjs');
   const env = await setup(t);
   await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
     await page.send('Page.enable');
@@ -3152,7 +3297,7 @@ test('review-3 P0-04, P1-05, P1-06: inline code tag in prose, non-standard rejec
   timeout: 20_000,
   skip: skipBrowser
 }, async t => {
-  const { MUSE_PAGE_INIT_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('../muse-engine.mjs');
+  const { MUSE_PAGE_INIT_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('./lib/local-chat-fixture.mjs');
   const env = await setup(t);
   await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
     await page.send('Page.enable');
@@ -3324,7 +3469,7 @@ test('review-4 P0-04, P1-05 & P1-06: root tool attrs vs prose examples, approve-
   timeout: 30_000,
   skip: skipBrowser
 }, async t => {
-  const { MUSE_PAGE_INIT_JS, MARK_BASELINE_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS, waitForMuseReply } = await import('../muse-engine.mjs');
+  const { MUSE_PAGE_INIT_JS, MARK_BASELINE_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS, waitForMuseReply } = await import('./lib/local-chat-fixture.mjs');
   const env = await setup(t);
   await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
     await page.send('Page.enable');
@@ -3692,7 +3837,7 @@ test('review-5 P0-04, P1-05 & P1-06: conflicting tool attrs, standalone prose ex
   timeout: 45_000,
   skip: skipBrowser
 }, async t => {
-  const { MUSE_PAGE_INIT_JS, MARK_BASELINE_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS, waitForMuseReply } = await import('../muse-engine.mjs');
+  const { MUSE_PAGE_INIT_JS, MARK_BASELINE_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS, waitForMuseReply } = await import('./lib/local-chat-fixture.mjs');
   const env = await setup(t);
   await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
     await page.send('Page.enable');
@@ -4149,7 +4294,7 @@ test('review-6 NEW-03: reopening admin settings waits for the same user write an
 });
 
 test('review-6 authorization and adjacent history in an isolated document', { skip: skipBrowser, timeout: 35000 }, async t => {
-  const { MUSE_PAGE_INIT_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('../muse-engine.mjs');
+  const { MUSE_PAGE_INIT_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('./lib/local-chat-fixture.mjs');
   const env = await setup(t);
   await withBrowser(env.root, env.base(), env.cookies.member, async page => {
     await page.js(MUSE_PAGE_INIT_JS);
@@ -4312,7 +4457,7 @@ test('review-7 NEW-07: quota lookup reports failed writes across reopen without 
 });
 
 test('review-7 tool prompts, receipts, action bars and detached history', { skip: skipBrowser, timeout: 55000 }, async t => {
-  const { MUSE_PAGE_INIT_JS, MARK_BASELINE_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('../muse-engine.mjs');
+  const { MUSE_PAGE_INIT_JS, MARK_BASELINE_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('./lib/local-chat-fixture.mjs');
   const env = await setup(t);
   await withBrowser(env.root, env.base(), env.cookies.member, async page => {
     await page.js(MUSE_PAGE_INIT_JS);
@@ -4511,7 +4656,7 @@ test('review-8 NEW-07: nickname lookup keeps only the matching in-flight write o
 test('review-8 P1-05 NEW-05 NEW-08: distinguish active tool calls, receipts and settings', {
   skip: skipBrowser, timeout: 75000
 }, async t => {
-  const { MUSE_PAGE_INIT_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('../muse-engine.mjs');
+  const { MUSE_PAGE_INIT_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('./lib/local-chat-fixture.mjs');
   const env = await setup(t);
   await withBrowser(env.root, env.base(), env.cookies.member, async page => {
     await page.js(MUSE_PAGE_INIT_JS);
@@ -4583,7 +4728,7 @@ test('review-8 P1-05 NEW-05 NEW-08: distinguish active tool calls, receipts and 
 test('review-9: pending calls, completed receipts and settings have separate delivery rules', {
   skip: skipBrowser, timeout: 50000
 }, async t => {
-  const { MUSE_PAGE_INIT_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('../muse-engine.mjs');
+  const { MUSE_PAGE_INIT_JS, POLL_STATE_JS, APPROVE_SAFE_TOOL_JS } = await import('./lib/local-chat-fixture.mjs');
   const env = await setup(t);
   await withBrowser(env.root, env.base(), env.cookies.member, async page => {
     await page.js(MUSE_PAGE_INIT_JS);
@@ -4664,7 +4809,7 @@ test('review-9: pending calls, completed receipts and settings have separate del
 test('review-10 NEW-09: slow tool confirmation is clicked once and a distinct call can proceed', {
   skip: skipBrowser, timeout: 35000
 }, async t => {
-  const { MUSE_PAGE_INIT_JS, APPROVE_SAFE_TOOL_JS } = await import('../muse-engine.mjs');
+  const { MUSE_PAGE_INIT_JS, APPROVE_SAFE_TOOL_JS } = await import('./lib/local-chat-fixture.mjs');
   const env = await setup(t);
   await withBrowser(env.root, env.base(), env.cookies.member, async page => {
     await page.js(MUSE_PAGE_INIT_JS);
@@ -4710,7 +4855,7 @@ test('review-10 NEW-09: slow tool confirmation is clicked once and a distinct ca
 test('POLL_STATE_JS preserves inline link cards, relative links, and media buttons without leaking UI controls', {
   timeout: 25_000, skip: skipBrowser
 }, async t => {
-  const { POLL_STATE_JS } = await import('../muse-engine.mjs');
+  const { POLL_STATE_JS } = await import('./lib/local-chat-fixture.mjs');
   const root = await mkdtemp(join(parent, 'muse-inline-links-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   await withBrowser(root, 'http://127.0.0.1', 'luma_session=test', async page => {
@@ -4741,7 +4886,7 @@ test('POLL_STATE_JS preserves inline link cards, relative links, and media butto
 test('COLLECT_UNSYNCED_JS captures async bubbles and new media without re-scanning delivered items', {
   timeout: 25_000, skip: skipBrowser
 }, async t => {
-  const { COLLECT_UNSYNCED_JS } = await import('../muse-engine.mjs');
+  const { COLLECT_UNSYNCED_JS } = await import('./lib/local-chat-fixture.mjs');
   const root = await mkdtemp(join(parent, 'muse-collect-unsynced-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   await withBrowser(root, 'http://127.0.0.1', 'luma_session=test', async page => {
@@ -5053,7 +5198,7 @@ test('Muse UI inserts late catch-up message in exact array order across poll whi
 test('COLLECT_UNSYNCED_JS scopes media, blocks pending approval, and tracks cursor across unmount/remount (P1-02/P1-03/P2-03)', {
   timeout: 25_000, skip: skipBrowser
 }, async t => {
-  const { COLLECT_UNSYNCED_JS } = await import('../muse-engine.mjs');
+  const { COLLECT_UNSYNCED_JS } = await import('./lib/local-chat-fixture.mjs');
   const root = await mkdtemp(join(parent, 'muse-review-dom-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   await withBrowser(root, 'http://127.0.0.1', 'luma_session=test', async page => {
@@ -5122,7 +5267,7 @@ test('COLLECT_UNSYNCED_JS scopes media, blocks pending approval, and tracks curs
 test('muse engine syncThread rejects cross-thread redirects (P1-02)', {
   timeout: 25_000, skip: skipBrowser
 }, async t => {
-  const { createMuseEngine } = await import('../muse-engine.mjs');
+  const { createLocalChatFixture } = await import('./lib/local-chat-fixture.mjs');
   const http = await import('node:http');
   const threadA = '/thread/11111111-1111-4111-8111-111111111111';
   const threadB = '/thread/22222222-2222-4222-8222-222222222222';
@@ -5140,7 +5285,7 @@ test('muse engine syncThread rejects cross-thread redirects (P1-02)', {
   const port = srv.address().port;
   const origin = `http://127.0.0.1:${port}`;
   const engRoot = await mkdtemp(join(parent, 'muse-redirect-eng-'));
-  const engine = createMuseEngine(engRoot, { museOrigin: origin });
+  const engine = createLocalChatFixture(engRoot, { museOrigin: origin });
   t.after(async () => {
     await engine.close?.();
     await rm(engRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
@@ -5158,7 +5303,7 @@ test('muse engine syncThread rejects cross-thread redirects (P1-02)', {
 test('follow-up review DOM fixes: mixed IDs, duplicate text cursor, gap exclusion, viewer-only image preview, and post-send thread switch (P1-02/P2-03/P2-05)', {
   timeout: 30_000, skip: skipBrowser
 }, async t => {
-  const { COLLECT_UNSYNCED_JS, POLL_STATE_JS, extractMuseReplyMedia, waitForMuseReply } = await import('../muse-engine.mjs');
+  const { COLLECT_UNSYNCED_JS, POLL_STATE_JS, extractMuseReplyMedia, waitForMuseReply } = await import('./lib/local-chat-fixture.mjs');
   const root = await mkdtemp(join(parent, 'muse-followup-dom-'));
   t.after(() => rm(root, { recursive: true, force: true }));
 
@@ -5321,7 +5466,7 @@ test('follow-up review DOM fixes: mixed IDs, duplicate text cursor, gap exclusio
 test('follow-up review engine/service fixes: approval mid-collect & pre-send block (P1-03), cursor snapshot (N-01), sync early-return account updates (N-02), and gap recovery (P2-05)', {
   timeout: 30_000, skip: skipBrowser
 }, async t => {
-  const { createMuseEngine } = await import('../muse-engine.mjs');
+  const { createLocalChatFixture } = await import('./lib/local-chat-fixture.mjs');
   const http = await import('node:http');
   const threadA = '/thread/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const pngData = `data:image/png;base64,${PNG_BYTES.toString('base64')}`;
@@ -5382,7 +5527,7 @@ test('follow-up review engine/service fixes: approval mid-collect & pre-send blo
   t.after(() => new Promise(resolve => { srv.closeAllConnections?.(); srv.close(resolve); }));
   const origin = `http://127.0.0.1:${srv.address().port}`;
   const engRoot = await mkdtemp(join(parent, 'muse-p103-eng-'));
-  const engine = createMuseEngine(engRoot, { museOrigin: origin });
+  const engine = createLocalChatFixture(engRoot, { museOrigin: origin });
   t.after(async () => {
     await engine.close?.();
     await rm(engRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
@@ -5414,8 +5559,8 @@ test('follow-up review engine/service fixes: approval mid-collect & pre-send blo
   );
   assert.equal(sendClicks, 0);
 
-  // N-01: Verify runTurn captures cursor at reply-stabilization snapshot using REAL TURBOPACK hook
-  // (a 3rd bubble inserted during readQuotaFromTurbopack MUST fire, NOT advance cursor, and be fetched once on next sync).
+  // N-01: Verify runTurn captures cursor at reply-stabilization snapshot using a simulated quota read
+  // (a 3rd bubble inserted during the quota read MUST fire, NOT advance cursor, and be fetched once on next sync).
   mode = 'n01_cursor';
   let n01QuotaInjected = false;
   let n01Phase = 'turn';
@@ -5451,7 +5596,7 @@ test('follow-up review engine/service fixes: approval mid-collect & pre-send blo
         }
       ">Send</button>
     </main><script>
-      Object.defineProperty(window, 'TURBOPACK', {
+      Object.defineProperty(window, '__fixtureQuota', {
         configurable: true,
         get() {
           if (!window.__n01Added && window.__sent) {
@@ -5472,7 +5617,7 @@ test('follow-up review engine/service fixes: approval mid-collect & pre-send blo
   t.after(() => new Promise(resolve => { n01Srv.closeAllConnections?.(); n01Srv.close(resolve); }));
   const n01Origin = `http://127.0.0.1:${n01Srv.address().port}`;
   const n01EngRoot = await mkdtemp(join(parent, 'muse-n01-eng-'));
-  const n01Engine = createMuseEngine(n01EngRoot, { museOrigin: n01Origin });
+  const n01Engine = createLocalChatFixture(n01EngRoot, { museOrigin: n01Origin });
   t.after(async () => {
     await n01Engine.close?.();
     await rm(n01EngRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
@@ -5484,7 +5629,7 @@ test('follow-up review engine/service fixes: approval mid-collect & pre-send blo
     prompt: '测试游标快照',
     timeoutMs: 12_000
   });
-  assert.equal(n01QuotaInjected, true, 'TURBOPACK quota read hook MUST have actually fired');
+  assert.equal(n01QuotaInjected, true, 'the simulated quota read hook MUST have actually fired');
   assert.equal(n01Turn.museBubbleCount, 2);
   assert.equal(n01Turn.museSyncCursor?.bubbleCount, 2, 'cursor must NOT advance to bubble 3 inserted during quota read');
   assert.equal(n01Turn.text.includes('额度读取期间新到'), false);
@@ -5609,7 +5754,7 @@ test('follow-up review engine/service fixes: approval mid-collect & pre-send blo
 test('round-3 DOM regressions: scoped media, multi-dialog preview, approval gating, cursor unmount/mutation, partial gap (P1-02/P1-03/P2-03/P2-05)', {
   timeout: 60_000, skip: skipBrowser
 }, async t => {
-  const { COLLECT_UNSYNCED_JS, ATTACHMENTS_JS, extractMuseReplyMedia, waitForMuseReply } = await import('../muse-engine.mjs');
+  const { COLLECT_UNSYNCED_JS, ATTACHMENTS_JS, extractMuseReplyMedia, waitForMuseReply } = await import('./lib/local-chat-fixture.mjs');
   const root = await mkdtemp(join(parent, 'muse-r3-dom-'));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }));
 
@@ -5850,11 +5995,15 @@ test('round-3 engine & service regressions: late pre-turn reply, quota-time appr
   timeout: 90_000, skip: skipBrowser
 }, async t => {
   const { default: http } = await import('node:http');
-  const { createMuseEngine } = await import('../muse-engine.mjs');
+  const { createLocalChatFixture } = await import('./lib/local-chat-fixture.mjs');
   const root = await mkdtemp(join(parent, 'muse-r3-eng-'));
-  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }));
+  let r3Engine;
+  t.after(async () => {
+    await r3Engine?.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+  });
 
-  // 6. N-01 (late pre-turn reply on click Send) + P1-03 (approval injected during TURBOPACK quota read) + P2-03 (scroll-up history load).
+  // 6. N-01 (late pre-turn reply on click Send) + P1-03 (approval injected during the simulated quota read) + P2-03 (scroll-up history load).
   const r3Thread = '/thread/cccccccc-cccc-4ccc-8ccc-cccccccccccc';
   let r3Mode = 'late_preturn_send';
   let r3QuotaApprovalInjected = false;
@@ -5926,7 +6075,7 @@ test('round-3 engine & service regressions: late pre-turn reply, quota-time appr
           }
         ">Send</button>
       </main><script>
-        Object.defineProperty(window, 'TURBOPACK', {
+        Object.defineProperty(window, '__fixtureQuota', {
           configurable: true,
           get() {
             if (!window.__r3Appr && window.__sent) {
@@ -5978,8 +6127,7 @@ test('round-3 engine & service regressions: late pre-turn reply, quota-time appr
   t.after(() => new Promise(resolve => { r3Srv.closeAllConnections?.(); r3Srv.close(resolve); }));
   const r3Origin = `http://127.0.0.1:${r3Srv.address().port}`;
   const r3EngRoot = await mkdtemp(join(root, 'r3-eng-'));
-  const r3Engine = createMuseEngine(r3EngRoot, { museOrigin: r3Origin });
-  t.after(() => r3Engine.close?.());
+  r3Engine = createLocalChatFixture(r3EngRoot, { museOrigin: r3Origin });
 
   // 6a. N-01: late pre-turn reply on click Send is NOT skipped by cursor; next sync fetches it once without duplicating A2.
   const initCursor = { bubbleCount: 1, tailItems: [{ id: 'a1', fp: '首轮回复|len:4|m:0', text: '首轮回复', index: 0 }] };
@@ -6016,7 +6164,7 @@ test('round-3 engine & service regressions: late pre-turn reply, quota-time appr
   assert.equal(lateSync2.catchUpStatus, 'ok');
   assert.equal(lateSync2.catchUp, null);
 
-  // 6b. P1-03: approval injected during real TURBOPACK quota read MUST block runTurn delivery; once cleared, sync delivers once.
+  // 6b. P1-03: approval injected during the simulated quota read MUST block runTurn delivery; once cleared, sync delivers once.
   r3Mode = 'approval_during_quota';
   const q1Cursor = { bubbleCount: 1, tailItems: [{ id: 'q1', fp: '初始回复|len:4|m:0', text: '初始回复', index: 0 }] };
   await assert.rejects(
@@ -6030,7 +6178,7 @@ test('round-3 engine & service regressions: late pre-turn reply, quota-time appr
     }),
     err => err.code === 'pending_approval'
   );
-  assert.equal(r3QuotaApprovalInjected, true, 'TURBOPACK approval injection MUST have fired');
+  assert.equal(r3QuotaApprovalInjected, true, 'Quota read approval injection MUST have fired');
   r3Mode = 'approval_cleared_sync';
   r3ShowApproval = false;
   const afterApprSync = await r3Engine.syncThread({
@@ -6147,7 +6295,7 @@ test('round-4 regressions: bound viewer waiting & multi-image disambiguation, ea
 }, async t => {
   const { default: http } = await import('node:http');
   const { createHash } = await import('node:crypto');
-  const { COLLECT_UNSYNCED_JS, extractMuseReplyMedia, createMuseEngine } = await import('../muse-engine.mjs');
+  const { COLLECT_UNSYNCED_JS, extractMuseReplyMedia, createLocalChatFixture } = await import('./lib/local-chat-fixture.mjs');
   const domRoot = await mkdtemp(join(parent, 'muse-r4-dom-'));
   t.after(() => rm(domRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }));
 
@@ -6413,7 +6561,7 @@ test('round-4 regressions: bound viewer waiting & multi-image disambiguation, ea
       </main></body></html>`);
       return;
     }
-    // p103_guard_eval_fail: inject approval + sabotage JSON.stringify during TURBOPACK so final readLiveGuardState fails.
+    // p103_guard_eval_fail: inject approval + sabotage JSON.stringify during the quota read so final readLiveGuardState fails.
     res.end(`<!doctype html><html><body><main>
       <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" data-message-id="g1">首轮</div>
       <textarea></textarea>
@@ -6434,7 +6582,7 @@ test('round-4 regressions: bound viewer waiting & multi-image disambiguation, ea
         }
       ">Send</button>
     </main><script>
-      Object.defineProperty(window, 'TURBOPACK', {
+      Object.defineProperty(window, '__fixtureQuota', {
         configurable: true,
         get() {
           if (!window.__sabotaged && window.__sent) {
@@ -6455,7 +6603,7 @@ test('round-4 regressions: bound viewer waiting & multi-image disambiguation, ea
   t.after(() => new Promise(resolve => { r4Srv.closeAllConnections?.(); r4Srv.close(resolve); }));
   const r4Origin = `http://127.0.0.1:${r4Srv.address().port}`;
   const r4EngRoot = await mkdtemp(join(parent, 'muse-r4-eng-'));
-  const r4Engine = createMuseEngine(r4EngRoot, { museOrigin: r4Origin });
+  const r4Engine = createLocalChatFixture(r4EngRoot, { museOrigin: r4Origin });
   t.after(async () => {
     await r4Engine.close?.();
     await rm(r4EngRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
@@ -6531,7 +6679,7 @@ test('round-4 regressions: bound viewer waiting & multi-image disambiguation, ea
   assert.equal(n06Sync2.catchUpStatus, 'ok');
   assert.equal(n06Sync2.catchUp, null);
 
-  // 6c. P1-03: Final guard read failure after TURBOPACK MUST fail closed (guard_check_failed, promptSent: true) instead of delivering!
+  // 6c. P1-03: Final guard read failure after the quota read MUST fail closed (guard_check_failed, promptSent: true) instead of delivering!
   r4Mode = 'p103_guard_eval_fail';
   await assert.rejects(
     r4Engine.runTurn({
@@ -6583,7 +6731,7 @@ test('round-5 viewer waits for the selected attachment even when only a decoy is
 test('round-5 serialized text, hidden anchors and outstanding deliveries survive repeated syncs', {
   timeout: 30_000, skip: skipBrowser
 }, async t => {
-  const { COLLECT_UNSYNCED_JS } = await import('../muse-engine.mjs');
+  const { COLLECT_UNSYNCED_JS } = await import('./lib/local-chat-fixture.mjs');
   const root = await mkdtemp(join(parent, 'muse-window-'));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
   await withBrowser(root, 'http://127.0.0.1', 'luma_session=test', async page => {
@@ -6696,7 +6844,7 @@ test('round-5 engine rejects incomplete approval checks and recovers same-count 
   timeout: 135_000, skip: skipBrowser
 }, async t => {
   const { default: http } = await import('node:http');
-  const { createMuseEngine } = await import('../muse-engine.mjs');
+  const { createLocalChatFixture } = await import('./lib/local-chat-fixture.mjs');
   const root = await mkdtemp(join(parent, 'muse-r5-engine-'));
   let mode = 'initial';
   let sends = 0;
@@ -6751,7 +6899,7 @@ test('round-5 engine rejects incomplete approval checks and recovers same-count 
         }
         return stringify(obj, ...args);
       };
-      if (mode === 'incomplete') Object.defineProperty(window, 'TURBOPACK', {
+      if (mode === 'incomplete') Object.defineProperty(window, '__fixtureQuota', {
         get() {
           if (!document.querySelector('[role=dialog]')) document.body.insertAdjacentHTML('beforeend',
             '<div role="dialog"><p>Allow tool web_search to run?</p><button>Allow once</button><button>Deny</button></div>');
@@ -6771,7 +6919,7 @@ test('round-5 engine rejects incomplete approval checks and recovers same-count 
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const museOrigin = 'http://127.0.0.1:' + server.address().port;
-  const engine = createMuseEngine(root, { museOrigin });
+  const engine = createLocalChatFixture(root, { museOrigin });
   t.after(async () => {
     await engine.close();
     server.closeAllConnections();
@@ -6823,7 +6971,7 @@ test('round-5 engine rejects incomplete approval checks and recovers same-count 
 test('round-6 live and catch-up media slots agree for standalone galleries, video posters and file cards', {
   timeout: 15_000, skip: skipBrowser
 }, async t => {
-  const { ATTACHMENTS_JS, COLLECT_UNSYNCED_JS } = await import('../muse-engine.mjs');
+  const { ATTACHMENTS_JS, COLLECT_UNSYNCED_JS } = await import('./lib/local-chat-fixture.mjs');
   const root = await mkdtemp(join(parent, 'muse-media-slots-'));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
   await withBrowser(root, 'http://127.0.0.1', 'luma_session=test', async page => {

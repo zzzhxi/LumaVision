@@ -14,7 +14,9 @@ export const PROXY_ERROR_CODES = new Set([
   'proxy_missing',
   'proxy_disabled',
   'proxy_settings_invalid',
-  'proxy_egress_error'
+  'proxy_egress_error',
+  'proxy_waf_blocked',
+  'proxy_unsupported_scheme'
 ]);
 
 export const PROXY_PUBLIC_MESSAGE = 'Muse 服务线路暂时不可用，请稍后重试或联系管理员。';
@@ -41,19 +43,6 @@ export function isMuseProxyError(err) {
     err instanceof MuseProxyError ||
     (err && typeof err.code === 'string' && PROXY_ERROR_CODES.has(err.code))
   );
-}
-
-export function classifyChromiumProxyError(errorText, route = null) {
-  const text = String(errorText || '');
-  if (!text) return null;
-  const proxyId = route?.proxyId ?? null;
-  if (/ERR_PROXY_AUTH_UNSUPPORTED|ERR_PROXY_AUTHENTICATION_REQUIRED/i.test(text)) {
-    return new MuseProxyError('proxy_auth_failed', '代理认证失败，请检查代理服务配置。', { proxyId });
-  }
-  if (/ERR_PROXY_CONNECTION_FAILED|ERR_TUNNEL_CONNECTION_FAILED|ERR_NO_SUPPORTED_PROXIES|ERR_SOCKS_CONNECTION_FAILED|ERR_MANDATORY_PROXY_CONFIGURATION_FAILED/i.test(text)) {
-    return new MuseProxyError('proxy_connect_failed', '代理连接失败，请检查本地代理进程与上游状态。', { proxyId });
-  }
-  return null;
 }
 
 function normalizeLoopbackHost(raw) {
@@ -231,6 +220,7 @@ export function resolveAccountRoute(binding, catalogue, settings, settingsError 
       errorMessage: `代理线路「${entry.name}」已停用`
     });
   }
+  const scheme = entry.scheme === 'socks5' ? 'socks5' : 'http';
   const serverHost = entry.host.includes(':') ? `[${entry.host}]` : entry.host;
   return Object.freeze({
     mode: 'proxy',
@@ -238,14 +228,18 @@ export function resolveAccountRoute(binding, catalogue, settings, settingsError 
     proxyId: entry.id,
     proxyName: entry.name,
     proxyVersion: entry.version,
+    scheme,
     host: entry.host,
     port: entry.port,
-    server: `http://${serverHost}:${entry.port}`,
+    server: `${scheme}://${serverHost}:${entry.port}`,
+    ...(entry.username ? { username: entry.username, password: entry.password || '' } : {}),
     valid: true,
     errorCode: null,
     errorMessage: null
   });
 }
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 function normalizeProxyEntry(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -253,14 +247,47 @@ function normalizeProxyEntry(raw) {
   if (!PROXY_ID_RE.test(id) || RESERVED_PROXY_IDS.has(id)) return null;
   const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 60) : '';
   if (!name) return null;
+  const rawScheme = raw.scheme === undefined || raw.scheme === null || raw.scheme === ''
+    ? 'http'
+    : String(raw.scheme).trim().toLowerCase();
+  if (rawScheme !== 'http' && rawScheme !== 'socks5') return null;
   const host = normalizeLoopbackHost(raw.host);
   if (!host) return null;
   const port = Number(raw.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  let username = null;
+  let password = null;
+  if (raw.username !== undefined && raw.username !== null && raw.username !== '') {
+    if (typeof raw.username !== 'string' || raw.username.length > 128 || CONTROL_CHAR_RE.test(raw.username)) {
+      return null;
+    }
+    username = raw.username;
+    if (raw.password !== undefined && raw.password !== null) {
+      if (typeof raw.password !== 'string' || raw.password.length > 256 || CONTROL_CHAR_RE.test(raw.password)) {
+        return null;
+      }
+      password = raw.password;
+    } else {
+      password = '';
+    }
+  } else if (raw.password !== undefined && raw.password !== null && raw.password !== '') {
+    if (typeof raw.password !== 'string' || raw.password.length > 256 || CONTROL_CHAR_RE.test(raw.password)) {
+      return null;
+    }
+  }
   const enabled = raw.enabled === true;
   const versionRaw = raw.version === undefined || raw.version === null ? '1' : String(raw.version).trim();
   const version = versionRaw && versionRaw.length <= 40 ? versionRaw : '1';
-  return Object.freeze({ id, name, enabled, host, port, version });
+  return Object.freeze({
+    id,
+    name,
+    enabled,
+    scheme: rawScheme,
+    host,
+    port,
+    version,
+    ...(username !== null ? { username, password } : {})
+  });
 }
 
 export function createMuseProxyStore(storageRoot, {
@@ -642,6 +669,9 @@ export function createHttpConnectFetch(route, { maxBodyBytes = DEFAULT_MAX_BODY_
     if (!route.valid) {
       throw new MuseProxyError(route.errorCode || 'proxy_missing', route.errorMessage, { proxyId: route.proxyId });
     }
+    if (route.scheme === 'socks5') {
+      throw new MuseProxyError('proxy_unsupported_scheme', 'Node 直连仅支持 HTTP 代理，SOCKS5 请通过协议服务使用。', { proxyId: route.proxyId });
+    }
     let url;
     try {
       url = new URL(urlInput);
@@ -710,12 +740,17 @@ export function createHttpConnectFetch(route, { maxBodyBytes = DEFAULT_MAX_BODY_
       };
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
+      const connectHeaders = { Host: hostAuthority };
+      if (route.username) {
+        const creds = Buffer.from(`${route.username}:${route.password || ''}`, 'utf8').toString('base64');
+        connectHeaders['Proxy-Authorization'] = `Basic ${creds}`;
+      }
       connectReq = http.request({
         host: route.host,
         port: route.port,
         method: 'CONNECT',
         path: hostAuthority,
-        headers: { Host: hostAuthority }
+        headers: connectHeaders
       });
 
       connectReq.on('response', proxyRes => {

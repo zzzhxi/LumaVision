@@ -24,17 +24,14 @@ const ADMIN_SKILLS_PATH = 'api/admin/muse-chat/skills';
 const POLL_MS = 600;
 
 const STAGE_LABELS = {
-  queued: '排队中…',
-  preparing: '准备浏览器与登录态…',
   connecting: '正在连接 Muse…',
-  sending: '正在向 Muse 发送内容…',
-  waiting: 'Muse 正在生成回复…',
+  uploading: '正在上传参考文件…',
+  working: 'Muse 正在处理任务…',
   streaming: 'Muse 正在回复…',
   downloading: '正在保存回复附件…',
   completed: '已完成',
   failed: '生成失败',
-  cancelled: '已停止',
-  timed_out: '等待回复超时'
+  cancelled: '已停止'
 };
 const RUN_LABELS = { running: '运行中', completed: '已完成', failed: '失败', cancelled: '已停止' };
 const RUN_DATE = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' });
@@ -431,6 +428,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     referenceDownloads.clear();
   }
   let pollTimer = null;
+  let backgroundTimer = null;
+  let backgroundBusy = false;
   let statusData = null;
   let threads = [];
   let activeThread = null;
@@ -509,7 +508,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     if (!notifyEnabled || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
     try {
       const last = thread?.messages?.at(-1);
-      const ok = last?.stage === 'completed';
+      const ok = (last?.stage || thread.lastStage) === 'completed';
       const n = new Notification(ok ? 'Muse 对话已完成' : 'Muse 对话状态更新', {
         body: thread?.title || (ok ? '生成结果已就绪' : '请返回查看'),
         tag: `luma-muse-${thread?.id || 'chat'}`
@@ -647,7 +646,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       status: thread.status,
       unavailableReason: thread.unavailableReason || '',
       accountLabel: thread.accountLabel || null,
-      bound: Boolean(thread.museThreadUrl),
+      bound: Boolean(thread.canSync ?? thread.museThreadUrl),
       mediaCount,
       messageCount: (thread.messages || []).length,
       version: thread.version || 1,
@@ -818,7 +817,52 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       <p class="mc-quota-sub">视频按每 10 秒折算 1 个额度</p>`;
   }
 
+  function scheduleBackgroundPoll() {
+    if (!mounted || backgroundTimer || backgroundBusy ||
+        !threads.some(t => t.status === 'running' && t.id !== activeThread?.id)) return;
+    const epoch = session().epoch;
+    backgroundTimer = setTimeout(async () => {
+      backgroundTimer = null;
+      if (!mounted || session().epoch !== epoch) return;
+      const pending = threads.filter(t => t.status === 'running' && t.id !== activeThread?.id);
+      if (!pending.length) return;
+      backgroundBusy = true;
+      try {
+        for (let i = 0; i < pending.length; i += 32) {
+          const query = new URLSearchParams();
+          for (const t of pending.slice(i, i + 32)) query.append('activity', t.id);
+          const data = await apiJson('api/muse-chat/threads?' + query);
+          if (!mounted || session().epoch !== epoch) return;
+          let changed = false;
+          for (const next of data.threads || []) {
+            const prev = threads.find(t => t.id === next.id);
+            if (!prev || prev.id === activeThread?.id || prev.version >= next.version) continue;
+            if (prev.status === 'running' && next.status !== 'running') {
+              notifyCompletionIfHidden(next);
+              if (!document.hidden) toast(next.title + (next.lastStage === 'completed' ? ' 已完成' : ' 的状态已更新'));
+            }
+            Object.assign(prev, next);
+            changed = true;
+          }
+          if (changed) {
+            threads.sort((a, b) => b.updatedAt - a.updatedAt);
+            if (!renamingThreadId) renderThreadList();
+            if (statusData && data.quota) statusData.quota = data.quota;
+            renderQuotaCard();
+            updateComposerControls();
+          }
+        }
+      } catch {
+        // A transient network failure leaves the same summaries scheduled for the next poll.
+      } finally {
+        backgroundBusy = false;
+        scheduleBackgroundPoll();
+      }
+    }, POLL_MS * 2);
+  }
+
   function renderThreadList() {
+    scheduleBackgroundPoll();
     if (!hostEl) return;
     const listEl = hostEl.querySelector('[data-mc-threads]');
     if (!listEl) return;
@@ -889,9 +933,10 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       stateChip = '<span class="mc-chip warn">原账号已不可用</span>';
     }
     const hasMsgs = Boolean(activeThread?.messages?.length);
-    const canSync = Boolean(activeThread?.museThreadUrl && activeThread?.status !== 'running');
+    const hasSyncTarget = Boolean(activeThread?.canSync ?? activeThread?.museThreadUrl);
+    const canSync = Boolean(hasSyncTarget && activeThread?.status !== 'running' && statusData?.protocolConfigured !== false);
     const userBtns = [
-      activeThread?.museThreadUrl ? `<button type="button" class="button soft mc-head-btn" data-mc-sync ${!canSync || syncing ? 'disabled' : ''} title="从 Muse 同步最新消息与生成的图片/视频" aria-label="同步 Muse 最新消息">${mcIcon('refresh')}<span>${syncing ? '同步中…' : '同步'}</span></button>` : '',
+      hasSyncTarget ? `<button type="button" class="button soft mc-head-btn" data-mc-sync ${!canSync || syncing ? 'disabled' : ''} title="从 Muse 同步最新消息与生成的图片/视频" aria-label="同步 Muse 最新消息">${mcIcon('refresh')}<span>${syncing ? '同步中…' : '同步'}</span></button>` : '',
       hasMsgs ? `<button type="button" class="button soft mc-head-btn" data-mc-handoff title="将最近上下文带到新对话">${mcIcon('arrowRight')}<span>续聊</span></button>` : '',
       hasMsgs ? `<button type="button" class="button soft mc-head-btn ${msgSearchOpen ? 'is-active' : ''}" data-mc-msg-search-toggle aria-pressed="${msgSearchOpen}">${mcIcon('search')}<span>查找</span></button>` : '',
       `<button type="button" class="button soft mc-head-btn ${notifyEnabled ? 'is-active' : ''}" data-mc-notify-toggle aria-pressed="${notifyEnabled}" title="后台完成时提醒">${mcIcon('bell')}<span>${notifyEnabled ? '通知已开' : '完成通知'}</span></button>`
@@ -933,6 +978,25 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       video.preload = 'metadata';
       video.src = url;
       card.append(video);
+    } else if (att.type === 'audio') {
+      const audio = document.createElement('audio');
+      audio.controls = true;
+      audio.preload = 'metadata';
+      audio.src = url;
+      audio.style.width = '100%';
+      audio.style.display = 'block';
+      card.append(audio);
+      const actions = document.createElement('div');
+      actions.className = 'mc-media-actions';
+      const dl = document.createElement('a');
+      dl.className = 'button soft';
+      dl.href = url;
+      dl.download = att.name || 'muse-audio';
+      dl.innerHTML = `${mcIcon('download')}<span></span>`;
+      dl.querySelector('span').textContent = isAssistant ? '下载' : (att.name || '下载音频');
+      if (att.name) dl.title = `${att.name} (${formatBytes(att.size)})`;
+      actions.append(dl);
+      card.append(actions);
     } else {
       const docLink = document.createElement('a');
       docLink.className = 'mc-doc-chip';
@@ -1996,7 +2060,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   }
 
   async function handleSync() {
-    if (syncing || sending || !activeThread?.museThreadUrl || activeThread.status === 'running') return;
+    const hasSyncTarget = Boolean(activeThread?.canSync ?? activeThread?.museThreadUrl);
+    if (statusData?.protocolConfigured === false || syncing || sending || !hasSyncTarget || activeThread.status === 'running') return;
     const threadId = activeThread.id;
     const startEpoch = session().epoch;
     syncing = true;
@@ -2021,6 +2086,10 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         toast(data.mediaCount > 0 ? `已同步新消息（含 ${data.mediaCount} 个附件）` : '已同步 Muse 最新消息');
       } else if (data.pendingApproval) {
         toast('Muse 正在等待工具权限确认，暂未同步未完成内容');
+      } else if (data.legacyUnmatched) {
+        toast('旧对话没有唯一可核对的历史记录，请在 Muse 官网确认。');
+      } else if (data.pendingVerification) {
+        toast('Muse 回复状态尚待核对，已保留进度，请稍后再试');
       } else if (data.generating) {
         toast('Muse 仍在生成中，请稍后再同步');
       } else {
@@ -2052,8 +2121,18 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     const isUnavailable = activeThread?.status === 'account_unavailable';
     const bothZero = isQuotaBothZero();
     const { user } = session();
-    const serviceBlocked = !statusData?.enabled && user?.role !== 'admin';
-    const noAccount = !activeThread?.bound && statusData && !statusData.hasAccounts;
+    const reason = statusData?.unavailableReason || null;
+    const isAdmin = user?.role === 'admin';
+    const protocolReason = reason === 'protocol_unconfigured' || reason === 'protocol_invalid_token' || reason === 'protocol_unauthorized' || reason === 'protocol_unreachable'
+      ? reason
+      : (statusData?.protocolConfigured === false ? 'protocol_unconfigured' : null);
+    const serviceBlocked = Boolean(protocolReason) || (!statusData?.enabled && !isAdmin);
+    const accountReason = !activeThread?.bound && statusData && (
+      ['no_accounts', 'all_cvm_blocked', 'all_proxy_unavailable', 'all_exhausted'].includes(reason)
+        ? reason
+        : (!statusData.hasAccounts ? (statusData.allAccountsQuotaExhausted ? 'all_exhausted' : 'no_accounts') : null)
+    );
+    const noAccount = Boolean(accountReason);
 
     if (bannerEl) {
       if (isUnavailable) {
@@ -2064,17 +2143,41 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           `<div style="display:flex;gap:8px;flex-shrink:0;">` +
           (hasContext ? `<button type="button" class="button dark" data-mc-handoff>带上下文续聊</button>` : '') +
           `<button type="button" class="button ${hasContext ? 'soft' : 'dark'}" data-mc-new-thread>新开空白对话</button></div>`;
+      } else if (protocolReason) {
+        bannerEl.hidden = false;
+        bannerEl.className = 'mc-banner warn';
+        if (protocolReason === 'protocol_unconfigured') {
+          bannerEl.textContent = isAdmin ? '尚未配置 Muse 协议服务令牌。' : 'Muse 对话暂不可用（协议服务令牌未配置），请联系管理员。';
+        } else if (protocolReason === 'protocol_invalid_token') {
+          bannerEl.textContent = isAdmin ? 'Muse 协议服务令牌格式无效，请检查服务环境配置。' : 'Muse 对话暂不可用（协议服务令牌配置异常），请联系管理员。';
+        } else if (protocolReason === 'protocol_unauthorized') {
+          bannerEl.textContent = isAdmin ? '本地协议服务令牌校验失败，请确认主站与协议服务使用同一令牌。' : 'Muse 对话暂不可用，请联系管理员检查协议服务令牌。';
+        } else {
+          bannerEl.textContent = isAdmin ? '无法连接本地协议服务，请检查协议服务进程与监听地址。' : '无法连接本地协议服务，请稍后重试或联系管理员。';
+        }
       } else if (serviceBlocked) {
         bannerEl.hidden = false;
         bannerEl.className = 'mc-banner warn';
-        bannerEl.innerHTML = '<span>管理员尚未开启 Muse 对话服务。</span>';
+        bannerEl.textContent = '管理员尚未开启 Muse 对话服务。';
       } else if (noAccount) {
         bannerEl.hidden = false;
         bannerEl.className = 'mc-banner warn';
-        if (statusData?.allAccountsQuotaExhausted) {
-          bannerEl.innerHTML = `<span>账号池中可用 Muse 账号的官网额度均已耗尽，请${user?.role === 'admin' ? '点击右上方「账号池」补充账号或重新检测额度' : '稍后重试或联系管理员处理'}。</span>`;
+        if (accountReason === 'all_cvm_blocked') {
+          bannerEl.textContent = isAdmin
+            ? '当前账号均要求 CVM 验证，纯协议模式暂不支持，请在「账号池」导入兼容账号。'
+            : '当前账号均要求 CVM 验证，纯协议模式暂不支持，请联系管理员处理。';
+        } else if (accountReason === 'all_proxy_unavailable') {
+          bannerEl.textContent = isAdmin
+            ? '当前账号代理线路均不可用，请在「账号池」检查代理线路配置。'
+            : '当前账号代理线路均不可用，请稍后重试或联系管理员处理。';
+        } else if (accountReason === 'all_exhausted') {
+          bannerEl.textContent = isAdmin
+            ? '当前账号官网额度均已用尽，请点击右上方「账号池」补充账号或重新检测额度。'
+            : '当前账号官网额度均已用尽，请稍后重试或联系管理员处理。';
         } else {
-          bannerEl.innerHTML = `<span>账号池暂无可用 Muse 账号，请${user?.role === 'admin' ? '点击右上方「账号池」导入 Cookie' : '联系管理员添加账号'}。</span>`;
+          bannerEl.textContent = isAdmin
+            ? '暂无可用账号，请点击右上方「账号池」导入 Cookie。'
+            : '暂无可用账号，请联系管理员导入 Cookie。';
         }
       } else {
         const qWarn = quotaWarningText();
@@ -2216,7 +2319,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   }
 
   async function handleSend() {
-    if (sending || syncing || !hostEl) return;
+    if (statusData?.protocolConfigured === false || sending || syncing || !hostEl) return;
     const textarea = hostEl.querySelector('[data-mc-input]');
     const rawText = textarea ? textarea.value : draftText;
     const usedSkillIds = [...attachedSkillIds];
@@ -2306,9 +2409,10 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   }
 
   async function refreshStatusOnly() {
+    const epoch = session().epoch;
     try {
       const s = await apiJson('api/muse-chat/status');
-      if (!mounted) return;
+      if (!mounted || session().epoch !== epoch) return;
       statusData = s;
       renderQuotaCard();
       updateComposerControls();
@@ -2321,7 +2425,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     if (!activeThread || activeThread.status !== 'running') return;
     try {
       await apiJson(`api/muse-chat/threads/${activeThread.id}/cancel`, { method: 'POST', body: {} });
-      toast('正在停止本轮生成…');
+      toast('正在停止等待，上游结果仍可稍后同步。');
     } catch (err) {
       toast(err.message || '停止失败。');
     }
@@ -2368,7 +2472,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
               </div>
               <div class="mc-composer-right">
                 <button type="button" class="button dark mc-send-btn" data-mc-send>${mcIcon('send')}<span>发送</span></button>
-                <button type="button" class="button soft mc-cancel-btn" data-mc-cancel hidden>${mcIcon('stop')}<span>停止生成</span></button>
+                <button type="button" class="button soft mc-cancel-btn" data-mc-cancel hidden>${mcIcon('stop')}<span>停止等待</span></button>
               </div>
             </div>
           </div>
@@ -2792,6 +2896,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
 
   function unmount() {
     mounted = false;
+    clearTimeout(backgroundTimer);
+    backgroundTimer = null;
     cancelReferenceDownloads();
     mountSeq++;
     clearPoll();
@@ -2964,6 +3070,15 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       <h2 id="generation-settings-title">Muse 对话服务与额度</h2>
       <p class="generation-help" data-mc-admin-summary>正在读取配置…</p>
 
+      <section class="mc-admin-section" data-mc-protocol-section>
+        <h3>协议服务状态</h3>
+        <p class="generation-help" data-mc-protocol-status>正在检查协议服务…</p>
+        <div class="access-actions">
+          <button type="button" class="button soft" data-mc-sweep-wal disabled>恢复孤儿 WAL</button>
+        </div>
+        <p class="auth-feedback" role="status" data-mc-sweep-status></p>
+      </section>
+
       <form class="mc-admin-section" data-mc-cfg-form>
         <h3>服务开关与超时</h3>
         <label class="mc-switch"><input type="checkbox" name="enabled" disabled><span>向所有已登录用户启用「Muse 对话」入口</span></label>
@@ -3027,9 +3142,60 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       q('[data-mc-admin-summary]').textContent =
         `共享并发上限：总计 ${cfgRes.scheduler?.total ?? 1} / 单用户 ${cfgRes.scheduler?.perUser ?? 1}（在「通用生成服务 → 额度与并发管理」调节）· 账号池健康 ${cfgRes.stats?.healthy ?? 0} / 启用 ${cfgRes.stats?.enabled ?? 0}`;
 
+      const renderProtocolBox = (proto, diag) => {
+        const el = q('[data-mc-protocol-status]');
+        if (!el) return;
+        const p = proto || {};
+        const d = diag || {};
+        const parts = [];
+        if (p.mode === 'unconfigured') {
+          parts.push('状态：未配置协议服务令牌');
+        } else {
+          parts.push(`状态：${p.ok ? '在线' : '不可用'}`);
+          if (p.mode) parts.push(`模式：${p.mode}`);
+          if (p.version) parts.push(`版本：${p.version}`);
+          if (p.authChecked === false) parts.push('令牌校验：未通过或未校验');
+          else if (p.authChecked === true) parts.push('令牌校验：通过');
+          parts.push(`会话槽位：${p.used ?? '—'}/${p.max ?? '—'}`);
+          parts.push(`辅助槽位：${p.opsUsed ?? '—'}/${p.opsMax ?? '—'}`);
+        }
+        const orphanCount = d.orphanCount ?? p.orphanCount ?? 0;
+        const recoveryFailures = d.recoveryFailures ?? p.recoveryFailures ?? 0;
+        parts.push(`孤儿 WAL：${orphanCount}`);
+        if (recoveryFailures) parts.push(`恢复失败：${recoveryFailures}`);
+        if (p.error) parts.push(`错误：${p.error}`);
+        el.textContent = parts.join(' · ');
+      };
+      renderProtocolBox(cfgRes.protocol, cfgRes.diagnostics || cfgRes.protocol);
+
+      const sweepBtn = q('[data-mc-sweep-wal]');
+      const sweepStatus = q('[data-mc-sweep-status]');
+      sweepBtn.disabled = cfgRes.protocol?.mode === 'unconfigured';
+      sweepBtn.addEventListener('click', async () => {
+        sweepBtn.disabled = true;
+        sweepStatus.textContent = '正在扫描并恢复孤儿 WAL…';
+        try {
+          const res = await apiJson('api/admin/muse-chat/protocol/sweep-wal', { method: 'POST', body: {} });
+          if (!alive()) return;
+          renderProtocolBox(res.protocol || cfgRes.protocol, res.diagnostics || res.protocol);
+          const rec = res.recovered;
+          const recText = Array.isArray(rec)
+            ? `${rec.length}`
+            : (typeof rec === 'number'
+              ? `${rec}`
+              : (rec && typeof rec === 'object' ? `${rec.recovered ?? rec.count ?? 0}` : '0'));
+          const orphans = res.diagnostics?.orphanCount ?? res.protocol?.orphanCount ?? 0;
+          sweepStatus.textContent = `已完成 WAL 恢复：已恢复 ${recText} 项，剩余孤儿 WAL ${orphans} 项。`;
+        } catch (err) {
+          if (alive()) sweepStatus.textContent = err.message || '恢复孤儿 WAL 失败。';
+        } finally {
+          if (alive()) sweepBtn.disabled = false;
+        }
+      });
+
       const cfgForm = q('[data-mc-cfg-form]');
       cfgForm.elements.enabled.checked = Boolean(cfgRes.config?.enabled);
-      cfgForm.elements.memoryIsolationGuard.checked = cfgRes.config?.memoryIsolationGuard !== false;
+      cfgForm.elements.memoryIsolationGuard.checked = Boolean(cfgRes.config?.memoryIsolationGuard);
       cfgForm.elements.autoApproveSafeTools.checked = Boolean(cfgRes.config?.autoApproveSafeTools);
       cfgForm.elements.turnTimeoutSec.value = cfgRes.config?.turnTimeoutSec ?? 480;
       cfgForm.elements.enabled.disabled =
@@ -3374,12 +3540,12 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         <div class="mc-proxy-default-row">
           <label class="field">
             <span>默认出口</span>
-            <select data-mc-default-proxy></select>
+            <select data-mc-default-proxy disabled></select>
           </label>
           <div class="mc-proxy-default-actions">
-            <button type="button" class="button dark" data-mc-save-default-proxy>保存默认线路</button>
+            <button type="button" class="button dark" data-mc-save-default-proxy disabled>保存默认线路</button>
             <button type="button" class="button danger" data-mc-reset-default-proxy hidden>重置默认线路配置</button>
-            <button type="button" class="button soft" data-mc-probe-default-proxy>测试默认出口</button>
+            <button type="button" class="button soft" data-mc-probe-default-proxy disabled>测试默认出口</button>
             <button type="button" class="button soft" data-mc-reload-default-proxy hidden>加载最新配置</button>
           </div>
         </div>
@@ -3424,11 +3590,15 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     const q = sel => dialog.querySelector(sel);
     const feedbackEl = q('[data-mc-pool-feedback]');
     let poolAccounts = [];
+    let protocolHealth = null;
     let lastMaintenance = null;
     let proxyCatalogue = [];
     let proxySettings = { defaultMode: 'direct', defaultProxyId: null, revision: 0 };
     let probeConfigured = false;
     let defaultProxyBusy = false;
+    let defaultProxyReady = false;
+    let defaultProxyEdited = false;
+    q('[data-mc-default-proxy]').addEventListener('change', () => { defaultProxyEdited = true; });
 
     const VIDEO_STATE_LABELS = {
       unverified: '未验证',
@@ -3469,7 +3639,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       };
       const matchBadge = result.ok
         ? '<span class="status-chip published">双端出口一致</span>'
-        : result.node?.ok && result.browser?.ok && !result.consistent
+        : result.node?.ok && result.protocol?.ok && !result.consistent
           ? '<span class="status-chip rejected">双端出口不一致</span>'
           : '<span class="status-chip rejected">探测失败</span>';
       return `<div class="mc-proxy-probe-head">
@@ -3478,7 +3648,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       </div>
       <div class="mc-proxy-probe-lines">
         ${sideLine('Node', result.node)}
-        ${sideLine('浏览器', result.browser)}
+        ${sideLine('协议服务', result.protocol)}
       </div>`;
     }
 
@@ -3539,13 +3709,26 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         el.innerHTML = '';
         return;
       }
+      const p = protocolHealth;
+      if (p?.mode === 'unconfigured') {
+        el.textContent = '尚未配置 Muse 协议服务令牌，自动保活和额度刷新已暂停。';
+        return;
+      }
+      const health = p
+        ? '<span>协议服务 ' + (p.ok ? '在线 ' + esc(p.mode || '') + ' ' + esc(p.version || '') : '不可用') +
+          ' · 并发 ' + esc(p.used ?? '—') + '/' + esc(p.max ?? '—') + '</span>' +
+          '<span>本次启动以来 · 限流 ' + esc(p.rateLimited ?? 0) + ' · WAF ' + esc(p.waf ?? 0) +
+          ' · CVM ' + esc(p.cvm ?? 0) + ' · 待核对事件 ' + esc(p.pending ?? 0) +
+          ' · 待恢复目录 ' + esc(p.orphanCount ?? 0) + ' · 恢复失败 ' + esc(p.recoveryFailures ?? 0) + '</span>' +
+          (p.lastError ? '<span>最近连接错误 ' + esc(p.lastError) + ' · ' + esc(formatTime(p.lastErrorAt)) + '</span>' : '')
+        : '';
       const kaEvery = formatIntervalLabel(m.keepaliveIntervalSec, '30 分钟');
       const kaLast = m.lastAutoKeepaliveAt ? ` · 上次 ${esc(formatTime(m.lastAutoKeepaliveAt * 1000))}` : '';
       const qUsed = formatIntervalLabel(m.quotaUsedRecheckSec, '30 分钟');
       const qExhausted = formatIntervalLabel(m.quotaExhaustedRecheckSec, '2 小时');
       const qStale = formatIntervalLabel(m.quotaStaleRecheckSec, '6 小时');
       const qLast = m.lastAutoQuotaCheckAt ? ` · 上次 ${esc(formatTime(m.lastAutoQuotaCheckAt * 1000))}` : '';
-      el.innerHTML =
+      el.innerHTML = health +
         `<span>自动保活：每 ${esc(kaEvery)}（空闲账号${kaLast}）</span>` +
         `<span>自动刷新额度：按需空闲刷新（使用后 ${esc(qUsed)} / 耗尽后 ${esc(qExhausted)} / 空闲 ${esc(qStale)}${qLast}）</span>`;
     }
@@ -3588,15 +3771,23 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       if (maintenance) lastMaintenance = maintenance;
       if (proxyState) {
         if (Array.isArray(proxyState.proxies)) proxyCatalogue = proxyState.proxies;
-        if (proxyState.settings) proxySettings = proxyState.settings;
         if (typeof proxyState.probeConfigured === 'boolean') probeConfigured = proxyState.probeConfigured;
-        renderDefaultProxyControl();
+        // Account refreshes must not silently rebase unsaved proxy choices onto a newer revision.
+        if (proxyState.settings && (!defaultProxyEdited || proxyState.reload) &&
+            (proxyState.reload || proxyState.settings.revision >= proxySettings.revision)) {
+          proxySettings = proxyState.settings;
+          defaultProxyEdited = false;
+          defaultProxyReady = true;
+          renderDefaultProxyControl();
+          setDefaultProxyBusy(defaultProxyBusy);
+        }
       }
       renderMaintenance(lastMaintenance);
       const s = stats || {};
       q('[data-mc-pool-stats]').innerHTML =
         `<span>总数 <strong>${s.total ?? 0}</strong></span>` +
         `<span>启用 <strong>${s.enabled ?? 0}</strong></span>` +
+        '<span>协议可用 <strong>' + esc(s.usable ?? 0) + '</strong></span><span>CVM 不兼容 <strong>' + esc(s.protocolBlocked ?? 0) + '</strong></span>' +
         `<span>健康 <strong>${s.healthy ?? 0}</strong></span>` +
         `${s.proxyUnavailable ? `<span class="is-warn">线路不可用 <strong>${s.proxyUnavailable}</strong></span>` : ''}` +
         `<span>额度耗尽 <strong>${s.quotaExhausted ?? 0}</strong></span>` +
@@ -3614,13 +3805,15 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           ? '<span class="status-chip">已停用</span>'
           : acc.busy
             ? '<span class="status-chip pending">占用中</span>'
-            : acc.ok === false
-              ? '<span class="status-chip rejected">异常</span>'
-              : acc.quotaExhausted
-                ? '<span class="status-chip pending">额度耗尽</span>'
-                : acc.ok === true
-                  ? '<span class="status-chip published">健康</span>'
-                  : '<span class="status-chip role">待检测</span>';
+            : acc.protocolCvmBlocked
+              ? '<span class="status-chip rejected">不兼容</span>'
+              : acc.ok === false
+                ? '<span class="status-chip rejected">异常</span>'
+                : acc.quotaExhausted
+                  ? '<span class="status-chip pending">额度耗尽</span>'
+                  : acc.ok === true
+                    ? '<span class="status-chip published">健康</span>'
+                    : '<span class="status-chip role">待检测</span>';
         const expText = `${formatEpochSec(acc.expiresAt)}${acc.expiresEstimated ? '（估算）' : ''}`;
         const showNote = acc.note && !(acc.quota && typeof acc.quota.weeklyUsedPct === 'number' && /^周额度已用\s+\d+(?:\.\d+)?%/.test(acc.note));
         const detectedHint = acc.detectedName && acc.detectedName !== acc.label
@@ -3645,9 +3838,12 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           : (videoState === 'region_blocked' || videoState === 'delivery_error')
             ? 'is-warn'
             : '';
+        const cvmBadge = acc.protocolCvmBlocked
+          ? ` <span class="status-chip rejected" title="${esc(acc.protocolCvmNote || '该账号要求 CVM 验证，纯协议模式不可用')}">CVM 不兼容</span>`
+          : '';
         return `<div class="mc-account-card" data-acc-id="${esc(acc.id)}">
           <div class="mc-account-head">
-            <div><strong>${esc(acc.label)}</strong>${detectedHint} <code>${esc(acc.id)}</code></div>
+            <div><strong>${esc(acc.label)}</strong>${detectedHint} <code>${esc(acc.id)}</code>${cvmBadge}</div>
             ${chip}
           </div>
           <div class="mc-account-meta">
@@ -3668,9 +3864,10 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           ${renderAccountQuota(acc)}
           ${showNote ? `<p class="mc-account-note">${esc(acc.note)}</p>` : ''}
           <div class="mc-account-actions">
-            <button type="button" class="button soft" data-acc-action="test" data-id="${esc(acc.id)}">浏览器测试</button>
+            <button type="button" class="button soft" data-acc-action="test" data-id="${esc(acc.id)}">协议测试</button>
             <button type="button" class="button soft" data-acc-action="quota" data-id="${esc(acc.id)}">检测额度</button>
             <button type="button" class="button soft" data-acc-action="keepalive" data-id="${esc(acc.id)}">保活</button>
+            <button type="button" class="button soft" data-acc-action="wake" data-id="${esc(acc.id)}">唤醒工作区</button>
             <button type="button" class="button soft" data-acc-action="toggle" data-id="${esc(acc.id)}">${acc.enabled ? '停用' : '启用'}</button>
             <button type="button" class="button soft" data-acc-action="rename" data-id="${esc(acc.id)}">重命名</button>
             <button type="button" class="button soft" data-acc-action="cookie" data-id="${esc(acc.id)}">更新 Cookie</button>
@@ -3681,11 +3878,12 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       }).join('');
     }
 
-    async function loadAccounts() {
+    async function loadAccounts({ reload = false } = {}) {
       const res = await apiJson('api/admin/muse-chat/accounts');
       if (!alive()) return;
+      protocolHealth = res.protocol;
       renderPool(res.accounts, res.stats, res.maintenance, {
-        proxies: res.proxies,
+        reload, proxies: res.proxies,
         settings: res.proxySettings,
         probeConfigured: res.probeConfigured
       });
@@ -3698,8 +3896,9 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       const saveBtn = q('[data-mc-save-default-proxy]');
       const resetBtn = q('[data-mc-reset-default-proxy]');
       const probeBtn = q('[data-mc-probe-default-proxy]');
-      if (sel) sel.disabled = busy;
-      if (saveBtn) saveBtn.disabled = busy;
+      if (sel) sel.disabled = busy || !defaultProxyReady;
+      if (saveBtn) saveBtn.disabled = busy || !defaultProxyReady;
+      q('[data-mc-reload-default-proxy]').disabled = busy;
       if (resetBtn) resetBtn.disabled = busy;
       if (probeBtn) probeBtn.disabled = busy || !probeConfigured;
     };
@@ -3707,7 +3906,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     const submitDefaultProxy = async ({ reset = false } = {}) => {
       const sel = q('[data-mc-default-proxy]');
       const reloadBtn = q('[data-mc-reload-default-proxy]');
-      if (!sel || defaultProxyBusy) return;
+      if (!sel || !defaultProxyReady || defaultProxyBusy) return;
+      defaultProxyEdited = true;
       const chosenId = sel.value;
       const expectedRevision = proxySettings.revision ?? 0;
       if (reset) {
@@ -3728,6 +3928,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         const res = await apiJson('api/admin/muse-chat/proxy-settings', { method: 'PUT', body });
         if (!alive()) return;
         proxySettings = res.settings;
+        defaultProxyEdited = false;
         if (reloadBtn) reloadBtn.hidden = true;
         renderDefaultProxyControl();
         feedbackEl.textContent = reset
@@ -3757,12 +3958,17 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
 
     q('[data-mc-reload-default-proxy]')?.addEventListener('click', async () => {
       const reloadBtn = q('[data-mc-reload-default-proxy]');
+      if (defaultProxyBusy) return;
+      setDefaultProxyBusy(true);
       try {
-        await loadAccounts();
+        await loadAccounts({ reload: true });
+        if (!alive()) return;
         if (reloadBtn) reloadBtn.hidden = true;
         feedbackEl.textContent = '已加载最新默认线路配置。';
       } catch (err) {
         if (alive()) feedbackEl.textContent = err.message || '刷新失败。';
+      } finally {
+        if (alive()) setDefaultProxyBusy(false);
       }
     });
 
@@ -3905,7 +4111,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
 
       if (action === 'test') {
         btn.disabled = true;
-        feedbackEl.textContent = `正在启动浏览器测试 ${acc.label}…`;
+        feedbackEl.textContent = `正在进行协议连接测试 ${acc.label}…`;
         try {
           const res = await apiJson(`api/admin/muse-chat/accounts/${aid}/test`, { method: 'POST', body: {} });
           if (!alive()) return;
@@ -3935,13 +4141,17 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         return;
       }
 
-      if (action === 'keepalive') {
+      if (action === 'keepalive' || action === 'wake') {
         btn.disabled = true;
-        feedbackEl.textContent = `正在保活 ${acc.label}…`;
+        feedbackEl.textContent = `正在${action === 'wake' ? '唤醒' : '保活'} ${acc.label}…`;
         try {
-          const res = await apiJson(`api/admin/muse-chat/accounts/${aid}/keepalive`, { method: 'POST', body: {} });
+          const res = await apiJson('api/admin/muse-chat/accounts/' + aid + '/keepalive', { method: 'POST', body: action === 'wake' ? { wakeVm: true } : {} });
           if (!alive()) return;
-          feedbackEl.textContent = `${acc.label} 保活成功（状态：${res.vmState || 'OK'}）。`;
+          if (res?.ok === false) {
+            feedbackEl.textContent = `${acc.label}：${res.note || '保活未完成（工作区未分配）'}`;
+          } else {
+            feedbackEl.textContent = `${acc.label} 保活成功（状态：${res.vmState || 'OK'}）。`;
+          }
           await loadAccounts();
         } catch (err) {
           if (alive()) feedbackEl.textContent = err.message || '保活失败。';

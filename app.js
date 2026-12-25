@@ -1254,7 +1254,7 @@ function renderAdminPage(){
       <div><h3 class="block-title">Muse 对话服务与额度</h3><p class="profile-hint">独立控制「Muse 对话」功能开关、单轮超时与用户每日生图/视频默认及单独额度。</p></div>
       <button type="button" class="button dark" data-action="admin-muse-chat-settings" aria-haspopup="dialog">${icon('message-square')}打开服务与额度</button>
     </section><section class="card-block admin-generation-card">
-      <div><h3 class="block-title">Muse 账号池</h3><p class="profile-hint">导入 Cookie 或 accounts.json、按需保活、测试浏览器通道并轮询管理。</p></div>
+      <div><h3 class="block-title">Muse 账号池</h3><p class="profile-hint">导入 Cookie 或 accounts.json、按需保活、测试协议通道并轮询管理。</p></div>
       <button type="button" class="button dark" data-action="admin-muse-chat-accounts" aria-haspopup="dialog">${icon('users')}管理 Muse 账号池</button>
     </section><section class="card-block admin-generation-card">
       <div><h3 class="block-title">Muse 运行记录</h3><p class="profile-hint">查看每轮对话的状态、耗时、出件数量与失败原因。</p></div>

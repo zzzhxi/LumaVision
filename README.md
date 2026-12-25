@@ -16,7 +16,7 @@ npm start
 
 打开 http://localhost:5173 。网站不需要安装依赖或构建，只监听本机 127.0.0.1。`node server.mjs` 与 `npm start` / `npm run dev` 均直接启动站点服务。
 
-普通网站和通用生成服务由 Node.js 启动。启用「Muse 对话」需要在运行网站的机器上安装 Chrome、Chromium 或 Edge，可用 `LUMA_MUSE_CHROMIUM` 指定浏览器路径。管理员登录后在「管理后台 → Muse 生成服务」导入已获授权的 Muse 登录态，再开启 Muse 对话。
+普通网站和通用生成服务由 Node.js 启动。「Muse 对话」只通过回环接口连接独立的 Rust 协议服务。请按[部署说明](deploy/README.md)配置配套服务及共享令牌。未配置令牌时画廊和通用生成仍可使用。管理员登录后在「管理后台 → Muse 生成服务」确认协议健康状态，导入已获授权的 Muse 登录态，再开启 Muse 对话。
 
 部署到 Linux 时，参考 [单机部署说明](deploy/README.md)。配置 `LUMA_PUBLIC_ORIGIN` 后，服务只接受指定的 HTTPS 来源与 Host、使用 Secure 会话 Cookie、关闭演示验证码，并只按 `ADMIN_EMAILS` 授予管理员权限；此时必须同时配置绝对路径 `LUMA_STORAGE_ROOT`，邮件凭据由服务环境变量提供，未配置时发码接口返回 503。本地模式仍沿用 `mail.local.json` 和原有回环限制。模板适用于域名根路径的独立 HTTPS 站点；部署在共享域名的子路径时，还需由 Nginx 统一改写首页资源、API 与媒体地址，不能直接套用独立站点配置。
 
@@ -56,7 +56,9 @@ npm start
 
 ### 补收延迟回复
 
-如果 Muse 先回复「正在生成」，稍后才返回图片、视频或文字，可以在原对话顶部点「同步」。同步会读取已绑定的上游对话，无需重新发送提示词。继续发送下一条消息前，系统也会尝试补收上一轮的结果。补收内容按对话顺序显示，标注「已从 Muse 同步」，新交付的媒体计入 Muse 额度。
+如果 Muse 先回复「正在生成」，稍后才返回图片、视频或文字，可以在原对话顶部点「同步」。同步会读取已绑定的上游对话，无需重新发送提示词。继续发送下一条消息前，系统也会尝试补收上一轮的结果。系统把补收内容合并回原轮次，按原受理日和当时的可交付额度结算。重复同步、参考素材和原样返回的技能包不会产生额外交付。
+
+「停止等待」会中断本站接收，本轮可能仍在上游执行。可以稍后点「同步」核对，避免重复提交。切换对话后，侧栏仍会更新其他运行中对话的状态。旧浏览器会话没有请求编号时，手动同步只能匹配完整历史中唯一对应的原文。重复提示词、附加指令或截断的历史可能无法匹配。
 
 遇到「仍在生成」或等待工具授权的提示，请等生成或授权流程结束后再同步。若历史消息尚未加载完整，系统会保留原进度，待上游历史恢复后可重试。
 
@@ -86,7 +88,7 @@ npm start
 
 ### 管理员设置
 
-在「管理后台 → Muse 生成服务」管理账号池和用户额度。站内每日额度与 Muse 官网账号用量分开计算。可按邮箱、昵称或用户 ID 查询站内额度，遇到重名时先选中目标用户再保存或重置。
+在「管理后台 → Muse 生成服务」管理账号池和用户额度。协议模式的账号池显示服务状态、恢复记录和不支持的 CVM 账号。自动保活和普通手动保活只刷新登录状态，需要启动云端工作区时可对单个账号点「唤醒工作区」。站内每日额度与 Muse 官网账号用量分开计算。可按邮箱、昵称或用户 ID 查询站内额度，遇到重名时先选中目标用户再保存或重置。
 
 | 设置 | 默认值 | 作用与限制 |
 | --- | --- | --- |
@@ -111,7 +113,7 @@ npm start
 }
 ```
 
-如需比较 Node 和浏览器的出口，可在文件顶层配置可信的 HTTPS `probeUrl`。探测不携带账号 Cookie。代理缺失或停用会阻止使用该线路的请求。请将线路目录文件、`muse/proxy-settings.json`、`muse/proxy-settings.configured` 和账号池一并备份。
+如需比较 Node 和当前 Muse 驱动的出口，可在文件顶层配置可信的 HTTPS `probeUrl`。探测不携带账号 Cookie。代理缺失或停用会阻止使用该线路的请求。请将线路目录文件、`muse/proxy-settings.json`、`muse/proxy-settings.configured` 和账号池一并备份。
 
 默认配置损坏或已配置的文件丢失时，跟随默认的账号会暂停请求。优先恢复配套备份。确需重设时，选好线路，点「重置默认线路配置」并确认。若另一位管理员已更新配置，先记下当前选择，再点「加载最新配置」核对。重新导入账号更改了登录态或标签时，也要重新读取账号后再编辑。
 
@@ -122,7 +124,7 @@ npm start
 - `auth-ui.js` / `auth.css`：独立的注册、邮箱密码登录、重置密码与欢迎弹窗模块。
 - `app.js`：浏览、筛选、弹窗、个人资料、用户主页、创作者申请与发布，以及五个页签的管理后台。
 - `studio.js`：创作台分类与本人生成作品的投稿筛选。
-- `muse-cdp.mjs`、`muse-accounts.mjs`、`muse-quota.mjs`、`muse-engine.mjs`、`muse-chat.mjs`、`muse-chat-routes.mjs`、`muse-chat-ui.js`、`muse-chat.css` 负责内置对话、浏览器驱动、账号池和每日额度。`muse-proxy.mjs` 负责账号线路与出口探测，`muse-operations.mjs` 记录运行和媒体交付。
+- `muse-protocol-driver.mjs` 连接 [Rust 协议服务](services/muse-protocol/README.md)，`muse-media-utils.mjs` 提供媒体校验和错误分类。`muse-chat.mjs`、`muse-chat-routes.mjs`、`muse-chat-ui.js`、`muse-chat.css` 负责内置对话。`muse-accounts.mjs`、`muse-quota.mjs`、`muse-proxy.mjs`、`muse-operations.mjs` 分别管理账号、每日额度、线路及交付记录。
 - `extension/`：本地浏览器扩展源码，支持复制当前 muse.ai 登录态的 Cookie 字符串或完整 JSON，供「Muse 账号池」导入。
 - `media.js`、`uploads.css`：多附件上传、预览及相册样式。
 - `data.js`：原创示例提示词。
@@ -191,7 +193,7 @@ node server.mjs
   - 在「额度与并发管理」中为每个模型分类设置[每日额度](#每日额度)。不同来源的同类模型共享额度。调整分类不改变并发上限，也不影响 Muse 对话的独立额度。
 - **Muse 生成服务**：管理 Muse 对话服务、额度、账号池、运行记录与媒体库。
   - 独立控制「Muse 对话」功能开关、单轮超时（60–900 秒）与用户每日生图/视频默认及单独额度。纯文字对话不扣额度；图片按实际交付张数结算，视频按成片时长每 10 秒折算 1 个额度（含 0.5 秒容器容差，允许当轮在途超额交付并将剩余额度归零，后续剩余为 0 时隐藏视频）；「存入生成记录」支持保存最长 3600 秒的拼接成片。当前账号能看到「Muse 对话」菜单时，创作台和探索灵感会显示 `Muse Image` 与 `Muse Video` 筛选项。
-  - 「Muse 账号池」支持单条 Cookie、批量文本和 `accounts.json` 备份导入（可配合 `extension/` 导出 muse.ai 登录 Cookie），支持按需保活、浏览器通道测试、官网额度检测与轮询调度。
+  - 「Muse 账号池」支持单条 Cookie、批量文本和 `accounts.json` 备份导入（可配合 `extension/` 导出 muse.ai 登录 Cookie），支持按需保活、协议连接测试、官网额度检测与轮询调度。
   - 「Muse 运行记录」显示对话轮次和官网会话删除结果。删除时先移除站内对话，再用绑定的 Muse 账号尝试删除对应的官网旁支会话，官网删除失败仅记录在此处。
   - 「Muse 媒体库」供管理员查看和下载 `muse-chat/media/` 里的生成图片与视频。删除对话时会保留生成文件和上传的参考素材。管理员可在媒体库删除已无对话引用的生成文件。备份时将该媒体目录与 `muse-chat/operations/` 的记录一并保留。「Muse 运行记录」与「Muse 媒体库」支持按状态/类型筛选与每页条数切换（界面默认每页 6 条，可选 6 / 12 / 24 / 48 条；接口 `pageSize` 支持 1–100，未传默认 24）。
 
@@ -224,7 +226,7 @@ node server.mjs
 
 旧视频模型若只支持部分秒数，修改来源名称等设置时会保留原列表。调整最短或最长时长后，系统按新的连续整数范围保存。
 
-视频来源默认停用。LumaVision 统一调度生图、视频与 Muse 对话的并发槽位，生产小内存服务器默认总并发 1、每用户 1 个活动任务；管理员完成双任务资源实测后，可在「通用生成服务 → 额度与并发管理」调到总并发 2。停用来源后，已受理任务按提交时的连接快照继续处理，已有视频仍可访问；修改来源地址或 Key 不会把在途任务转到另一来源。任务保存在存储根目录的 `video-jobs/`，来源目录保存在 `generation-sources.json`，成片沿用私有的 `generated-media/`，备份时一起保留。
+视频来源默认停用。LumaVision 统一调度生图、视频与 Muse 对话的并发槽位，默认总并发 1、每用户 1 个活动任务；管理员可在「通用生成服务 → 额度与并发管理」按服务器资源与空闲账号数将总并发和每用户并发分别调至 1–8。停用来源后，已受理任务按提交时的连接快照继续处理，已有视频仍可访问；修改来源地址或 Key 不会把在途任务转到另一来源。任务保存在存储根目录的 `video-jobs/`，来源目录保存在 `generation-sources.json`，成片沿用私有的 `generated-media/`，备份时一起保留。
 
 失败和提交结果待确认的视频任务可由任务作者从「生成记录」删除。删除会隐藏本地任务记录，并保留请求编号以拦截重复提交。提交结果待确认的任务即使从列表删除，也会继续预占额度，直到管理员核对并处理。
 
@@ -325,7 +327,7 @@ node server.mjs
 
 `npm run check` 检查模块语法，`npm test` 运行 Node 回归测试。Windows 下若并发文件写入导致测试不稳定，可用 `node --test --test-concurrency=1` 串行运行。管理后台和注册白名单的专项回归可用 `node --test --test-concurrency=1 tests/admin-users.test.mjs tests/account.test.mjs`。`tests/proxy-request.mjs` 模拟 Nginx 到 Node 的 HTTP 请求，以保留真实 Host 头；账号与邮件测试据此覆盖公网来源、Secure Cookie、名单管理员和演示验证码关闭行为，创作台测试覆盖卡片投稿来源。
 
-单独验证 Muse 可运行 `node --test --test-concurrency=1 tests/muse-accounts.test.mjs tests/muse-chat.test.mjs tests/muse-proxy.test.mjs tests/muse-quota.test.mjs tests/muse-skills.test.mjs tests/muse-skill-descriptions.test.mjs`。浏览器用例依赖可用的 Chromium、Chrome 或 Edge。请检查测试输出中的跳过数。测试使用临时存储和模拟上游，不需要真实 Muse 登录态。
+单独验证 Muse 可运行 `node --test --test-concurrency=1 "tests/muse-*.test.mjs"`。UI 回归通过 `tests/browser-fixture.mjs` 和 `tests/lib/test-cdp.mjs` 使用本机 Chromium、Chrome 或 Edge，必要时用 `LUMA_TEST_CHROMIUM` 指定路径。请检查跳过数。`tests/lib/local-chat-fixture.mjs` 只用于本地模拟页面。测试使用临时存储与模拟上游，无需真实账号。发布时排除整个 `tests/` 目录。
 
 单独验证通用生成额度可运行 `node --test --test-concurrency=1 tests/api-access.test.mjs tests/generation-access.test.mjs tests/generation-service.test.mjs tests/video-generation.test.mjs`。这些测试使用临时存储与模拟上游，覆盖跨版本共享、分类独立计数、旧任务恢复、并发编辑和额度面板交互。
 

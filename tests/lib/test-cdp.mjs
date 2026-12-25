@@ -1,3 +1,5 @@
+// Loopback-only CDP for local UI tests. Never import from the application.
+import { existsSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { createConnection } from 'node:net';
 
@@ -312,6 +314,7 @@ export function connectCdp(wsUrl, { timeoutMs = 90_000 } = {}) {
                 throw new Error(desc);
               }
               const obj = res?.result?.result;
+              if (obj?.type === 'undefined') return undefined;
               if (obj && Object.hasOwn(obj, 'value')) return obj.value;
               return obj;
             },
@@ -357,4 +360,21 @@ export function connectCdp(wsUrl, { timeoutMs = 90_000 } = {}) {
       }
     });
   });
+}
+
+export function findChromiumBinary() {
+  const envPath = (process.env.LUMA_TEST_CHROMIUM || '').trim();
+  if (envPath) return envPath;
+  const candidates = process.platform === 'win32'
+    ? [
+      'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+      'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+      'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+      'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
+    ]
+    : ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/snap/bin/chromium'];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return process.platform === 'win32' ? 'chrome.exe' : 'chromium';
 }

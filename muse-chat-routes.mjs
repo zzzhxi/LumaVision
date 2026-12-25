@@ -260,11 +260,16 @@ export async function serveMuseChat(req, res, {
 
     if (path === '/api/admin/muse-chat/config') {
       if (req.method === 'GET') {
-        const accList = await museChat.accounts.list();
+        const [accList, protocol] = await Promise.all([
+          museChat.accounts.list(),
+          museChat.protocolHealth()
+        ]);
         sendJson(res, 200, {
           config: museChat.getConfig(),
+          driverKind: museChat.driverKind,
           scheduler: scheduler.settings(),
-          stats: accList.stats
+          stats: accList.stats,
+          protocol
         });
         return;
       }
@@ -345,12 +350,15 @@ export async function serveMuseChat(req, res, {
 
     if (path === '/api/admin/muse-chat/accounts') {
       if (req.method === 'GET') {
-        const [list, proxyState] = await Promise.all([
+        const [list, proxyState, protocol] = await Promise.all([
           museChat.accounts.list(),
-          museChat.getProxyState()
+          museChat.getProxyState(),
+          museChat.protocolHealth()
         ]);
         sendJson(res, 200, {
           ...list,
+          protocol,
+          driverKind: museChat.driverKind,
           maintenance: museChat.maintenanceStatus(),
           proxies: proxyState.proxies,
           proxySettings: proxyState.settings,
@@ -365,8 +373,17 @@ export async function serveMuseChat(req, res, {
       }
     }
 
+    if (path === '/api/admin/muse-chat/protocol/sweep-wal' && req.method === 'POST') {
+      const [sweep, protocol] = await Promise.all([
+        museChat.sweepProtocolWal(),
+        museChat.protocolHealth()
+      ]);
+      sendJson(res, 200, { ...sweep, protocol });
+      return;
+    }
+
     if (path === '/api/admin/muse-chat/accounts/keepalive' && req.method === 'POST') {
-      sendJson(res, 200, await museChat.accounts.keepaliveAll());
+      sendJson(res, 200, await museChat.keepaliveAll());
       return;
     }
 
@@ -383,7 +400,8 @@ export async function serveMuseChat(req, res, {
 
     const accKa = ADMIN_ACCOUNT_KA_RE.exec(path);
     if (accKa && req.method === 'POST') {
-      sendJson(res, 200, await museChat.accounts.keepaliveOne(accKa[1]));
+      const body = Number(req.headers['content-length']) || req.headers['transfer-encoding'] ? await readJson(req, 1024) : {};
+      sendJson(res, 200, await museChat.keepaliveAccount(accKa[1], body?.wakeVm === true ? { wakeVm: true } : {}));
       return;
     }
 
@@ -484,7 +502,8 @@ export async function serveMuseChat(req, res, {
 
   if (path === '/api/muse-chat/threads') {
     if (req.method === 'GET') {
-      sendJson(res, 200, { threads: await museChat.listThreads(user) });
+      const ids = new URL(req.url, 'http://localhost').searchParams.getAll('activity');
+      sendJson(res, 200, ids.length ? await museChat.threadActivity(user, ids) : { threads: await museChat.listThreads(user) });
       return;
     }
     if (req.method === 'POST') {
@@ -580,7 +599,7 @@ export async function serveMuseChat(req, res, {
     const file = await museChat.media(mediaMatch[1], user);
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
-    if (file.type !== 'image' && file.type !== 'video') {
+    if (file.type !== 'image' && file.type !== 'video' && file.type !== 'audio') {
       setDownloadName(res, file.name || mediaMatch[1]);
     }
     await serveFile(req, res, file.path, file.size, file.mtimeMs, { mime: file.mime });

@@ -11,6 +11,11 @@ import {
   resolveDirectRoute,
   routeSignature
 } from './muse-proxy.mjs';
+import { MuseQuotaExhaustedError, MuseRateLimitError } from './muse-media-utils.mjs';
+
+const COOKIE_NAME_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const COOKIE_BAD_VALUE_RE = /[\x00-\x1f\x7f;]/;
+const HTTP_QUOTA_BODY_RE = /quota[_ ]?exhausted|out of credits|weekly limit reached|usage limit reached|额度不足|积分不足/i;
 
 const ESSENTIAL_COOKIES = ['hatch_sess'];
 const VML_TTL = 2 * 86400;
@@ -21,7 +26,7 @@ const PROXY_COOLDOWN_SEC = 60;
 const VALID_PROXY_MODES = new Set(['inherit', 'direct', 'proxy']);
 const VALID_VIDEO_STATES = new Set(['unverified', 'delivered', 'region_blocked', 'delivery_error']);
 const FORBIDDEN_RAW_PROXY_KEYS = new Set(['proxyUrl', 'proxyServer', 'proxy_url', 'proxy_server', 'host', 'port', 'bypassList', 'probeUrl']);
-const DEFAULT_MUSE_SUB_ACTION_ID = '40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63';
+const DEFAULT_MUSE_SUB_ACTION_ID = '40c985ea28ddf1a46e03882544f090568fddef8571';
 const AUTH_INVALIDATION_RE = /"type"\s*:\s*"checkpointRequired"|"error"\s*:\s*"Authentication required"|"invalidation"/i;
 const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36';
 const ACCOUNT_ID_RE = /^macc_[0-9a-f]{12}$/;
@@ -156,13 +161,18 @@ function accountExpiry(cookiesExp, baseTs, cookieMeta = null, nowSec = Math.floo
   return resolveAccountExpiry(cookiesExp, baseTs, cookieMeta, nowSec).expiresAt;
 }
 
+function isSafeCookiePair(name, value) {
+  return typeof name === 'string' && COOKIE_NAME_TOKEN_RE.test(name) &&
+    typeof value === 'string' && value.length > 0 && !COOKIE_BAD_VALUE_RE.test(value);
+}
+
 function normalizeCookies(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out = {};
   for (const [k, v] of Object.entries(raw)) {
     const key = String(k).trim();
     const val = v === undefined || v === null ? '' : String(v).trim();
-    if (key && val) out[key] = val;
+    if (isSafeCookiePair(key, val)) out[key] = val;
   }
   return out;
 }
@@ -255,7 +265,7 @@ function normalizeCookieEntry(entry) {
   if (!entry || typeof entry !== 'object') return null;
   const name = typeof entry.name === 'string' ? entry.name.trim() : '';
   const value = entry.value === undefined || entry.value === null ? '' : String(entry.value).trim();
-  if (!name || !value) return null;
+  if (!isSafeCookiePair(name, value)) return null;
   let domain = typeof entry.domain === 'string' ? entry.domain.trim() : '';
   if (domain && !isMuseAllowedCookieDomain(domain)) return null;
   const hostOnly = Boolean(entry.hostOnly) || name.startsWith('__Host-');
@@ -448,6 +458,14 @@ function parsePctValue(raw) {
   return Number.isInteger(val) ? Math.trunc(val) : val;
 }
 
+function hasPositiveExtraLeft(extraLeft) {
+  if (typeof extraLeft !== 'string') return false;
+  const m = /(-?\d+(?:\.\d+)?)/.exec(extraLeft.replace(/,/g, ''));
+  if (!m) return false;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0;
+}
+
 export function normalizeQuota(raw, nowSec = null) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const unlimited = Boolean(raw.unlimited);
@@ -466,7 +484,9 @@ export function normalizeQuota(raw, nowSec = null) {
   const rawExtraExp = raw.extraExpires ?? raw.extra_expires;
   const extraExpires = typeof rawExtraExp === 'string' && rawExtraExp.trim() ? rawExtraExp.trim().slice(0, 40) : null;
   const source = typeof raw.source === 'string' && ['http', 'turbopack', 'page'].includes(raw.source) ? raw.source : null;
-  const exhausted = !unlimited && weeklyUsedPct >= 100 && !(extraUsedPct !== null && extraUsedPct < 100);
+  const hasExtraAvailable = (extraUsedPct !== null && extraUsedPct < 100) ||
+    (hasPositiveExtraLeft(extraLeft) && raw.exhausted !== true);
+  const exhausted = !unlimited && weeklyUsedPct >= 100 && !hasExtraAvailable;
   return {
     plan,
     weeklyUsedPct,
@@ -694,6 +714,9 @@ export function parseCookieInput(text, { nowSec = Math.floor(Date.now() / 1000) 
   const seenKey = new Set();
 
   for (const item of rawEntries) {
+    if (!isSafeCookiePair(item.name, item.value)) {
+      continue;
+    }
     if (item.domain && !isMuseAllowedCookieDomain(item.domain)) {
       skippedOutOfScope++;
       continue;
@@ -874,7 +897,7 @@ function defaultCookiePathForUrl(requestUrl) {
   }
 }
 
-function parseSetCookieHeaders(headers, nowSecOrOpts = Math.floor(Date.now() / 1000), requestUrlArg = '') {
+export function parseSetCookieHeaders(headers, nowSecOrOpts = Math.floor(Date.now() / 1000), requestUrlArg = '') {
   const isOpts = nowSecOrOpts && typeof nowSecOrOpts === 'object';
   const nowSec = isOpts
     ? (Number.isFinite(Number(nowSecOrOpts.nowSec)) ? Math.floor(Number(nowSecOrOpts.nowSec)) : Math.floor(Date.now() / 1000))
@@ -1222,6 +1245,8 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
           last_used: lastUsed,
           expires_at: resolved.expiresAt,
           detected_name: typeof acc.detected_name === 'string' && acc.detected_name.trim() ? acc.detected_name.trim().slice(0, 60) : null,
+          protocol_cvm_blocked: Boolean(acc.protocol_cvm_blocked),
+          protocol_cvm_note: typeof acc.protocol_cvm_note === 'string' && acc.protocol_cvm_note.trim() ? acc.protocol_cvm_note.trim().slice(0, 200) : '',
           quota: normalizedQuota,
           quota_exhausted_at: exhaustedAt
         };
@@ -1288,8 +1313,16 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
       quotaExhausted: isAccountQuotaExhausted(acc, nowSec),
       quotaExhaustedAt: acc.quota_exhausted_at ?? null,
       quotaCooldownUntil: getQuotaCooldownUntil(acc, nowSec),
-      gatewayCooldownUntil: gwUntil > nowSec ? gwUntil : null
+      gatewayCooldownUntil: gwUntil > nowSec ? gwUntil : null,
+      protocolCvmBlocked: Boolean(acc.protocol_cvm_blocked),
+      protocolCvmNote: acc.protocol_cvm_note || ''
     };
+  }
+
+  function usable(acc, nowSec) {
+    return acc.enabled !== false && Boolean(acc.cookies?.hatch_sess) &&
+      !acc.protocol_cvm_blocked &&
+      resolveRouteSync(acc).valid && acc.ok !== false && !isAccountQuotaExhausted(acc, nowSec);
   }
 
   function statsSnapshot() {
@@ -1301,7 +1334,9 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
       total: list.length,
       enabled: enabled.length,
       disabled: list.length - enabled.length,
-      healthy: enabled.filter(a => resolveRouteSync(a).valid && a.ok === true && !isAccountQuotaExhausted(a, nowSec)).length,
+      healthy: enabled.filter(a => a.ok === true && usable(a, nowSec)).length,
+      usable: enabled.filter(a => usable(a, nowSec)).length,
+      protocolBlocked: enabled.filter(a => a.protocol_cvm_blocked).length,
       proxyUnavailable,
       quotaExhausted: enabled.filter(a => a.ok !== false && isAccountQuotaExhausted(a, nowSec)).length,
       error: enabled.filter(a => a.ok === false).length,
@@ -1457,6 +1492,8 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
       session_gen: (resetAnchor && sessionChanged) ? Number(existing.session_gen || 0) + 1 : Number(existing.session_gen || 0),
       proxy_check: (resetAnchor && sessionChanged) ? null : existing.proxy_check ?? null,
       video_status: (resetAnchor && sessionChanged) ? null : existing.video_status ?? null,
+      protocol_cvm_blocked: (resetAnchor && sessionChanged) ? false : Boolean(existing.protocol_cvm_blocked),
+      protocol_cvm_note: (resetAnchor && sessionChanged) ? '' : (existing.protocol_cvm_note || ''),
       label: label !== undefined ? (String(label).trim().slice(0, 60) || existing.label) : existing.label,
       detected_name: resolvedDetected,
       enabled: enabled !== undefined ? Boolean(enabled) : existing.enabled,
@@ -1572,6 +1609,46 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
     }
 
     if (res.status !== 200) {
+      if (res.status === 403 && String(res.headers?.get?.('cf-mitigated') || '').toLowerCase() === 'challenge') {
+        await res.body?.cancel?.().catch(() => {});
+        const wafErr = new MuseProxyError('proxy_waf_blocked', 'Muse 出口触发访问挑战 (WAF)，请稍后重试或切换代理线路。', { proxyId: frozenRoute.proxyId });
+        if (frozenRoute.proxyId) proxyCooldownUntil.set(frozenRoute.proxyId, nowSec + PROXY_COOLDOWN_SEC);
+        await updateFields(acc.id, {
+          ...(hadRotation1 ? { cookie_entries: curEntries, expected_cookie_rev: expectedRev } : {}),
+          note: wafErr.message,
+          checked_at: nowSec,
+          proxy_check: { ok: false, category: wafErr.code, checkedAt: nowSec, routeSig: sig, sessionGen: curGen }
+        });
+        throw wafErr;
+      }
+      if (res.status === 429) {
+        let rlBody = '';
+        try {
+          rlBody = await readBoundedText(res, 4096);
+        } catch (err) {
+          if (isMuseProxyError(err)) {
+            if (err.proxyId) proxyCooldownUntil.set(err.proxyId, nowSec + PROXY_COOLDOWN_SEC);
+            await updateFields(acc.id, {
+              ...(hadRotation1 ? { cookie_entries: curEntries, expected_cookie_rev: expectedRev } : {}),
+              note: err.message,
+              checked_at: nowSec,
+              proxy_check: { ok: false, category: err.code, checkedAt: nowSec, routeSig: sig, sessionGen: curGen }
+            });
+            throw err;
+          }
+          throw err;
+        }
+        const isQuota = HTTP_QUOTA_BODY_RE.test(rlBody);
+        const err = isQuota
+          ? new MuseQuotaExhaustedError('该 Muse 账号官网额度已用尽。')
+          : new MuseRateLimitError('Muse 上游请求频率或并发受限，请稍后重试。');
+        await updateFields(acc.id, {
+          ...(hadRotation1 ? { cookie_entries: curEntries, expected_cookie_rev: expectedRev } : {}),
+          note: `/api/session HTTP 429：${err.message}`,
+          checked_at: nowSec
+        });
+        throw err;
+      }
       let bodySnippet = '';
       if (res.status === 403) {
         try {
@@ -1746,35 +1823,43 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
       while ((m = re.exec(html)) !== null) {
         if (!paths.includes(m[1])) {
           paths.push(m[1]);
-          if (paths.length >= 12) break;
+          if (paths.length >= 256) break;
         }
       }
-      for (const path of paths) {
-        const scriptUrl = `https://muse.ai${path}`;
-        let jsRes;
-        try {
-          jsRes = await reqFetch(scriptUrl, {
-            method: 'GET',
-            headers: buildMuseHeaders(resolveSource(), scriptUrl, { Accept: '*/*' }),
-            redirect: 'manual',
-            signal: AbortSignal.timeout(10_000)
-          });
-        } catch (err) {
-          if (isMuseProxyError(err)) throw err;
-          jsRes = null;
-        }
-        if (jsRes) onResponseHeaders?.(jsRes.headers, scriptUrl);
-        if (!jsRes || jsRes.status !== 200) {
-          await jsRes?.body?.cancel?.().catch(() => {});
-          continue;
-        }
-        const js = await jsRes.text();
-        const foundId = extractMuseSubActionIdFromScript(js);
+      paths.reverse();
+      for (let i = 0; i < paths.length; i += 6) {
+        const batch = paths.slice(i, i + 6);
+        const results = await Promise.all(batch.map(async path => {
+          const scriptUrl = `https://muse.ai${path}`;
+          let jsRes;
+          try {
+            jsRes = await reqFetch(scriptUrl, {
+              method: 'GET',
+              headers: {
+                'User-Agent': USER_AGENT,
+                Accept: '*/*'
+              },
+              redirect: 'manual',
+              signal: AbortSignal.timeout(10_000)
+            });
+          } catch (err) {
+            if (isMuseProxyError(err)) throw err;
+            return null;
+          }
+          if (jsRes) onResponseHeaders?.(jsRes.headers, scriptUrl);
+          if (!jsRes || jsRes.status !== 200) {
+            await jsRes?.body?.cancel?.().catch(() => {});
+            return null;
+          }
+          const js = await jsRes.text();
+          return extractMuseSubActionIdFromScript(js);
+        }));
+        const foundId = results.find(Boolean);
         if (foundId) return foundId;
       }
     } catch (err) {
       if (isMuseProxyError(err)) throw err;
-      // Ignore non-proxy discovery failures; caller falls back to browser probe.
+      // Ignore non-proxy discovery failures; the protocol service also checks the subscription.
     }
     return null;
   }
@@ -2022,7 +2107,7 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
     return patch;
   }
 
-  function applyRecordResult(aid, { ok, note, rotatedCookies, rotatedExpiries, rotatedEntries, revokedEntries, rotatedOps, rotatedCookiesSnapshotKind, expectedCookieRev, synced, clearQuotaExhausted, detectedName, normalizedQuota, proxyCheck }) {
+  function applyRecordResult(aid, { ok, note, rotatedCookies, rotatedExpiries, rotatedEntries, revokedEntries, rotatedOps, rotatedCookiesSnapshotKind, expectedCookieRev, synced, clearQuotaExhausted, clearProtocolCvmBlocked, detectedName, normalizedQuota, proxyCheck }) {
     return serial(async () => {
       const acc = state.accounts.find(a => a.id === aid);
       if (!acc) return null;
@@ -2040,6 +2125,10 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
       if (ok !== undefined) {
         patch.ok = ok;
         if (ok === true) gatewayCooldownUntil.delete(aid);
+      }
+      if (clearProtocolCvmBlocked) {
+        patch.protocol_cvm_blocked = false;
+        patch.protocol_cvm_note = '';
       }
       if (note !== undefined) patch.note = String(note).slice(0, 300);
       if (synced) patch.synced_at = nowSec;
@@ -2280,6 +2369,8 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
                 proxy_version: null,
                 proxy_check: null,
                 video_status: null,
+                protocol_cvm_blocked: false,
+                protocol_cvm_note: '',
                 label: item.label || id,
                 detected_name: item.detected_name || null,
                 cookies: item.cookies,
@@ -2457,6 +2548,11 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
         if (!acc || acc.enabled === false || !acc.cookies?.hatch_sess || acc.ok === false) {
           throw new MuseAccountUnavailableError();
         }
+        if (acc.protocol_cvm_blocked) {
+          throw new MuseAccountUnavailableError(
+            acc.protocol_cvm_note || '该对话绑定的 Muse 账号需要 CVM 验证，纯协议模式不可用，请新开对话继续。'
+          );
+        }
         const nowSec = Math.floor(now() / 1000);
         if (isAccountQuotaExhausted(acc, nowSec)) {
           throw new MuseAccountUnavailableError('该对话绑定的 Muse 账号官网额度已用尽，请新开对话以自动切换到其他可用账号。');
@@ -2475,8 +2571,12 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
       if (!live.length) {
         throw httpError(503, '暂无可用 Muse 账号，请先在管理后台导入 Cookie。', 'no_available_account');
       }
+      const compatible = live.filter(acc => !acc.protocol_cvm_blocked);
+      if (!compatible.length) {
+        throw httpError(503, '当前已启用的 Muse 账号均要求 CVM 验证，纯协议模式暂无兼容账号。', 'no_available_account');
+      }
       const nowSec = Math.floor(now() / 1000);
-      const liveWithRoute = live.map(acc => ({ acc, route: resolveRouteSync(acc) }));
+      const liveWithRoute = compatible.map(acc => ({ acc, route: resolveRouteSync(acc) }));
       const routable = liveWithRoute.filter(item => item.route.valid);
       if (!routable.length) {
         throw httpError(503, '当前 Muse 服务线路暂不可用，请稍后重试。', 'proxy_unavailable');
@@ -2490,11 +2590,18 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
         throw httpError(503, '当前所有 Muse 账号均处于繁忙或已尝试状态，请稍后重试。', 'no_available_account');
       }
       const allHealthy = routable.filter(item => item.acc.ok !== false);
+      const allHealthyWithQuota = allHealthy.filter(item => !isAccountQuotaExhausted(item.acc, nowSec));
       const healthy = free.filter(item => item.acc.ok !== false);
       const withQuota = healthy.filter(item => !isAccountQuotaExhausted(item.acc, nowSec));
       let candidates;
       if (withQuota.length) {
         candidates = withQuota.slice();
+      } else if (allHealthyWithQuota.length) {
+        throw httpError(
+          503,
+          '当前有额度的健康 Muse 账号均处于忙碌或已尝试状态，请稍后重试。',
+          'no_available_account'
+        );
       } else if (healthy.length) {
         throw httpError(
           503,
@@ -2565,10 +2672,10 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
       if (!opts.route) await refreshProxyStore();
       return fetchQuotaHttp(getRawSnapshot(aid), opts);
     },
-    async keepaliveOne(aid) {
-      return this.withAccountLease(aid, acc => renewSessionHttp(acc, { wakeVm: true, force: true, route: acc.route }));
+    async keepaliveOne(aid, { wakeVm = false } = {}) {
+      return this.withAccountLease(aid, acc => renewSessionHttp(acc, { wakeVm, force: true, route: acc.route }));
     },
-    async keepaliveAll() {
+    async keepaliveAll({ wakeVm = false } = {}) {
       await ready;
       await refreshProxyStore();
       const targets = state.accounts.filter(acc => acc.enabled !== false).map(acc => acc.id);
@@ -2586,7 +2693,7 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
           continue;
         }
         try {
-          const res = await this.withAccountLease(id, acc => renewSessionHttp(acc, { wakeVm: true, force: true, route: acc.route }));
+          const res = await this.withAccountLease(id, acc => renewSessionHttp(acc, { wakeVm, force: true, route: acc.route }));
           results.push({ id, label: res.account?.label || id, ok: res.ok, vmState: res.vmState, note: res.note });
         } catch (err) {
           const acc = state.accounts.find(a => a.id === id);
@@ -2595,9 +2702,27 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
       }
       return { results, stats: statsSnapshot() };
     },
-    async recordOutcome(aid, { ok, note = '', rotatedCookies = null, rotatedExpiries = null, rotatedEntries = null, revokedEntries = null, rotatedOps = null, rotatedCookiesSnapshotKind = null, expectedCookieRev = undefined, synced = false, clearQuotaExhausted = false, detectedName, proxyCheck } = {}) {
+    async recordOutcome(aid, { ok, note = '', rotatedCookies = null, rotatedExpiries = null, rotatedEntries = null, revokedEntries = null, rotatedOps = null, rotatedCookiesSnapshotKind = null, expectedCookieRev = undefined, synced = false, clearQuotaExhausted = false, clearProtocolCvmBlocked = false, detectedName, proxyCheck } = {}) {
       return applyRecordResult(aid, {
-        ok, note, rotatedCookies, rotatedExpiries, rotatedEntries, revokedEntries, rotatedOps, rotatedCookiesSnapshotKind, expectedCookieRev, synced, clearQuotaExhausted, detectedName, normalizedQuota: null, proxyCheck
+        ok, note, rotatedCookies, rotatedExpiries, rotatedEntries, revokedEntries, rotatedOps, rotatedCookiesSnapshotKind, expectedCookieRev, synced, clearQuotaExhausted, clearProtocolCvmBlocked, detectedName, normalizedQuota: null, proxyCheck
+      });
+    },
+    async markProtocolCvmBlocked(aid, { note = '该 Muse 账号要求 CVM 验证，纯协议模式不兼容。', rotatedOps = null, expectedCookieRev = undefined } = {}) {
+      return serial(async () => {
+        const acc = state.accounts.find(a => a.id === aid);
+        if (!acc) return null;
+        const nowSec = Math.floor(now() / 1000);
+        const cleanNote = String(note || '该 Muse 账号要求 CVM 验证，纯协议模式不兼容。').slice(0, 200);
+        const patch = {
+          protocol_cvm_blocked: true,
+          protocol_cvm_note: cleanNote,
+          checked_at: nowSec,
+          note: cleanNote
+        };
+        if (Array.isArray(rotatedOps) && rotatedOps.length) {
+          Object.assign(patch, buildCookieRotationPatch(acc, { rotatedOps, expectedCookieRev }));
+        }
+        return updateFieldsLocked(aid, patch);
       });
     },
     async recordVideoOutcome(aid, { state: videoState, note = '', route = null, sessionGen = undefined } = {}) {
@@ -2631,23 +2756,17 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
         });
       });
     },
-    async recordQuota(aid, quotaInput, { ok, note, rotatedCookies = null, rotatedExpiries = null, rotatedEntries = null, revokedEntries = null, rotatedOps = null, rotatedCookiesSnapshotKind = null, expectedCookieRev = undefined, synced = false, detectedName, proxyCheck } = {}) {
+    async recordQuota(aid, quotaInput, { ok, note, rotatedCookies = null, rotatedExpiries = null, rotatedEntries = null, revokedEntries = null, rotatedOps = null, rotatedCookiesSnapshotKind = null, expectedCookieRev = undefined, synced = false, clearProtocolCvmBlocked = false, detectedName, proxyCheck } = {}) {
       const nowSec = Math.floor(now() / 1000);
       return applyRecordResult(aid, {
-        ok, note, rotatedCookies, rotatedExpiries, rotatedEntries, revokedEntries, rotatedOps, rotatedCookiesSnapshotKind, expectedCookieRev, synced, clearQuotaExhausted: false, detectedName, normalizedQuota: normalizeQuota(quotaInput, nowSec), proxyCheck
+        ok, note, rotatedCookies, rotatedExpiries, rotatedEntries, revokedEntries, rotatedOps, rotatedCookiesSnapshotKind, expectedCookieRev, synced, clearQuotaExhausted: false, clearProtocolCvmBlocked, detectedName, normalizedQuota: normalizeQuota(quotaInput, nowSec), proxyCheck
       });
     },
     async hasUsableAccount() {
       await ready;
       await refreshProxyStore();
       const nowSec = Math.floor(now() / 1000);
-      return state.accounts.some(acc =>
-        acc.enabled !== false &&
-        acc.cookies?.hatch_sess &&
-        resolveRouteSync(acc).valid &&
-        acc.ok !== false &&
-        !isAccountQuotaExhausted(acc, nowSec)
-      );
+      return state.accounts.some(acc => usable(acc, nowSec));
     },
     stats() {
       return statsSnapshot();

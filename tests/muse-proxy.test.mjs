@@ -12,7 +12,6 @@ import { gzipSync } from 'node:zlib';
 import { createApp } from '../server.mjs';
 import {
   MuseProxyError,
-  classifyChromiumProxyError,
   createHttpConnectFetch,
   createMuseProxyStore,
   isMuseProxyError,
@@ -21,7 +20,8 @@ import {
   validateProbeUrl
 } from '../muse-proxy.mjs';
 import { createMuseAccounts } from '../muse-accounts.mjs';
-import { createMuseEngine, isVideoRegionBlockedReply } from '../muse-engine.mjs';
+import { createLocalChatFixture, classifyChromiumProxyError } from './lib/local-chat-fixture.mjs';
+import { isVideoRegionBlockedReply } from '../muse-media-utils.mjs';
 import { skipBrowser, withBrowser } from './browser-fixture.mjs';
 
 const parent = resolve('test-results');
@@ -396,12 +396,18 @@ test('accounts isolate concurrent routes, freeze inherit snapshot mid-lease, and
   await accounts.updateAccount(accC.id, { proxyMode: 'direct', expectedRevision: accC.revision });
   // accD stays inherit (currently px-a)
 
-  // Concurrent renewals across px-a, px-b, direct
+  // Routine protocol keepalive must not wake the workspace.
+  routeCalls.length = 0;
+  await accounts.keepaliveOne(accA.id);
+  assert.ok(routeCalls.some(c => c.url.endsWith('/api/session')));
+  assert.equal(routeCalls.some(c => c.url.endsWith('/api/hatch/vm/wake')), false);
+
+  // Explicit concurrent wake requests across px-a, px-b, direct
   routeCalls.length = 0;
   await Promise.all([
-    accounts.keepaliveOne(accA.id),
-    accounts.keepaliveOne(accB.id),
-    accounts.keepaliveOne(accC.id)
+    accounts.keepaliveOne(accA.id, { wakeVm: true }),
+    accounts.keepaliveOne(accB.id, { wakeVm: true }),
+    accounts.keepaliveOne(accC.id, { wakeVm: true })
   ]);
   assert.ok(routeCalls.filter(c => c.via === 'px-a').length >= 3);
   assert.ok(routeCalls.filter(c => c.via === 'px-b').length >= 3);
@@ -422,7 +428,7 @@ test('accounts isolate concurrent routes, freeze inherit snapshot mid-lease, and
 
   // vm/wake proxy error throws MuseProxyError, preserves rotated cookie, leaves ok=true
   failWakeProxy = true;
-  await assert.rejects(() => accounts.keepaliveOne(accA.id), err => isMuseProxyError(err) && err.code === 'proxy_connect_failed');
+  await assert.rejects(() => accounts.keepaliveOne(accA.id, { wakeVm: true }), err => isMuseProxyError(err) && err.code === 'proxy_connect_failed');
   failWakeProxy = false;
   const afterWakeErr = await accounts.getInternal(accA.id);
   assert.equal(afterWakeErr.ok, true);
@@ -455,14 +461,18 @@ test('muse-chat proxy orchestration, dedup, no browser fallback, video status, r
   const mp4Path = join(root, 'sample.mp4');
   await writeFile(mp4Path, buildMp4Bytes(6));
 
+  let httpQuotaCalls = 0;
   const driver = {
     async probeEgress({ route }) {
       if (probeDelayMs) await new Promise(r => setTimeout(r, probeDelayMs));
       const ip = route.proxyId === 'px-good' ? '198.51.100.10' : '203.0.113.20';
       return { status: 200, body: JSON.stringify({ ip, country: 'US' }) };
     },
-    async checkQuota() {
+    async checkQuota({ route }) {
       browserQuotaCalls++;
+      if (route?.proxyId === 'px-bad') {
+        throw new MuseProxyError('proxy_auth_failed', '模拟查额 407', { proxyId: 'px-bad' });
+      }
       return { ok: true, quota: { weeklyUsedPct: 5, exhausted: false } };
     },
     async testAccount() {
@@ -532,6 +542,7 @@ test('muse-chat proxy orchestration, dedup, no browser fallback, video status, r
       return new Response(JSON.stringify({ ip, country: 'US' }), { status: 200 });
     }
     if (via === 'px-bad' && init?.method === 'POST' && init?.headers?.['next-action']) {
+      httpQuotaCalls++;
       throw new MuseProxyError('proxy_auth_failed', '代理 407', { proxyId: 'px-bad' });
     }
     if (String(url).endsWith('/api/session')) {
@@ -639,12 +650,14 @@ test('muse-chat proxy orchestration, dedup, no browser fallback, video status, r
   const reimp = await httpReq('/api/admin/muse-chat/accounts', { method: 'POST', body: { mode: 'single', cookieText: 'hatch_sess=b1' } });
   assert.equal(reimp.data.accounts.find(a => a.id === b1.id).proxyId, 'px-bad');
 
-  // checkAccountQuota HTTP proxy 407 MUST NOT fall back to browser
+  // checkAccountQuota runs through protocol engine.checkQuota first and propagates 407 without falling back to Node HTTP
   browserQuotaCalls = 0;
+  httpQuotaCalls = 0;
   const qRes = await httpReq(`/api/admin/muse-chat/accounts/${b1.id}/quota`, { method: 'POST', body: {} });
   assert.equal(qRes.data.ok, false);
   assert.equal(qRes.data.errorCode, 'proxy_auth_failed');
-  assert.equal(browserQuotaCalls, 0);
+  assert.equal(browserQuotaCalls, 1);
+  assert.equal(httpQuotaCalls, 0);
   assert.notEqual(qRes.data.account.ok, false); // proxy fault never marks cookie invalid
 
   // Bad-proxy dedup: B1 fails pre-send on px-bad -> B2 (also px-bad) is SKIPPED -> G1 succeeds
@@ -788,7 +801,7 @@ test('real Chromium uses per-context HTTP CONNECT proxy and fails fast on closed
   const deadPort = deadProxy.port;
   await deadProxy.close();
 
-  const engine = createMuseEngine(root, {
+  const engine = createLocalChatFixture(root, {
     chromiumExtraArgs: [`--ignore-certificate-errors-spki-list=${TEST_CERT.spkiSha256Base64}`],
     testProxyBypassList: '<-loopback>'
   });
@@ -882,6 +895,7 @@ test('accounts modal proxy UI works on desktop and narrow viewports and preserve
       await until(() => page.js("Boolean(document.querySelector('[data-action=\"admin-muse-chat-accounts\"]'))"), 'admin button visible');
       await page.js("document.querySelector('[data-action=\"admin-muse-chat-accounts\"]').click()");
       await until(() => page.js("Boolean(document.querySelector('[data-mc-default-proxy]'))"), 'default proxy select visible');
+      await until(() => page.js("Boolean(document.querySelector('[data-mc-default-proxy]:enabled option[value=px-a]'))"), 'default proxy catalogue loaded');
 
       // Ensure no horizontal overflow
       const overflow = await page.js('(() => { const d = document.querySelector("#generation-settings"); return d.scrollWidth > d.clientWidth + 2; })()');
@@ -912,6 +926,11 @@ test('accounts modal proxy UI works on desktop and narrow viewports and preserve
         await page.js("document.querySelector('[data-mc-route-save]').click()");
         await until(() => page.js("!document.querySelector('[data-mc-route-refresh]').hidden"), 'inline 409 refresh shown');
         assert.equal(await page.js("document.querySelector('.mc-route-inline').elements.proxyId.value"), 'px-a');
+        await page.js("document.querySelector('[data-mc-route-refresh]').click()");
+        await until(() => page.js("document.querySelector('[data-mc-account-list]').textContent.includes('并发改名')"), 'account row refreshed');
+        assert.equal(await page.js("document.querySelector('[data-mc-default-proxy]').value"), 'px-a');
+        await page.js("document.querySelector('[data-mc-reload-default-proxy]').click()");
+        await until(() => page.js("document.querySelector('[data-mc-default-proxy]:enabled')?.value === 'px-b'"), 'explicit reload adopts latest proxy');
       }
       await page.js("document.querySelector('[data-close=\"generation-settings\"]')?.click()");
     }
@@ -1197,4 +1216,56 @@ test('cold start from a proxy backup without a marker allocates a fresh persiste
   await second.ready;
   assert.equal(second.getSettings().revision, revision);
   assert.equal(second.getSettings().error, undefined);
+});
+
+test('proxy entry supports socks5 and HTTP Basic Auth without leaking credentials in public views', async t => {
+  const root = await tempRoot(t, 'muse-proxy-auth-socks5-');
+  const seenProxyAuth = [];
+  const authProxy = http.createServer((req, res) => { res.writeHead(405); res.end(); });
+  authProxy.on('connect', (req, clientSocket) => {
+    seenProxyAuth.push(req.headers['proxy-authorization'] || null);
+    clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+    clientSocket.end();
+  });
+  authProxy.listen(0, '127.0.0.1');
+  await once(authProxy, 'listening');
+  t.after(() => new Promise(done => { authProxy.closeAllConnections?.(); authProxy.close(done); }));
+  const authPort = authProxy.address().port;
+
+  const file = await writeCatalogue(root, [
+    { id: 'px-http-auth', name: 'HTTP认证', enabled: true, scheme: 'http', host: '127.0.0.1', port: authPort, username: 'alice', password: 'secret-password', version: '1' },
+    { id: 'px-socks5', name: 'SOCKS5v6', enabled: true, scheme: 'socks5', host: '::1', port: 10808, username: 'bob', password: 'pw', version: '1' },
+    { id: 'px-bad-user', name: '非法用户', enabled: true, scheme: 'http', host: '127.0.0.1', port: 10809, username: 'bad\r\nuser', password: 'pw', version: '1' }
+  ]);
+  const store = createMuseProxyStore(root, { cataloguePath: file });
+  await store.ready;
+
+  // Invalid username entry rejected; credentials omitted from public list & route view.
+  const pubList = store.listPublicProxies();
+  assert.equal(pubList.length, 2);
+  assert.equal(JSON.stringify(pubList).includes('secret-password'), false);
+  assert.equal(JSON.stringify(pubList).includes('alice'), false);
+
+  const socksRoute = await store.resolveAccountRoute({ proxy_mode: 'proxy', proxy_id: 'px-socks5' });
+  assert.equal(socksRoute.scheme, 'socks5');
+  assert.equal(socksRoute.server, 'socks5://[::1]:10808');
+  assert.equal(socksRoute.username, 'bob');
+  const { publicRouteView } = await import('../muse-proxy.mjs');
+  const pubView = publicRouteView(socksRoute);
+  assert.equal(pubView.username, undefined);
+  assert.equal(pubView.password, undefined);
+  assert.equal(pubView.proxyUrl, undefined);
+
+  // createHttpConnectFetch rejects SOCKS5 cleanly.
+  const socksFetch = createHttpConnectFetch(socksRoute);
+  await assert.rejects(
+    () => socksFetch('https://example.com/'),
+    err => isMuseProxyError(err) && err.code === 'proxy_unsupported_scheme'
+  );
+
+  // HTTP proxy sends Proxy-Authorization: Basic header.
+  const httpRoute = await store.resolveAccountRoute({ proxy_mode: 'proxy', proxy_id: 'px-http-auth' });
+  const httpFetch = createHttpConnectFetch(httpRoute);
+  await assert.rejects(() => httpFetch('https://example.com/'), err => isMuseProxyError(err) && err.code === 'proxy_connect_failed');
+  assert.equal(seenProxyAuth[0], `Basic ${Buffer.from('alice:secret-password').toString('base64')}`);
 });

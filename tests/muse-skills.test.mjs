@@ -8,7 +8,8 @@ import { SKILL_LIMITS, createMuseSkills, normalizeSkillEntries, parseSkillDocume
 import { once as skillServerOnce } from 'node:events';
 import { createApp as createSkillApp } from '../server.mjs';
 import { createMuseChat as createSkillChat, buildSkillUpstreamPayload } from '../muse-chat.mjs';
-import { attachMuseReferences as attachSkillRefs } from '../muse-engine.mjs';
+import { MuseQuotaExhaustedError } from '../muse-media-utils.mjs';
+import { QUOTA_EXHAUSTED_RE, attachMuseReferences as attachSkillRefs } from './lib/local-chat-fixture.mjs';
 import { createHash as skillHash, randomUUID as skillUUID } from 'node:crypto';
 import { truncate as sizeSkillFixture } from 'node:fs/promises';
 import { basename as skillBasename } from 'node:path';
@@ -1510,7 +1511,7 @@ for (const failStatus of [false, true]) {
 test('Chromium: ignored history must not crowd out a visible Muse quota notice', {
   skip: skipSkillsBrowser, timeout: 30_000
 }, async t => {
-  const { waitForMuseReply, MuseQuotaExhaustedError, POLL_STATE_JS, QUOTA_EXHAUSTED_RE } = await import('../muse-engine.mjs');
+  const { waitForMuseReply, POLL_STATE_JS } = await import('./lib/local-chat-fixture.mjs');
   const { root, base, cookies } = await setupSkillHttp(t);
   const poll = { baselineSrcs: new Set(), baseUserCount: 0, baseAgentCount: 0, timeoutMs: 4_000 };
   await withSkillsBrowser(root, base, cookies.member, async page => {
@@ -1544,7 +1545,7 @@ test('Chromium: ignored history must not crowd out a visible Muse quota notice',
 test('Chromium: user skill prose must not mark Muse accounts exhausted or resend the turn', {
   skip: skipSkillsBrowser, timeout: 60_000
 }, async t => {
-  const { waitForMuseReply, MuseQuotaExhaustedError, POLL_STATE_JS, QUOTA_EXHAUSTED_RE } = await import('../muse-engine.mjs');
+  const { waitForMuseReply, POLL_STATE_JS } = await import('./lib/local-chat-fixture.mjs');
   const calls = [];
   const reply = '## Token limit\n\nTo estimate the token limit, count your inputs. You have not reached the token limit. ' +
     'If you hit the token limit, split the request into sections. 如果出现额度不足，请先检查配置。如果额度不足，建议先检查配置。';

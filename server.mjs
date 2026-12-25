@@ -14,6 +14,7 @@ import { createApiAccess } from './api-access.mjs';
 import { createGenerationScheduler } from './generation-scheduler.mjs';
 import { createGenerationSources, maxReferenceLimit } from './generation-sources.mjs';
 import { createMuseChat } from './muse-chat.mjs';
+import { createMuseProtocolEngine } from './muse-protocol-driver.mjs';
 import { serveMuseChat } from './muse-chat-routes.mjs';
 import { queryWorks, workCard } from './work-query.mjs';
 import { readMultipart } from './multipart.mjs';
@@ -174,7 +175,7 @@ async function recoverQuotaCategory(storageRoot, { kind, jobId, userId }) {
   }
 }
 
-export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,sendAuthCode,ffmpeg,generationFetch,generationTimeoutMs,imagePollMs,videoFetch,videoPollMs,videoWaitMs,museChatDriver,museSessionFetch,museProxyOptions,museEngineOptions,captchaFactory,authClock,registrationEmailDomains}={}){
+export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,sendAuthCode,ffmpeg,generationFetch,generationTimeoutMs,imagePollMs,videoFetch,videoPollMs,videoWaitMs,museChatDriver,museDriverMode,museProtocolUrl=process.env.LUMA_MUSE_PROTOCOL_URL,museProtocolToken=process.env.LUMA_MUSE_PROTOCOL_TOKEN||process.env.MUSE_PROTOCOL_TOKEN,museSessionFetch,museProxyOptions,museEngineOptions,captchaFactory,authClock,registrationEmailDomains}={}){
   let publicSite;
   if(publicOrigin!==undefined&&URL.canParse(publicOrigin))publicSite=new URL(publicOrigin);
   if(publicOrigin!==undefined&&(!publicSite||publicSite.protocol!=='https:'||
@@ -190,6 +191,15 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
     }
   }
   const sessionCookie=(token,maxAgeSeconds)=>`${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${publicSite?'; Secure':''}`;
+  if (museDriverMode !== undefined && museDriverMode !== 'protocol') {
+    throw new Error('无效的 museDriverMode，Muse 仅支持 protocol。');
+  }
+  const resolvedMuseDriver = museChatDriver ?? createMuseProtocolEngine(storageRoot, {
+    baseUrl: museProtocolUrl,
+    token: museProtocolToken,
+    allowUnconfigured: true,
+    ...museEngineOptions
+  });
   const store=createStore(storageRoot);
   const auth=createAuthStore(storageRoot,{
     sendCode:sendAuthCode??(input=>sendConfiguredAuthCode(input,mailOptions)),
@@ -208,7 +218,7 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
   });
   const generationService=createGenerationService(storageRoot,generations,{fetchImpl:generationFetch,timeoutMs:generationTimeoutMs,pollMs:imagePollMs,access,scheduler,sources});
   const videos=createVideoGeneration(storageRoot,generations,{fetchImpl:videoFetch,pollMs:videoPollMs,waitMs:videoWaitMs,access,scheduler,sources});
-  const museChat=createMuseChat(storageRoot,{generations,scheduler,isActiveUser,driver:museChatDriver,sessionFetch:museSessionFetch,proxyOptions:museProxyOptions,engineOptions:museEngineOptions});
+  const museChat=createMuseChat(storageRoot,{generations,scheduler,isActiveUser,driver:resolvedMuseDriver,sessionFetch:museSessionFetch,proxyOptions:museProxyOptions});
   const derivatives=createDerivatives(storageRoot,{ffmpeg});
   let activeUploads=0,uploadBytes=0;
   await Promise.all([store.ready,auth.ready,generations.ready,derivatives.ready,sources.ready,generationService.ready,videos.ready,access.ready,scheduler.ready,museChat.ready]);

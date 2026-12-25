@@ -1,7 +1,7 @@
 import { mkdir, readdir, readFile, stat, unlink } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { HttpError } from './storage.mjs';
-import { EXT_TO_MIME, museSideThreadUrl } from './muse-engine.mjs';
+import { EXT_TO_MIME, museSideThreadUrl } from './muse-media-utils.mjs';
 
 export const MUSE_MEDIA_NAME_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]{2,5}$/;
 const RUN_ID_RE = /^m(?:turn|sync)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -10,6 +10,8 @@ const terminal = new Set(['completed', 'failed', 'cancelled']);
 const reasons = {
   auth: 'Muse 账号会话失效',
   quota: 'Muse 官网额度已用尽',
+  rate_limit: 'Muse 上游请求频率或并发受限',
+  cvm: 'Muse 账号要求 CVM 验证，纯协议模式不兼容',
   gateway: 'Muse 工作区连接失败或超时',
   proxy_auth: '代理线路认证失败',
   proxy_connect: '代理线路连接失败',
@@ -108,13 +110,19 @@ export function createMuseOperations(chatDir, mediaDir, writeJsonAtomic) {
     save,
     async queueDeletion(id, thread, startedAt) {
       const target = museSideThreadUrl(thread.museThreadUrl);
+      const protocolSessionId = typeof thread.museProtocolSessionId === 'string' && thread.museProtocolSessionId.trim()
+        ? thread.museProtocolSessionId.trim()
+        : (target?.pathname.slice('/thread/'.length) ?? null);
+      const driver = thread.museDriver || (thread.museProtocolSessionId ? 'protocol' : 'browser');
       const record = {
         id,
         kind: 'thread_delete',
+        driver,
         userId: thread.authorId,
         threadId: thread.id,
-        threadUrl: target?.href ?? null,
-        remoteThreadId: target?.pathname.slice('/thread/'.length) ?? null,
+        threadUrl: target?.href ?? (protocolSessionId ? `https://muse.ai/thread/${protocolSessionId}` : null),
+        remoteThreadId: protocolSessionId,
+        protocolSessionId,
         accountId: thread.accountId,
         accountLabel: thread.accountLabel || null,
         startedAt,
@@ -135,7 +143,7 @@ export function createMuseOperations(chatDir, mediaDir, writeJsonAtomic) {
     },
     listRuns(status, page, pageSize) {
       const matches = [...runs.values()].filter(item => !status || item.status === status);
-      return pageOf(matches.map(({ media: files, threadUrl, accountId, pending, ...run }) => run), page, pageSize);
+      return pageOf(matches.map(({ media: files, threadUrl, accountId, pending, verifyOnly, protocolSessionId, ...run }) => run), page, pageSize);
     },
     listMedia(type, page, pageSize) {
       return pageOf([...media.values()].filter(item => !type || item.type === type), page, pageSize);

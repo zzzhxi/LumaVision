@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rename, rm, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { connectCdp } from '../muse-cdp.mjs';
+import { connectCdp } from './lib/test-cdp.mjs';
 import {
   MuseAccountUnavailableError,
   MuseAuthError,
@@ -13,7 +13,7 @@ import {
   parseBatchCookieText,
   parseCookieText
 } from '../muse-accounts.mjs';
-import { parseMuseQuotaText } from '../muse-engine.mjs';
+import { parseMuseQuotaText } from './lib/local-chat-fixture.mjs';
 import { HttpError } from '../storage.mjs';
 
 async function tempRoot(t, prefix) {
@@ -419,7 +419,7 @@ function decodeClientFrames(state, chunk) {
   return frames;
 }
 
-test('muse-cdp connects over loopback RFC6455, handles fragmented frames, events and ping/pong', async t => {
+test('test CDP fixture connects over loopback RFC6455, handles fragmented frames, events and ping/pong', async t => {
   await assert.rejects(connectCdp('ws://example.com:9222/devtools/page/1'), /回环/);
 
   const server = createServer();
@@ -442,7 +442,8 @@ test('muse-cdp connects over loopback RFC6455, handles fragmented frames, events
           const msg = JSON.parse(frame.data.toString('utf8'));
           if (msg.method === 'Runtime.evaluate') {
             socket.write(serverFrame(0x9, 'hb'));
-            const reply = JSON.stringify({ id: msg.id, result: { result: { value: 'hello-muse' } } });
+            const result = msg.params.expression === 'void 0' ? { type: 'undefined' } : { value: 'hello-muse' };
+            const reply = JSON.stringify({ id: msg.id, result: { result } });
             const mid = Math.floor(reply.length / 2);
             socket.write(serverFrame(0x1, reply.slice(0, mid), false));
             socket.write(serverFrame(0x0, reply.slice(mid), true));
@@ -463,6 +464,7 @@ test('muse-cdp connects over loopback RFC6455, handles fragmented frames, events
   cdp.onEvent(ev => events.push(ev));
   const value = await cdp.js('"hi"');
   assert.equal(value, 'hello-muse');
+  assert.equal(await cdp.js('void 0'), undefined);
   await new Promise(r => setTimeout(r, 30));
   assert.equal(seenPong, true);
   assert.equal(events[0]?.method, 'Browser.downloadProgress');
@@ -1873,4 +1875,86 @@ test('missing configured proxy settings block inherited routes until restoration
   assert.equal(resetRes.defaultMode, 'direct');
   assert.equal(resetRes.revision, 2);
   assert.equal((await ps2.resolveAccountRoute({ proxy_mode: 'inherit' })).mode, 'direct');
+});
+
+test('normalizeQuota positive extraLeft, discoverSubActionIdHttp sends no Cookie, renewSessionHttp handles WAF/429, and cookie sanitization', async t => {
+  const { createMuseAccounts, normalizeQuota, parseCookieInput } = await import('../muse-accounts.mjs');
+  const { isMuseProxyError } = await import('../muse-proxy.mjs');
+  const { MuseQuotaExhaustedError, MuseRateLimitError } = await import('../muse-media-utils.mjs');
+
+  // normalizeQuota: weeklyUsedPct=100 + positive extraLeft (and raw.exhausted !== true) -> NOT exhausted
+  assert.equal(normalizeQuota({ weeklyUsedPct: 100, extraLeft: '$5.00' }).exhausted, false);
+  assert.equal(normalizeQuota({ weeklyUsedPct: 100, extraLeft: '1,200 tokens' }).exhausted, false);
+  assert.equal(normalizeQuota({ weeklyUsedPct: 100, extraLeft: '$5.00', exhausted: true }).exhausted, true);
+  assert.equal(normalizeQuota({ weeklyUsedPct: 100, extraLeft: '$0.00' }).exhausted, true);
+  assert.equal(normalizeQuota({ weeklyUsedPct: 100, extraUsedPct: 100, extraLeft: '$5.00' }).exhausted, false);
+  assert.equal(normalizeQuota({ weeklyUsedPct: 100 }).exhausted, true);
+
+  // Cookie import sanitization: drops control chars / ';' in value / bad names
+  const sanitized = parseCookieInput(JSON.stringify([
+    { name: 'hatch_sess', value: 'good-sess', domain: '.muse.ai', path: '/' },
+    { name: 'bad;name', value: 'v', domain: '.muse.ai', path: '/' },
+    { name: 'ctrl_val', value: 'a\r\nb', domain: '.muse.ai', path: '/' },
+    { name: 'semi_val', value: 'a;b=c', domain: '.muse.ai', path: '/' }
+  ]));
+  assert.deepEqual(Object.keys(sanitized.cookies), ['hatch_sess']);
+
+  // discoverSubActionIdHttp sends NO Cookie header for /_next/static/*.js
+  const root = await tempRoot(t, 'muse-acc-hardening-');
+  const seenStaticHeaders = [];
+  let sessionMode = 'ok';
+  const freshActionId = 'f'.repeat(40);
+  const accs = createMuseAccounts(root, {
+    fetchImpl: async (url, init = {}) => {
+      const u = String(url);
+      if (u.endsWith('/api/session')) {
+        if (sessionMode === 'waf') {
+          return new Response('cf challenge', { status: 403, headers: { 'cf-mitigated': 'challenge' } });
+        }
+        if (sessionMode === '429') {
+          return new Response('too many requests', { status: 429 });
+        }
+        if (sessionMode === '429-quota') {
+          return new Response('weekly limit reached', { status: 429 });
+        }
+        return Response.json({ status: 'assigned', vm_state: 'RUNNING' });
+      }
+      if (u === 'https://muse.ai/' && init.method === 'POST') {
+        if (init.headers?.['next-action'] === freshActionId) {
+          return new Response('1:{"subscription":{"usage":{"percentUsed":10}}}\n', { status: 200 });
+        }
+        return new Response('missing', { status: 404 });
+      }
+      if (u === 'https://muse.ai/' && (!init.method || init.method === 'GET')) {
+        return new Response('<script src="/_next/static/chunks/pub.js"></script>', { status: 200 });
+      }
+      if (u.includes('/_next/static/chunks/pub.js')) {
+        seenStaticHeaders.push(init.headers || {});
+        return new Response(`createServerReference("${freshActionId}",a,b,c,"fetchSubscriptionAction")`, { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    }
+  });
+  await accs.ready;
+  const aid = (await accs.importAccounts({ mode: 'single', label: 'H', cookieText: 'hatch_sess=h-sess' })).accounts[0].id;
+
+  const qRes = await accs.fetchQuotaHttp(aid);
+  assert.equal(qRes.ok, true);
+  assert.equal(seenStaticHeaders.length, 1);
+  assert.equal(seenStaticHeaders[0].Cookie, undefined);
+  assert.equal(seenStaticHeaders[0].cookie, undefined);
+  assert.equal(seenStaticHeaders[0].Accept, '*/*');
+  assert.ok(seenStaticHeaders[0]['User-Agent']);
+
+  sessionMode = 'waf';
+  await assert.rejects(() => accs.renewSession(aid, { force: true }), err => isMuseProxyError(err) && err.code === 'proxy_waf_blocked');
+  assert.equal((await accs.getPublic(aid)).ok, null);
+
+  sessionMode = '429';
+  await assert.rejects(() => accs.renewSession(aid, { force: true }), err => err instanceof MuseRateLimitError);
+  assert.equal((await accs.getPublic(aid)).ok, null);
+
+  sessionMode = '429-quota';
+  await assert.rejects(() => accs.renewSession(aid, { force: true }), err => err instanceof MuseQuotaExhaustedError);
+  assert.equal((await accs.getPublic(aid)).ok, null);
 });

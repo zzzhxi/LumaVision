@@ -6,8 +6,7 @@ import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { SESSION_COOKIE } from '../auth.mjs';
-import { connectCdp } from '../muse-cdp.mjs';
-import { findChromiumBinary } from '../muse-engine.mjs';
+import { connectCdp, findChromiumBinary } from './lib/test-cdp.mjs';
 
 const chromium = findChromiumBinary();
 export const skipBrowser = existsSync(chromium) ? false : 'Chromium not installed';
