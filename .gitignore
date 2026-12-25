@@ -27,3 +27,4 @@ AGENTS.md
 # 本地项目记忆
 .workbuddy
 /.codegraph/
+/services/muse-protocol/target/
