@@ -4,7 +4,15 @@ import { randomUUID } from 'node:crypto';
 import { HttpError } from './storage.mjs';
 import { renameWithRetry } from './write-lock.mjs';
 
-const assert = (valid, message, status = 400) => { if (!valid) throw new HttpError(status, message); };
+const MAX_TOTAL = 8;
+const MAX_PER_USER = 8;
+const assert = (valid, message, status = 400, code) => {
+  if (!valid) {
+    const err = new HttpError(status, message);
+    if (code) err.code = code;
+    throw err;
+  }
+};
 const integer = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
 
 export function createGenerationScheduler(storageRoot) {
@@ -15,13 +23,13 @@ export function createGenerationScheduler(storageRoot) {
   const ready = (async () => {
     try {
       const saved = JSON.parse(await readFile(path, 'utf8'));
-      if (integer(saved.total, 1, 2)) config.total = saved.total;
-      if (integer(saved.perUser, 1, 4)) config.perUser = saved.perUser;
+      if (integer(saved.total, 1, MAX_TOTAL)) config.total = saved.total;
+      if (integer(saved.perUser, 1, MAX_PER_USER)) config.perUser = saved.perUser;
     } catch (error) { if (error.code !== 'ENOENT') throw new Error('无法读取生成调度配置。'); }
   })();
   function acquire(kind, userId, taskId) {
-    assert(running.size < config.total, '生成服务繁忙，请等待当前任务完成。', 429);
-    assert((users.get(userId) || 0) < config.perUser, '你已有生成任务进行中，请等待完成。', 429);
+    assert(running.size < config.total, '生成服务繁忙，请等待当前任务完成。', 429, 'scheduler_busy');
+    assert((users.get(userId) || 0) < config.perUser, '你已有生成任务进行中，请等待完成。', 429, 'user_busy');
     const slot = kind + ':' + taskId;
     assert(!running.has(slot), '生成任务已开始。', 409);
     running.add(slot);
@@ -57,7 +65,7 @@ export function createGenerationScheduler(storageRoot) {
     async save(input, actorId, verifyAdmin) {
       await ready;
       await verifyAdmin(actorId);
-      assert(input && integer(input.total, 1, 2) && integer(input.perUser, 1, 4), '并发配置不正确。');
+      assert(input && integer(input.total, 1, MAX_TOTAL) && integer(input.perUser, 1, MAX_PER_USER), '并发配置不正确。');
       const save = async () => {
         await mkdir(storageRoot, { recursive: true });
         const next = { total: input.total, perUser: input.perUser };

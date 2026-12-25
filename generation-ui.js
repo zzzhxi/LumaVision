@@ -211,10 +211,10 @@ export function createGenerationUI({ request, session, escape, toast, confirmAct
         </form>
         <form class="access-section" data-access-scheduler>
           <h4>生成并发</h4>
-          <p class="generation-help" id="access-scheduler-help">图、视频共用总上限。小内存服务器建议保留总并发 1，完成双任务资源实测后再调高。</p>
+          <p class="generation-help" id="access-scheduler-help">生图、视频与 Muse 对话共用并发上限（1–8）。小内存服务器建议保持低并发，实测资源稳定后再按需调高。</p>
           <div class="access-fields">
-            <label class="field">总并发<input name="total" type="number" required min="1" max="2" step="1" disabled aria-describedby="access-scheduler-help"></label>
-            <label class="field">每用户并发<input name="perUser" type="number" required min="1" max="4" step="1" disabled></label>
+            <label class="field">总并发<input name="total" type="number" required min="1" max="8" step="1" disabled aria-describedby="access-scheduler-help"></label>
+            <label class="field">每用户并发<input name="perUser" type="number" required min="1" max="8" step="1" disabled></label>
           </div>
           <div class="access-actions">
             <button type="submit" class="button dark" disabled>保存并发设置</button>

@@ -164,7 +164,7 @@ export function createVideoGeneration(storageRoot, generations, { fetchImpl = fe
           } else job.quotaSettled = true;
         }
       }
-      if (['queued', 'processing', 'saving'].includes(job.status) && !leases.has(job.id) && scheduler && leases.size < 2) {
+      if (['queued', 'processing', 'saving'].includes(job.status) && !leases.has(job.id) && scheduler) {
         const lease = scheduler.restore('video', job.id, job.authorId);
         if (lease) leases.set(job.id, lease);
       }

@@ -262,3 +262,37 @@ test('总并发为 2 时两个不同用户的任务可同时派发，额度分�
   assert.equal((await env.http('/api/access', { actor: 'member' })).body.video.used, 1);
   assert.equal((await env.http('/api/access', { actor: 'other' })).body.video.used, 1);
 });
+
+test('调度并发上限支持 1–8 校验、重启保留与 4 路并行派发', async t => {
+  const env = await setup(t);
+  for (const invalid of [{ total: 0, perUser: 1 }, { total: 9, perUser: 1 }, { total: 4, perUser: 0 }, { total: 4, perUser: 9 }]) {
+    assert.equal((await env.http('/api/admin/generation-scheduler', { method: 'PUT', body: invalid })).status, 400);
+  }
+  const saved = await env.http('/api/admin/generation-scheduler', { method: 'PUT', body: { total: 8, perUser: 8 } });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.body, { total: 8, perUser: 8 });
+  const cfg4 = await env.http('/api/admin/generation-scheduler', { method: 'PUT', body: { total: 4, perUser: 4 } });
+  assert.equal(cfg4.status, 200);
+  assert.deepEqual(cfg4.body, { total: 4, perUser: 4 });
+  await env.restart();
+  const afterRestart = await env.http('/api/admin/generation-scheduler');
+  assert.equal(afterRestart.status, 200);
+  assert.deepEqual(afterRestart.body, { total: 4, perUser: 4 });
+
+  // Verify scheduler holds 4 simultaneous leases and rejects the 5th with 429.
+  const leases = [0, 1, 2, 3].map(i => env.app.scheduler.acquire('muse-chat', env.users.member.id, 'slot-' + i));
+  assert.throws(() => env.app.scheduler.acquire('muse-chat', env.users.other.id, 'slot-4'), err => err.status === 429 && err.code === 'scheduler_busy');
+  for (const release of leases) release();
+
+  // Verify 4 video jobs accepted and settled under total=4, perUser=4.
+  const source = await env.addSource();
+  for (let i = 0; i < 4; i++) {
+    assert.equal((await env.submit(env.metadata(source), 'member')).status, 202);
+  }
+  for (let index = 0; index < 100; index++) {
+    const member = await env.http('/api/access', { actor: 'member' });
+    if (member.body.video.used === 4) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal((await env.http('/api/access', { actor: 'member' })).body.video.used, 4);
+});
