@@ -1,16 +1,22 @@
 [Unit]
 Description=LumaVision
-Wants=network-online.target
-After=network-online.target
+Wants=network-online.target lumavision-muse-protocol.service
+After=network-online.target lumavision-muse-protocol.service
 
 [Service]
 Type=simple
 User=lumavision
 Group=lumavision
+SupplementaryGroups=lumavision-ipc
 WorkingDirectory=/opt/lumavision
 EnvironmentFile=/etc/lumavision/lumavision.env
 Environment=LUMA_STORAGE_ROOT=/var/lib/lumavision
 Environment=LUMA_FFMPEG=/usr/bin/ffmpeg
+EnvironmentFile=-/etc/lumavision/muse-protocol.env
+Environment=LUMA_MUSE_PROTOCOL_URL=http://127.0.0.1:18421
+Environment=LUMA_MUSE_IPC_ROOT=/var/lib/lumavision-muse-ipc
+Environment=LUMA_MUSE_IPC_GROUP_SHARED=1
+ReadWritePaths=-/var/lib/lumavision-muse-ipc
 ExecStart=/usr/local/bin/node /opt/lumavision/server.mjs
 StateDirectory=lumavision
 StateDirectoryMode=0700

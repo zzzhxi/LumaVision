@@ -1,0 +1,31 @@
+[Unit]
+Description=LumaVision Muse Protocol Service
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/lumavision/muse-protocol.env
+
+[Service]
+Type=simple
+User=lumavision-muse
+Group=lumavision-ipc
+EnvironmentFile=/etc/lumavision/muse-protocol.env
+ExecStart=/usr/local/bin/muse-protocol-service --listen 127.0.0.1:18421 --ipc-root /var/lib/lumavision-muse-ipc --max-concurrent-turns 8 --group-readable
+ExecStartPost=/usr/local/bin/muse-protocol-service --wait-ready 127.0.0.1:18421 --wait-timeout-secs 15
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/lumavision-muse-ipc
+MemoryHigh=192M
+MemoryMax=256M
+LimitNOFILE=4096
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target
