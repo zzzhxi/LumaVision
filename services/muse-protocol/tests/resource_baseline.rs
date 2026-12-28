@@ -643,6 +643,18 @@ async fn stage3_resource_peak_and_fd_zero_leak_baseline() {
   drop(client);
   println!("FDs before dropping HTTP load generator: {before_drop}");
   tokio::time::sleep(Duration::from_millis(300)).await;
+  // Only completed sessions may still have parked sockets (1 + 4 downloads,
+  // 8 distinct upload sessions). Neither cancellation may park.
+  let after_drop = read_proc_metrics(pid).2;
+  let completed_sessions = 1 + 4 + 8;
+  // The service parks successful Noise sessions for 30 seconds. Require
+  // expiry during true idle time, without another request to trigger cleanup.
+  for _ in 0..400 {
+    if read_proc_metrics(pid).2 <= idle_fd + 2 {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
   let (post_cancel_rss, post_cancel_hwm, post_cancel_fd) = read_proc_metrics(pid);
   let ipc_leftover = fs::read_dir(&ipc_root).unwrap().count();
   assert_eq!(ipc_leftover, 0, "muse-ipc must have zero leftover dirs");
@@ -657,6 +669,10 @@ async fn stage3_resource_peak_and_fd_zero_leak_baseline() {
     "postCancel": { "rssKiB": post_cancel_rss, "hwmKiB": post_cancel_hwm, "fd": post_cancel_fd, "ipcLeftover": ipc_leftover }
   });
   println!("STAGE3_BASELINE_JSON={report}");
+  assert!(
+    after_drop <= idle_fd + completed_sessions,
+    "unexpected open FDs after cancellation: idle={idle_fd}, after_drop={after_drop}"
+  );
   // Assert no FD leak (allow <= 2 pooled idle keep-alive sockets tolerance)
   assert!(
     post_cancel_fd <= idle_fd + 2,

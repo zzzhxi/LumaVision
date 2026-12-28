@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PARKED_NOISE_TTL: Duration = Duration::from_secs(30);
@@ -39,6 +39,22 @@ pub(crate) struct NoisePool {
 }
 
 impl NoisePool {
+  pub(crate) fn new() -> Arc<Self> {
+    let pool = Arc::new(Self::default());
+    // Expire parked sockets even when no more requests arrive. The timer
+    // must not keep the router (or its idle connections) alive.
+    let weak = Arc::downgrade(&pool);
+    tokio::spawn(async move {
+      loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let Some(pool) = weak.upgrade() else { return };
+        let mut map = pool.entries.lock().unwrap_or_else(|e| e.into_inner());
+        Self::sweep(&mut map, Instant::now());
+      }
+    });
+    pool
+  }
+
   fn sweep(map: &mut HashMap<[u8; 32], (Noise, Instant)>, now: Instant) {
     map.retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= PARKED_NOISE_TTL);
   }

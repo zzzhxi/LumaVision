@@ -213,7 +213,7 @@ pub(crate) fn router(config: Config, token: &str, max: usize) -> Router {
     key: Sha256::digest(format!("Bearer {token}")).into(),
     turn_slots: Arc::new(Semaphore::new(max)),
     ops_slots: Arc::new(Semaphore::new(ops_max)),
-    pool: Arc::new(protocol_muse::NoisePool::default()),
+    pool: protocol_muse::NoisePool::new(),
   };
   let health = {
     let turn_slots = app.turn_slots.clone();
