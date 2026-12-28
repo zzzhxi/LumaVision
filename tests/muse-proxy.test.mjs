@@ -890,12 +890,18 @@ test('accounts modal proxy UI works on desktop and narrow viewports and preserve
 
   await withBrowser(root, base, cookie, async (page, until) => {
     for (const [w, h] of [[1280, 900], [390, 844]]) {
+      await app.museChat.accounts.recordVideoOutcome(aid, { state: w === 1280 ? 'weekly_limit' : 'daily_limit' });
+      assert.equal((await app.museChat.accounts.getPublic(aid)).videoStatus.state, w === 1280 ? 'weekly_limit' : 'daily_limit');
       await page.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile: w < 600 });
-      await page.send('Page.navigate', { url: `${base}/#admin/muse` });
+      // A hash-only navigation can retain the prior modal and its old route snapshot.
+      await page.send('Page.navigate', { url: `${base}/?viewport=${w}#admin/muse` });
+      await until(() => page.js(`location.search === '?viewport=${w}'`), 'new viewport page loaded');
       await until(() => page.js("Boolean(document.querySelector('[data-action=\"admin-muse-chat-accounts\"]'))"), 'admin button visible');
       await page.js("document.querySelector('[data-action=\"admin-muse-chat-accounts\"]').click()");
       await until(() => page.js("Boolean(document.querySelector('[data-mc-default-proxy]'))"), 'default proxy select visible');
       await until(() => page.js("Boolean(document.querySelector('[data-mc-default-proxy]:enabled option[value=px-a]'))"), 'default proxy catalogue loaded');
+      await until(() => page.js("Boolean(document.querySelector('.mc-account-card .mc-account-route-info'))"), 'account card visible');
+      await until(() => page.js(`document.querySelector('.mc-account-card .mc-account-route-info')?.innerText.includes('${w === 1280 ? '视频周额度已用尽' : '视频日额度已用尽'}')`), `video quota label visible at ${w}px`);
 
       // Ensure no horizontal overflow
       const overflow = await page.js('(() => { const d = document.querySelector("#generation-settings"); return d.scrollWidth > d.clientWidth + 2; })()');

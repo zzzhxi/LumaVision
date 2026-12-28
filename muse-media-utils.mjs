@@ -708,14 +708,33 @@ const VIDEO_SUBJECT_RE = /(?:视频生成|生成视频|制作视频|视频创作
 const REGION_BLOCKED_RE = /(?:(?:在)?(?:您|你)?(?:当前|所在)?(?:地区|区域|国家)暂?(?:不可用|不支持|无法使用|未开放)|受(?:所在)?地区限制|地区限制|(?:not|no\s+longer)\s+(?:yet\s+)?(?:available|supported)\s+in\s+your\s+(?:region|country|area|location)|unavailable\s+in\s+your\s+(?:region|country|area|location)|geo[- ]?restricted|regional\s+restrictions?)/i;
 const META_DISCUSSION_RE = /(?:例如|比如|举例|意思是|for\s+example|if\s+you\s+see|means\s+that|when\s+a\s+user)/i;
 
-export function isVideoRegionBlockedReply(text) {
-  if (!text || typeof text !== 'string') return false;
+export const VIDEO_LIMITS = {
+  video_daily_limit: { state: 'daily_limit', note: 'Muse 视频日额度已用尽。' },
+  video_weekly_limit: { state: 'weekly_limit', note: 'Muse 视频周额度已用尽。' },
+  video_limit: { state: 'video_limit', note: 'Muse 视频额度已用尽。' },
+  video_region_blocked: { state: 'region_blocked', note: 'Muse 视频生成受地区限制。' }
+};
+
+// A short assistant notice is a diagnostic only. Never change account availability from text.
+export function videoLimitNotice(text) {
+  if (!text || typeof text !== 'string') return null;
   const trimmed = text.trim();
-  if (!trimmed || trimmed.length > 600) return false;
-  if (trimmed.includes('```') || /(?:^|\n)\s*>/.test(trimmed)) return false;
-  if (/[?？]\s*$/.test(trimmed)) return false;
-  if (META_DISCUSSION_RE.test(trimmed)) return false;
-  return VIDEO_SUBJECT_RE.test(trimmed) && REGION_BLOCKED_RE.test(trimmed);
+  if (!trimmed || trimmed.length > 600 || META_DISCUSSION_RE.test(trimmed) ||
+      /[`“”「」"？?]|(?:^|\n)\s*>|翻译|解释|并未|尚未|没有达到|not (?:yet )?reached/i.test(trimmed)) return null;
+  if (VIDEO_SUBJECT_RE.test(trimmed) && REGION_BLOCKED_RE.test(trimmed)) return VIDEO_LIMITS.video_region_blocked;
+  // A negated limit must not overwrite the last observed video status.
+  if (/(?:未|没(?:有)?|并非|不是)\s*(?:已(?:经)?\s*)?(?:用尽|用完|耗尽|不足|达到|超过|触及|达上限)/.test(trimmed) ||
+      /(?:\bnot\b|n['’]t\b|\bnever\b)\s+(?:(?:yet|been|already|fully)\s+)*(?:reached|exhausted|exceeded|out of)\b/i.test(trimmed)) return null;
+  const videoQuota = /视频(?:生成)?(?:数量|次数|额度|配额|上限)|video (?:generation )?(?:limit|quota|budget)/i;
+  if (!/^(?:video_(?:weekly_|daily_)?(?:budget|quota)_exhausted)$/i.test(trimmed) &&
+      !(videoQuota.test(trimmed) && /用尽|用完|耗尽|不足|(?:达到|达到过|已达|超过|触及).{0,18}上限|reached|exhausted|exceeded|out of/i.test(trimmed))) return null;
+  if (/每周|本周|周额度|近\s*7\s*天|过去\s*7\s*天|weekly|7[ -]days?/i.test(trimmed)) return VIDEO_LIMITS.video_weekly_limit;
+  if (/每日|每天|今日|今天|日额度|24\s*小时|daily|today|24[ -]hours?/i.test(trimmed)) return VIDEO_LIMITS.video_daily_limit;
+  return VIDEO_LIMITS.video_limit;
+}
+
+export function isVideoRegionBlockedReply(text) {
+  return videoLimitNotice(text)?.state === 'region_blocked';
 }
 
 export function referenceFileName(value) {

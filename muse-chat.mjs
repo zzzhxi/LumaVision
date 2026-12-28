@@ -17,7 +17,8 @@ import {
   MuseProtocolUnavailableError,
   MuseQuotaExhaustedError,
   MuseRateLimitError,
-  isVideoRegionBlockedReply,
+  VIDEO_LIMITS,
+  videoLimitNotice,
   museSideThreadUrl,
   readVideoDuration,
   referenceFileName,
@@ -105,6 +106,7 @@ const MAX_CONCURRENT_PROBES = 2;
 const PROBE_ALLOWED_KEYS = new Set(['mode', 'proxyId']);
 
 function failureKindForError(err) {
+  if (Object.hasOwn(VIDEO_LIMITS, err?.code)) return err.code;
   if (err instanceof MuseProtocolUnavailableError) return 'protocol_unavailable';
   if (err instanceof MuseAuthError) return 'auth';
   if (err instanceof MuseQuotaExhaustedError || err?.code === 'muse_quota_exhausted') return 'quota';
@@ -246,6 +248,18 @@ export function createMuseChat(storageRoot, {
   const turnSkillsRoot = join(chatDir, 'turn-skills');
 
   const proxyStore = createMuseProxyStore(storageRoot, { ...(proxyOptions || {}), now });
+  async function recordVideoStatus(account, delivered, missing, hidden, text) {
+    const outcome = delivered
+      ? { state: 'delivered', note: hidden > 0 ? '上游已交付视频（因本地额度已隐藏）' : '本轮已交付有效视频' }
+      : missing
+        ? { state: 'delivery_error', note: '检测到视频附件但读取或校验失败' }
+        : videoLimitNotice(text);
+    if (!outcome) return;
+    await accounts.recordVideoOutcome(account.id, {
+      ...outcome, route: account.route, sessionGen: account.session_gen || 0
+    }).catch(error => console.error('Muse 视频状态保存失败', error.code || error.name));
+  }
+
   const accounts = createMuseAccounts(storageRoot, {
     fetchImpl: sessionFetch,
     proxyStore,
@@ -2312,28 +2326,7 @@ export function createMuseChat(storageRoot, {
         }
         const hasVideoDelivered = deliveredAttachments.some(a => a.type === 'video') || hiddenVideos > 0;
         const hasVideoError = (result.missingVideo || 0) > 0 || extraMissingVideo > 0 || (result.missingByStage?.video_preview || 0) > 0;
-        if (hasVideoDelivered) {
-          await accounts.recordVideoOutcome(currentAccount.id, {
-            state: 'delivered',
-            note: hiddenVideos > 0 ? '上游已交付视频（因本地额度已隐藏）' : '本轮已交付有效视频',
-            route: currentAccount.route,
-            sessionGen: currentAccount.session_gen || 0
-          }).catch(() => {});
-        } else if (hasVideoError) {
-          await accounts.recordVideoOutcome(currentAccount.id, {
-            state: 'delivery_error',
-            note: '检测到视频附件但读取或校验失败',
-            route: currentAccount.route,
-            sessionGen: currentAccount.session_gen || 0
-          }).catch(() => {});
-        } else if (isVideoRegionBlockedReply(result.text)) {
-          await accounts.recordVideoOutcome(currentAccount.id, {
-            state: 'region_blocked',
-            note: 'Muse 回复提示视频生成受地区限制',
-            route: currentAccount.route,
-            sessionGen: currentAccount.session_gen || 0
-          }).catch(() => {});
-        }
+        await recordVideoStatus(currentAccount, hasVideoDelivered, hasVideoError, hiddenVideos, result.text);
       } finally {
         await clearTurnSkills(turnSkillDir);
         if (result?.downloadDir) {
@@ -2669,6 +2662,10 @@ export function createMuseChat(storageRoot, {
                   rotatedOps: err.rotatedOps,
                   expectedCookieRev: err.expectedCookieRev ?? expectedCookieRev
                 });
+              } else if (Object.hasOwn(VIDEO_LIMITS, err?.code)) {
+                await accounts.recordVideoOutcome(currentAccount.id, {
+                  ...VIDEO_LIMITS[err.code], route: frozenRoute, sessionGen: currentAccount.session_gen || 0
+                });
               } else if (err?.code === 'pending_approval') {
                 accounts.markGatewayCooldown?.(currentAccount.id, 120);
                 await accounts.recordOutcome(currentAccount.id, {
@@ -2898,28 +2895,7 @@ export function createMuseChat(storageRoot, {
 
         const hasVideoDelivered = deliveredAttachments.some(a => a.type === 'video') || hiddenVideos > 0;
         const hasVideoError = (result.missingVideo || 0) > 0 || extraMissingVideo > 0;
-        if (hasVideoDelivered) {
-          await accounts.recordVideoOutcome(currentAccount.id, {
-            state: 'delivered',
-            note: hiddenVideos > 0 ? '上游已交付视频（因本地额度已隐藏）' : '本轮已交付有效视频',
-            route: currentAccount.route,
-            sessionGen: currentAccount.session_gen || 0
-          }).catch(() => {});
-        } else if (hasVideoError) {
-          await accounts.recordVideoOutcome(currentAccount.id, {
-            state: 'delivery_error',
-            note: '检测到视频附件但读取或校验失败',
-            route: currentAccount.route,
-            sessionGen: currentAccount.session_gen || 0
-          }).catch(() => {});
-        } else if (isVideoRegionBlockedReply(result.text)) {
-          await accounts.recordVideoOutcome(currentAccount.id, {
-            state: 'region_blocked',
-            note: 'Muse 回复提示视频生成受地区限制',
-            route: currentAccount.route,
-            sessionGen: currentAccount.session_gen || 0
-          }).catch(() => {});
-        }
+        await recordVideoStatus(currentAccount, hasVideoDelivered, hasVideoError, hiddenVideos, result.text);
       } finally {
         if (!threadFinalized) {
           await withThreadLock(threadId, async () => {

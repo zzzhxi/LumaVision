@@ -330,16 +330,6 @@ async fn stream(
       return Ok(());
     }
     let msg: Value = serde_json::from_str(raw).map_err(|_| GATEWAY)?;
-    if let Some(code) = msg["error"].as_str() {
-      return Err(match code {
-        "cvm_required" => "cvm_required",
-        "waf_blocked" => "waf_blocked",
-        "auth_expired" => "auth_expired",
-        "quota_exhausted" => "quota_exhausted",
-        "rate_limited" => "rate_limited",
-        _ => GATEWAY,
-      });
-    }
     let payload = msg.get("payload").unwrap_or(&msg);
     let ev = msg["event"]
       .as_str()
@@ -377,6 +367,26 @@ async fn stream(
         return Ok(());
       }
       return Err("unmatched");
+    }
+    if let Some(code) = msg["error"]
+      .as_str()
+      .or_else(|| msg["error"]["code"].as_str())
+    {
+      if let Some(reason) = crate::protocol_client::video_restriction(code).or_else(|| {
+        msg["error"]["message"]
+          .as_str()
+          .and_then(crate::protocol_client::video_restriction)
+      }) {
+        return Err(reason);
+      }
+      return Err(match code {
+        "cvm_required" => "cvm_required",
+        "waf_blocked" => "waf_blocked",
+        "auth_expired" => "auth_expired",
+        "quota_exhausted" => "quota_exhausted",
+        "rate_limited" => "rate_limited",
+        _ => GATEWAY,
+      });
     }
     if matches!(ev, "heartbeat" | "ping") {
       let _ = events.try_send(Ok(

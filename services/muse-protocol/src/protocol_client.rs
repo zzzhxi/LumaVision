@@ -47,6 +47,106 @@ pub fn status(code: u64) -> Result<()> {
   }
 }
 
+pub fn video_restriction(text: &str) -> Option<&'static str> {
+  let s = text.to_ascii_lowercase();
+  let has = |terms: &[&str]| terms.iter().any(|term| s.contains(term));
+  if !has(&[
+    "video",
+    "视频",
+    "media_daily_budget_exhausted",
+    "media_weekly_budget_exhausted",
+  ]) {
+    return None;
+  }
+  if has(&[
+    "region_blocked",
+    "region_not_supported",
+    "unsupported_region",
+    "not available in your region",
+    "not available in your country",
+    "not supported in your region",
+    "unavailable in your region",
+    "unavailable in your country",
+    "not supported in your country",
+    "地区不支持",
+    "地区不可用",
+    "地区暂不可用",
+    "地区限制",
+  ]) {
+    return Some("video_region_blocked");
+  }
+  if has(&[
+    "concurrency",
+    "rate limit",
+    "rate_limit",
+    "并发",
+    "请求频率",
+  ]) {
+    return None;
+  }
+  if !has(&[
+    "budget_exhausted",
+    "budget_exceeded",
+    "quota_exceeded",
+    "quota exhausted",
+    "quota has been exhausted",
+    "daily_limit",
+    "weekly_limit",
+    "limit_exhausted",
+    "quota_exhausted",
+    "limit_reached",
+    "limit_exceeded",
+    "out of credits",
+    "insufficient credits",
+    "额度不足",
+    "已用尽",
+    "耗尽",
+    "用完",
+    "达到上限",
+    "已达上限",
+    "生成数量上限",
+    "quota exceeded",
+    "reached your",
+    "video limit reached",
+    "video generation limit reached",
+    "weekly limit",
+    "daily limit",
+  ]) && s.trim() != "video_limit"
+  {
+    return None;
+  }
+  Some(
+    if has(&[
+      "weekly",
+      "7 days",
+      "7-day",
+      "每周",
+      "本周",
+      "周额度",
+      "7天",
+      "7 天",
+    ]) {
+      "video_weekly_limit"
+    } else if has(&[
+      "daily",
+      "today",
+      "24 hour",
+      "24-hour",
+      "每天",
+      "每日",
+      "今日",
+      "今天",
+      "日额度",
+      "24小时",
+      "24 小时",
+    ]) {
+      "video_daily_limit"
+    } else {
+      "video_limit"
+    },
+  )
+}
+
 // A 429 alone usually means concurrency or request-rate throttling, not weekly quota depletion.
 // Only classify as quota_exhausted when the upstream body carries explicit quota-depletion evidence.
 // Never forward the upstream body to the caller or log it.
@@ -76,6 +176,16 @@ pub fn rate_limit_reason(body: &str) -> &'static str {
     }
   } else {
     texts.push(trimmed.to_ascii_lowercase());
+  }
+  let mut video = None;
+  for reason in texts.iter().filter_map(|s| video_restriction(s)) {
+    if reason != "video_limit" {
+      return reason;
+    }
+    video = Some(reason);
+  }
+  if let Some(reason) = video {
+    return reason;
   }
   let is_quota = texts.iter().any(|s| {
     s.contains("quota_exhausted")

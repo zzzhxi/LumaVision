@@ -1,13 +1,14 @@
 import { mkdir, readdir, readFile, stat, unlink } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { HttpError } from './storage.mjs';
-import { EXT_TO_MIME, museSideThreadUrl } from './muse-media-utils.mjs';
+import { EXT_TO_MIME, VIDEO_LIMITS, museSideThreadUrl } from './muse-media-utils.mjs';
 
 export const MUSE_MEDIA_NAME_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[a-z0-9]{2,5}$/;
 const RUN_ID_RE = /^m(?:turn|sync)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const DELETION_ID_RE = /^mdelete-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const terminal = new Set(['completed', 'failed', 'cancelled']);
 const reasons = {
+  ...Object.fromEntries(Object.entries(VIDEO_LIMITS).map(([code, value]) => [code, value.note])),
   auth: 'Muse 账号会话失效',
   quota: 'Muse 官网额度已用尽',
   rate_limit: 'Muse 上游请求频率或并发受限',

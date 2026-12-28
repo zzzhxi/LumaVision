@@ -343,6 +343,17 @@ async fn upstream(listener: &TcpListener, case: &str, c: &Calls) {
             .await;
           return;
         }
+        if case == "video_message" {
+          peer
+            .reply(
+              id,
+              Some(200),
+              b"{\"error\":{\"code\":\"video_weekly_budget_exhausted\"}}\n",
+              true,
+            )
+            .await;
+          return;
+        }
         if case.starts_with("startup_chat") && (attempt == 0 || case == "startup_chat_exhausted") {
           let heartbeat = if case == "startup_chat_bad_heartbeat" {
             "data: {\"event\":\"heartbeat\",\"ts\":{\"accepted\":true}}\n"
@@ -1252,6 +1263,7 @@ async fn review_lists_and_activity_do_not_bypass_completion_checks() {
     ("mixed_review", "pending_approval"),
     ("approval_conflict", "pending_approval"),
     ("review_more", "pending_approval"),
+    ("video_message", "video_weekly_limit"),
     ("review_event", "pending_approval"),
     ("nested_review", "pending_approval"),
     ("closed_review", "complete"),

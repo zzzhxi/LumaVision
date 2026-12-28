@@ -1085,6 +1085,87 @@ async function protocolReviewFixture(t, overrides = {}) {
   };
 }
 
+test('视频限额与地区错误只更新视频状态，保留账号、文字对话与原有会话', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'luma-video-status-'));
+  const user = makeFakeUser();
+  let error = 'video_weekly_limit';
+  let sessions = 0;
+  let sends = 0;
+  const server = await startMockProtocolServer(async (url, body, res) => {
+    if (url === '/v1/sessions/create') {
+      sessions++;
+      return res.end(JSON.stringify({ sessionId: 'video-session' }));
+    }
+    if (url === '/v1/turns/sync') {
+      return res.end(JSON.stringify({ replies: body.pendingRequests.map(p => ({ requestNodeId: p.requestNodeId, text: '同步完成', media: [] })) }));
+    }
+    if (url === '/v1/turns/stream') {
+      sends++;
+      res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+      return res.end(JSON.stringify(error
+        ? { type: 'error', error, submissionState: 'submitted' }
+        : { type: 'complete', text: '文字回复正常', media: [], submissionState: 'submitted' }) + '\n');
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const chat = createMuseChat(root, {
+    generations: {}, isActiveUser: async id => id === user.id ? user : null,
+    driver: createMuseProtocolEngine(root, { baseUrl: server.baseUrl, token: TEST_TOKEN })
+  });
+  t.after(async () => {
+    await chat.close();
+    await server.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await chat.ready;
+  await chat.saveConfig({ enabled: true });
+  await chat.accounts.importAccounts({ mode: 'single', label: 'video', cookieText: 'hatch_sess=video-test' });
+  const thread = await chat.createThread(user);
+  for (const [code, state] of [['video_weekly_limit', 'weekly_limit'], ['video_daily_limit', 'daily_limit'],
+    ['video_limit', 'video_limit'], ['video_region_blocked', 'region_blocked'], [null, 'region_blocked']]) {
+    error = code;
+    await chat.sendMessage(user, thread.id, { text: '测试' });
+    const done = await waitForThreadIdle(chat, user, thread.id);
+    const account = (await chat.accounts.list()).accounts[0];
+    assert.equal(done.status, 'idle');
+    assert.equal(account.quotaExhausted, false);
+    assert.equal(account.videoStatus.state, state);
+    if (code) assert.match(done.messages.at(-1).error, /视频/);
+    else assert.equal(done.messages.at(-1).text, '文字回复正常');
+  }
+  assert.equal(sessions, 1);
+  assert.equal(sends, 5);
+});
+
+test('视频正文提示不影响正常交付，不从引用、提问和普通额度说明推断视频状态', async t => {
+  let text;
+  const f = await protocolReviewFixture(t, {
+    async runTurn() { return { text, media: [], submissionState: 'submitted' }; }
+  });
+  for (const [reply, state] of [
+    ['例如“每周视频生成数量已达到上限”。', 'unverified'],
+    ['你的视频额度已用尽吗？', 'unverified'],
+    ['本周账号额度已用完。', 'unverified'],
+    ['你的视频额度未用尽。', 'unverified'],
+    ['Your daily video limit has not been reached.', 'unverified'],
+    ['你今天的视频额度还没有用完。', 'unverified'],
+    ["You haven't exceeded your weekly video quota.", 'unverified'],
+    ['你已达到每周视频生成数量上限。', 'weekly_limit'],
+    ['Your daily video quota is not yet exhausted.', 'weekly_limit'],
+    ['你今天的视频配额还没耗尽。', 'weekly_limit'],
+    ["You've reached your daily video generation limit.", 'daily_limit'],
+    ['视频生成在您当前地区暂不可用。', 'region_blocked']
+  ]) {
+    text = reply;
+    const done = await f.send();
+    assert.equal(done.messages.at(-1).text, text);
+    const account = await f.chat.accounts.getPublic((await f.read()).accountId);
+    assert.equal(account.videoStatus.state, state, text);
+    assert.equal(account.quotaExhausted, false);
+  }
+});
+
 test('首轮待核对继续绑定原账号，旧审批阻止新提交，ACK 跨轮保留', async t => {
   let sessions = 0;
   let sent = 0;

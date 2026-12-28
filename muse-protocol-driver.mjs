@@ -12,6 +12,7 @@ import {
   MuseProtocolUnavailableError,
   MuseQuotaExhaustedError,
   MuseRateLimitError,
+  VIDEO_LIMITS,
   museSideThreadUrl,
   referenceFileName,
   validateDeliveredMedia
@@ -354,6 +355,13 @@ function mapProtocolError(code, { submissionState, pendingVerification = false, 
       break;
     case 'quota_exhausted':
       err = new MuseQuotaExhaustedError('该 Muse 账号官网额度已用尽。');
+      break;
+    case 'video_limit':
+    case 'video_daily_limit':
+    case 'video_weekly_limit':
+    case 'video_region_blocked':
+      err = new MuseGenerationError(VIDEO_LIMITS[code].note);
+      err.code = code;
       break;
     case 'startup_not_ready':
       err = new MuseGenerationError('Muse 工作区仍在启动，请稍后重试。');

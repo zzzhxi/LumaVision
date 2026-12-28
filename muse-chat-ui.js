@@ -3603,6 +3603,9 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     const VIDEO_STATE_LABELS = {
       unverified: '未验证',
       delivered: '已交付',
+      daily_limit: '视频日额度已用尽',
+      weekly_limit: '视频周额度已用尽',
+      video_limit: '视频额度已用尽',
       region_blocked: '收到地区限制提示',
       delivery_error: '交付异常'
     };
@@ -3835,7 +3838,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         const videoLabel = VIDEO_STATE_LABELS[videoState] || '未验证';
         const videoChipClass = videoState === 'delivered'
           ? 'is-ok'
-          : (videoState === 'region_blocked' || videoState === 'delivery_error')
+          : videoState !== 'unverified'
             ? 'is-warn'
             : '';
         const cvmBadge = acc.protocolCvmBlocked

@@ -853,6 +853,44 @@ fn review_and_video_notices_gate_history_delivery() {
 }
 
 #[test]
+fn video_only_rejections_do_not_exhaust_general_quota() {
+  use crate::protocol_client::rate_limit_reason;
+  for (body, reason) in [
+    (
+      r#"{"error":{"code":"video_weekly_budget_exhausted","message":"quota_exhausted"}}"#,
+      "video_weekly_limit",
+    ),
+    ("视频额度已耗尽", "video_limit"),
+    ("video_weekly_limit", "video_weekly_limit"),
+    ("video_daily_limit", "video_daily_limit"),
+    ("video_limit", "video_limit"),
+    ("video_quota_exceeded", "video_limit"),
+    (
+      "Your weekly video quota has been exhausted.",
+      "video_weekly_limit",
+    ),
+    (
+      r#"{"code":"video_quota_exhausted","message":"You've reached your daily video limit."}"#,
+      "video_daily_limit",
+    ),
+    ("video_daily_budget_exhausted", "video_daily_limit"),
+    (
+      "Video generation is not available in your region.",
+      "video_region_blocked",
+    ),
+    ("weekly limit reached", "quota_exhausted"),
+    ("Video concurrency limit reached", "rate_limited"),
+    (
+      r#"{"code":"quota_exhausted","message":"Please retry your video later"}"#,
+      "quota_exhausted",
+    ),
+    ("too many requests", "rate_limited"),
+  ] {
+    assert_eq!(rate_limit_reason(body), reason, "{body}");
+  }
+}
+
+#[test]
 fn delivered_media_and_conditional_closing_text_never_trigger_pending_verification() {
   assert!(muse_text_promises_async_media("正在为你生成图片，请稍候…"));
   assert!(muse_text_promises_async_media("正在生成，请稍等"));
