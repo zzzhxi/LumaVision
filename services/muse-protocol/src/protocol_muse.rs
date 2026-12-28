@@ -26,7 +26,7 @@ use parsing::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -142,6 +142,19 @@ fn sanitize_upload_name(raw: &str, fallback: &str) -> String {
 
 // Limit peak in-flight JSON/base64 buffers across all sessions, independent of chat concurrency.
 static UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+static WHOLE_FILE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+const MAX_WHOLE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+fn upload_body(path: &str, bytes: &[u8], append: bool) -> Value {
+  let mut body = json!({
+    "path": path,
+    "overwrite": !append,
+    "append": append,
+    "create_parent": !append
+  });
+  body["data_base64"] = Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
+  body
+}
 
 async fn upload_attachments(
   conn: &mut Noise,
@@ -214,20 +227,30 @@ async fn upload_attachments(
           .map_err(|_| "input_unavailable")?;
       }
       remaining -= len;
-      let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes[..len]);
-      let reply = conn
-        .json(
-          0,
-          "/fs/write",
-          Some(json!({
-            "path": remote_path,
-            "data_base64": encoded,
-            "overwrite": chunk_idx == 0,
-            "append": chunk_idx > 0,
-            "create_parent": chunk_idx == 0
-          })),
-        )
-        .await?;
+      let body = upload_body(&remote_path, &bytes[..len], chunk_idx > 0);
+      let reply = match conn.json(0, "/fs/write", Some(body)).await {
+        Err("append_rejected") if chunk_idx > 0 && size <= MAX_WHOLE_FILE_BYTES => {
+          let _whole = WHOLE_FILE_SLOT
+            .acquire()
+            .await
+            .map_err(|_| "protocol_busy")?;
+          input.rewind().map_err(|_| "input_unavailable")?;
+          let mut whole = vec![0; size as usize];
+          input
+            .read_exact(&mut whole)
+            .map_err(|_| "input_unavailable")?;
+          let body = upload_body(&remote_path, &whole, false);
+          drop(whole);
+          remaining = 0;
+          confirmed_path = remote_path.clone();
+          conn
+            .json(0, "/fs/write", Some(body))
+            .await
+            .map_err(|e| if e == GATEWAY { "upload_failed" } else { e })?
+        }
+        Err("append_rejected") => return Err("upload_limit"),
+        other => other?,
+      };
       if let Some(p) = reply["path"]
         .as_str()
         .or_else(|| reply["result"]["path"].as_str())
@@ -235,6 +258,9 @@ async fn upload_attachments(
         .and_then(normalize_muse_daemon_rel_path)
       {
         confirmed_path = p;
+      }
+      if remaining == 0 {
+        break;
       }
     }
     if input.read(&mut [0u8; 1]).map_err(|_| "input_unavailable")? != 0 {

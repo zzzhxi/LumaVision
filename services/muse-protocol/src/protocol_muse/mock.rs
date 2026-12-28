@@ -190,7 +190,20 @@ async fn upstream(listener: &TcpListener, case: &str, c: &Calls) {
     let mut status = 200;
     let value = match path.as_str() {
       "/fs/write" => {
-        c.uploads.fetch_add(1, SeqCst);
+        let write = c.uploads.fetch_add(1, SeqCst);
+        if case.starts_with("append_") {
+          assert_eq!(body["append"], write == 1);
+          assert_eq!(body["overwrite"], write != 1);
+          if write == 1 || case == "append_first" || (write == 2 && case == "append_rejected") {
+            status = if case == "append_500" { 500 } else { 400 };
+          }
+          if write == 2 {
+            let decoded = base64::engine::general_purpose::STANDARD
+              .decode(body["data_base64"].as_str().unwrap())
+              .unwrap();
+            assert_eq!(decoded, vec![42; 150_000]);
+          }
+        }
         let p = body["path"].as_str().unwrap().to_owned();
         assert!(p.starts_with("workspace/user/files/"));
         assert!(body["data_base64"].as_str().is_some_and(|s| !s.is_empty()));
@@ -1061,6 +1074,38 @@ async fn rejects_symlinks() {
         .status(),
       400
     )
+  }
+}
+
+#[tokio::test]
+async fn append_fallback_only_replaces_small_files_on_later_400() {
+  for (case, size, writes) in [
+    ("append_ok", 150_000, 3),
+    ("append_first", 150_000, 1),
+    ("append_rejected", 150_000, 3),
+    ("append_500", 150_000, 2),
+    ("append_large", 8 * 1024 * 1024 + 1, 2),
+  ] {
+    let f = Fixture::new(case).await;
+    fs::write(f.path("input").join("ref.bin"), vec![42; size]).unwrap();
+    let mut body = input();
+    body["attachments"] =
+      json!([{"file":"ref.bin","name":"ref.bin","mime":"application/octet-stream"}]);
+    let v = f.call("turns/stream", body).await;
+    assert_eq!(f.calls.uploads.load(SeqCst), writes, "{case} {v}");
+    assert_eq!(
+      f.calls.submit.load(SeqCst),
+      usize::from(case == "append_ok")
+    );
+    assert_eq!(
+      v["submissionState"],
+      if case == "append_ok" {
+        "submitted"
+      } else {
+        "not_submitted"
+      }
+    );
+    assert_eq!(v["type"] == "complete", case == "append_ok");
   }
 }
 

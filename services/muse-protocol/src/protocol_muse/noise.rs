@@ -470,15 +470,31 @@ impl Noise {
 
   pub async fn json(&mut self, service: u64, path: &str, body: Option<Value>) -> Result<Value> {
     let mut buf = Vec::new();
+    let append = path == "/fs/write" && body.as_ref().is_some_and(|v| v["append"] == true);
+    let mut rejected = false;
     self
-      .request(service, path, body, None, |chunk| {
-        if buf.len() + chunk.len() > 4 * 1024 * 1024 {
-          return Err(GATEWAY);
-        }
-        buf.extend_from_slice(chunk);
-        Ok(())
-      })
+      .exchange(
+        service,
+        path,
+        body,
+        None,
+        |code| {
+          rejected = append && code == 400;
+          if rejected { Ok(()) } else { status(code) }
+        },
+        |chunk| {
+          if buf.len() + chunk.len() > 4 * 1024 * 1024 {
+            return Err(GATEWAY);
+          }
+          buf.extend_from_slice(chunk);
+          Ok(())
+        },
+      )
       .await?;
+    // Drain all error frames before a possible overwrite on this connection.
+    if rejected {
+      return Err("append_rejected");
+    }
     let value: Value = serde_json::from_slice(&buf).map_err(|_| GATEWAY)?;
     if value["ok"] == false || !value["error"].is_null() {
       return Err(GATEWAY);

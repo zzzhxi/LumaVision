@@ -203,6 +203,8 @@ async fn handle_noise_peer(
 
   let mut joined = Vec::new();
   let mut uploaded = 0usize;
+  let mut rejected_path = None;
+  let mut replaced = false;
   while let Some(Ok(msg)) = socket.next().await {
     if !msg.is_binary() {
       continue;
@@ -232,20 +234,43 @@ async fn handle_noise_peer(
     match path.as_str() {
       "/fs/write" => {
         use base64::Engine;
-        assert_eq!(body["append"], uploaded > 0);
         let data = base64::engine::general_purpose::STANDARD
           .decode(body["data_base64"].as_str().unwrap())
           .unwrap();
-        assert!(data.len() <= 128 * 1024 && data.iter().all(|b| *b == 0));
-        uploaded += data.len();
-        let bytes = send_reply(&mut transport, id, Some(200), b"{}", true);
+        assert!(data.iter().all(|b| *b == 0));
+        let mut status = 200;
+        if let Some(expected) = rejected_path.take() {
+          assert_eq!(body["path"], expected);
+          assert_eq!(body["overwrite"], true);
+          assert_eq!(body["append"], false);
+          assert_eq!(data.len(), 8 * 1024 * 1024);
+          assert!(!replaced);
+          replaced = true;
+          uploaded = data.len();
+        } else {
+          assert_eq!(body["append"], uploaded > 0);
+          assert!(data.len() <= 128 * 1024);
+          if uploaded > 0 && body["path"].as_str().unwrap().contains("/fallback_") {
+            status = 400;
+            rejected_path = Some(body["path"].clone());
+          } else {
+            uploaded += data.len();
+          }
+        }
+        let bytes = send_reply(&mut transport, id, Some(status), b"{}", true);
         if socket.send(Message::binary(bytes)).await.is_err() {
           return;
         }
       }
       "/chat/subscribe" => {
+        assert_eq!(replaced, body["session_id"] == "sess-98");
         if uploaded > 0 {
-          assert_eq!(uploaded, 40 * 1024 * 1024);
+          assert!(rejected_path.is_none());
+          let mb = if replaced { 8 } else { 40 };
+          assert_eq!(uploaded, mb * 1024 * 1024);
+          // A parked connection can carry the same session's next upload.
+          uploaded = 0;
+          replaced = false;
         }
         current_sid = body["session_id"].as_str().unwrap().to_owned();
         let bytes = send_reply(
@@ -547,6 +572,28 @@ async fn stage3_resource_peak_and_fd_zero_leak_baseline() {
     assert!(peak < 128 * 1024);
   }
 
+  // Measure a real append rejection at the exact whole-file limit.
+  let (fallback_id, mut fallback) = make_turn(98);
+  fs::File::create(ipc_root.join(&fallback_id).join("input/fallback.bin"))
+    .unwrap()
+    .set_len(8 * 1024 * 1024)
+    .unwrap();
+  fallback["attachments"] = json!([{"file":"fallback.bin","name":"fallback.bin"}]);
+  let reply = client
+    .post(format!("{base_url}/v1/turns/stream"))
+    .bearer_auth(TOKEN)
+    .json(&fallback)
+    .send()
+    .await
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+  let last: Value = serde_json::from_str(reply.lines().last().unwrap()).unwrap();
+  assert_eq!(last["type"], "complete", "{last}");
+  println!("8 MiB overwrite HWM={} KiB", read_proc_metrics(pid).1);
+  fs::remove_dir_all(ipc_root.join(fallback_id)).unwrap();
+
   let (cancel_id, mut cancel_body) = make_turn(99);
   let upload_path = ipc_root.join(&cancel_id).join("input/cancel.bin");
   fs::File::create(&upload_path)
@@ -644,9 +691,9 @@ async fn stage3_resource_peak_and_fd_zero_leak_baseline() {
   println!("FDs before dropping HTTP load generator: {before_drop}");
   tokio::time::sleep(Duration::from_millis(300)).await;
   // Only completed sessions may still have parked sockets (1 + 4 downloads,
-  // 8 distinct upload sessions). Neither cancellation may park.
+  // 8 distinct upload sessions and the overwrite). Neither cancellation may park.
   let after_drop = read_proc_metrics(pid).2;
-  let completed_sessions = 1 + 4 + 8;
+  let completed_sessions = 1 + 4 + 8 + 1;
   // The service parks successful Noise sessions for 30 seconds. Require
   // expiry during true idle time, without another request to trigger cleanup.
   for _ in 0..400 {

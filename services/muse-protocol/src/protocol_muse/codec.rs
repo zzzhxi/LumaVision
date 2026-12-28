@@ -144,11 +144,14 @@ pub(super) fn encrypt_noise_request(
     .uint(1, stream_id)
     .bytes(2, &app_bytes)
     .finish();
+  // Release each nested protobuf buffer before allocating the next one.
+  drop(app_bytes);
   let mut sr_writer = PbWriter::new();
   if service != 0 {
     sr_writer = sr_writer.uint(1, service);
   }
   let service_req = sr_writer.bytes(2, &service_frame).finish();
+  drop(service_frame);
 
   let total = service_req.len().div_ceil(MAX_NOISE_CHUNK).max(1);
   let chunk_id: u64 = rand::random();
