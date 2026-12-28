@@ -384,6 +384,9 @@ async fn stream(
       ));
       return Ok(());
     }
+    if matches!(ev, "review.requested" | "task_review_required") {
+      return Err("pending_approval");
+    }
     if !is_sub
       && ack_msg_id.is_none()
       && !is_muse_subagent_event(&msg, payload)
@@ -400,20 +403,20 @@ async fn stream(
     if ev == "agent.status" {
       if !subagent {
         let code = apply_root_agent_status_update(stream_state, payload);
+        if is_review_pending(&code) {
+          return Err("pending_approval");
+        }
         if debug {
           eprintln!(
             "[muse-proto-diag] root agent.status code={code:?} subagents={} saw_done={}",
             stream_state.active_subagent_count, stream_state.saw_message_done
           );
         }
-        if is_sub
-          && stream_state.saw_message_done
-          && !*last_done_pending
-          && is_muse_idle_activity(&code)
-          && stream_state.active_subagent_count == 0
-        {
-          *done = true;
-          return Ok(());
+        if stream_state.saw_message_done {
+          *done = !*last_done_pending
+            && is_muse_idle_activity(&code)
+            && !code.is_empty()
+            && stream_state.active_subagent_count == 0;
         }
       }
       let _ = events.try_send(Ok(
@@ -437,9 +440,12 @@ async fn stream(
         return Ok(());
       }
       stream_state.saw_message_done = true;
-      let pending_work =
-        muse_message_done_has_pending_work(&msg) || muse_turn_still_working(payload, stream_state);
-      *last_done_pending = pending_work;
+      // Only explicit unfinished work survives a subsequent root idle event.
+      *last_done_pending =
+        muse_message_done_has_pending_work(&msg) || muse_message_done_has_pending_work(payload);
+      let pending_work = *last_done_pending
+        || stream_state.active_subagent_count > 0
+        || is_muse_waiting_activity(&stream_state.last_activity_code);
       let active_on_sub = is_sub && is_muse_active_activity(&stream_state.last_activity_code);
       if pending_work || active_on_sub {
         *done = false;

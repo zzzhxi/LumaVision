@@ -16,6 +16,8 @@ LumaVision 对以下部分作了修改，原文件位于上游 `src-tauri/src/`�
 
 其余 HTTP、代理、文件交换、Cookie 日志、审批和模拟服务代码为本工程实现。未引入上游桌面程序、账号存储、扩展程序或数据库。
 
+2026-12-28 参考同一上游的 [f0d0800](https://github.com/ldjx7/multi-agent-account-manager/commit/f0d0800448e22aec4b6d856431eb2ebf9e381bd6)、[4ffe8ce](https://github.com/ldjx7/multi-agent-account-manager/commit/4ffe8ce3a036f6432904752b359d8f46d032fa7c) 和 [2b15268](https://github.com/ldjx7/multi-agent-account-manager/commit/2b1526897a472eca5ad75ee0cae4e8a2fad802be) 中的协议字段、活动状态、视频提示与测试样例。按本工程提交边界、审批检查及资源限制重新实现启动退避和分片上传回退，保留原始协议基线。
+
 ## Linux 依赖许可清单
 
 以下 168 个包版本取自 `Cargo.lock` 对应的 x86_64-unknown-linux-gnu 默认 `cargo tree`，包括开发和构建依赖。用 `cargo metadata --format-version 1 --filter-platform x86_64-unknown-linux-gnu` 按包名和版本核对清单。表中保留各包声明的许可证表达式。其他平台的锁文件条目未计入。分发二进制前还需按实际分发范围附带相应许可证和版权声明。

@@ -2672,7 +2672,7 @@ export function createMuseChat(storageRoot, {
               } else if (err?.code === 'pending_approval') {
                 accounts.markGatewayCooldown?.(currentAccount.id, 120);
                 await accounts.recordOutcome(currentAccount.id, {
-                  note: '检测到跨会话待审批工具操作，已短冷却账号，请在官网处理。'
+                  note: 'Muse 有待审批操作或暂时无法核实审批状态，账号已短暂冷却，请在官网核对。'
                 });
               } else if (err instanceof MuseAuthError) {
                 await accounts.recordOutcome(currentAccount.id, { ok: false, note: err.message });

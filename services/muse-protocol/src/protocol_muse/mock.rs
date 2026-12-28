@@ -288,7 +288,10 @@ async fn upstream(listener: &TcpListener, case: &str, c: &Calls) {
           peer.reply(id, Some(503), b"daemon starting", true).await;
           return;
         }
-        if case.starts_with("startup_chat") || case.starts_with("early_") {
+        if case.starts_with("activity_")
+          || case.starts_with("startup_chat")
+          || case.starts_with("early_")
+        {
           subscription = id;
           peer
             .reply(
@@ -333,6 +336,12 @@ async fn upstream(listener: &TcpListener, case: &str, c: &Calls) {
           }
           peer.reply(id, Some(200), b"{}", true).await;
           continue;
+        }
+        if case == "review_event" {
+          peer
+            .reply(id, Some(200), b"{\"event\":\"review.requested\"}\n", true)
+            .await;
+          return;
         }
         if case.starts_with("startup_chat") && (attempt == 0 || case == "startup_chat_exhausted") {
           let heartbeat = if case == "startup_chat_bad_heartbeat" {
@@ -379,6 +388,37 @@ async fn upstream(listener: &TcpListener, case: &str, c: &Calls) {
             .reply(id, Some(502), b"gateway not available", true)
             .await;
           return;
+        }
+        if case.starts_with("activity_") {
+          peer.reply(id, Some(200), b"{}", true).await;
+          let status = json!({"event":"agent.status","session_id":S,"request_node_id":N,"payload":{"activity_code":if case=="activity_tool" {"running_tool"} else {"generating"}}});
+          let mut done = json!({"event":"delta.message_done","session_id":S,"request_node_id":N});
+          if case == "activity_review" {
+            done["stop_reason"] = "needs_review".into();
+          }
+          let idle = json!({"event":"agent.status","session_id":S,"request_node_id":N,"payload":{"activity_code":"idle"}});
+          peer
+            .reply(
+              subscription,
+              None,
+              format!("{status}\n{done}\n{idle}\n").as_bytes(),
+              true,
+            )
+            .await;
+          continue;
+        }
+        if case == "busy_direct" {
+          let status = json!({"event":"agent.status","payload":{"activity_code":"rendering"}});
+          let done = json!({"event":"delta.message_done"});
+          peer
+            .reply(
+              id,
+              Some(200),
+              format!("{status}\n{done}\n").as_bytes(),
+              true,
+            )
+            .await;
+          continue;
         }
         if case == "cut" {
           return;
@@ -449,6 +489,20 @@ async fn upstream(listener: &TcpListener, case: &str, c: &Calls) {
         continue;
       }
       "/approvals" => {
+        if case == "earlier_denial" && c.submit.load(SeqCst) == 0 {
+          let mut past = approval_item();
+          past["status"] = "denied".into();
+          past["approval_id"] = "ap-old".into();
+          peer
+            .reply(
+              id,
+              Some(200),
+              json!({"approvals":[past]}).to_string().as_bytes(),
+              true,
+            )
+            .await;
+          continue;
+        }
         if c.submit.load(SeqCst) == 0 && case != "preexisting" {
           if !peer
             .reply(id, Some(200), br#"{"approvals":[]}"#, true)
@@ -465,12 +519,40 @@ async fn upstream(listener: &TcpListener, case: &str, c: &Calls) {
         if case == "500" {
           status = 500
         }
-        if case == "malformed" {
+        if matches!(case, "denied_call" | "approved_call_recheck") && c.approve.load(SeqCst) == 0 {
+          let mut open = approval_item();
+          open["status"] = "pending".into();
+          let mut past = open.clone();
+          past["approval_id"] = "ap-old".into();
+          if case == "denied_call" {
+            past["status"] = "denied".into();
+            json!({"approvals":[past,open]})
+          } else if n == 0 {
+            json!({"approvals":[open]})
+          } else {
+            past["status"] = "approved".into();
+            json!({"approvals":[open],"result":{"data":{"reviews":[past]}}})
+          }
+        } else if case == "approval_conflict" {
+          json!({"approvals":[approval_item()],"reviews":[{"approval_id":"ap-a","status":"ignored"}]})
+        } else if case == "review_more" {
+          json!({"approvals":[],"result":{"data":{"reviews":[],"has_more":true}}})
+        } else if case == "mixed_review" || case == "nested_review" {
+          let review = json!({"pending_reviews":[approval_item()]});
+          if case == "mixed_review" {
+            json!({"approvals":[],"pending_reviews":[approval_item()]})
+          } else {
+            json!({"approvals":[],"result":{"items":[], "data":review}})
+          }
+        } else if case == "closed_review" {
+          json!({"reviews":[{"approval_id":"past","status":"superseded"}]})
+        } else if case == "malformed" {
           json!({"unrecognized":[]})
         } else if (matches!(
           case,
           "approval"
             | "safe"
+            | "earlier_denial"
             | "mutation"
             | "conflict"
             | "old_node"
@@ -1161,6 +1243,47 @@ async fn rejects_symlinks() {
         .status(),
       400
     )
+  }
+}
+
+#[tokio::test]
+async fn review_lists_and_activity_do_not_bypass_completion_checks() {
+  for (case, expected) in [
+    ("mixed_review", "pending_approval"),
+    ("approval_conflict", "pending_approval"),
+    ("review_more", "pending_approval"),
+    ("review_event", "pending_approval"),
+    ("nested_review", "pending_approval"),
+    ("closed_review", "complete"),
+    ("activity_tool", "complete"),
+    ("activity_generating", "complete"),
+    ("activity_review", "pending_verification"),
+    ("busy_direct", "pending_verification"),
+  ] {
+    let f = Fixture::new(case).await;
+    let mut body = input();
+    body["autoApproveSafeTools"] = true.into();
+    let v = f.call("turns/stream", body).await;
+    assert_eq!(
+      v.get("error").unwrap_or(&v["type"]),
+      expected,
+      "{case}: {v}"
+    );
+    assert_eq!(f.calls.approve.load(SeqCst), 0);
+    assert_eq!(v.get("text").is_some(), expected == "complete");
+  }
+}
+
+#[tokio::test]
+async fn conflicting_call_receipts_block_even_on_the_final_approval_read() {
+  for case in ["denied_call", "approved_call_recheck", "earlier_denial"] {
+    let f = Fixture::new(case).await;
+    let mut body = input();
+    body["autoApproveSafeTools"] = true.into();
+    let v = f.call("turns/stream", body).await;
+    assert_eq!(f.calls.approve.load(SeqCst), 0, "{case}");
+    assert_eq!(v["error"], "pending_approval", "{case}: {v}");
+    assert!(v.get("text").is_none());
   }
 }
 

@@ -147,6 +147,7 @@ pub(super) fn history(hist: &Value, node: &str) -> Result<(String, Vec<MuseMedia
   let mut state = MuseStreamState::default();
   let mut busy = false;
   let mut tools = HashSet::new();
+  let mut seen_messages = HashSet::new();
   for e in &entries[idx + 1..] {
     let role = history_entry_role(e);
     if role == "user" {
@@ -195,18 +196,27 @@ pub(super) fn history(hist: &Value, node: &str) -> Result<(String, Vec<MuseMedia
       }
     }
     if role == "assistant" || role == "delta.message_done" {
-      state.new_bubble();
+      let id = muse_field(e, "message_id");
+      let pending =
+        muse_message_done_has_pending_work(payload) || muse_message_done_has_pending_work(e);
+      // A replay can add media or pending evidence, but cannot start another
+      // bubble and clear a later root activity or an unfinished tool call.
+      if id.is_some_and(|id| !seen_messages.insert(id)) {
+        busy |= pending;
+      } else {
+        state.new_bubble();
+        busy = pending;
+      }
       let text = muse_field(e, "display_text")
         .map(String::from)
         .or_else(|| payload.get("content").and_then(extract_muse_value_text))
         .unwrap_or_default();
       append_muse_bubble_text(
         &mut state,
-        muse_field(e, "message_id"),
+        id,
         &strip_muse_sandbox_markdown_placeholders(&text),
       );
       state.saw_message_done = true;
-      busy = muse_message_done_has_pending_work(payload);
     }
     linked.push(*e);
   }

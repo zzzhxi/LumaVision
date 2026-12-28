@@ -306,6 +306,31 @@ fn extract_variants_bracket_tags_subagent_and_history_turn_scoping() {
 
 #[test]
 fn waiting_for_subagents_and_multi_bubble_accumulation() {
+  for code in [
+    "thinking",
+    "working",
+    "processing",
+    "planning",
+    "rendering",
+    "generating",
+    "queued",
+    "busy",
+    "searching",
+    "reading",
+    "writing",
+    "browsing",
+    "running",
+  ] {
+    let mut state = MuseStreamState::default();
+    apply_root_agent_status_update(&mut state, &json!({"activity_code":code}));
+    assert!(muse_turn_still_working(&json!({}), &state), "{code}");
+    apply_root_agent_status_update(&mut state, &json!({"activity_code":"idle"}));
+    assert!(!muse_turn_still_working(&json!({}), &state), "{code}");
+    assert!(muse_turn_still_working(
+      &json!({"status":"pending_review"}),
+      &state
+    ));
+  }
   assert!(is_muse_active_activity("waiting_for_subagents"));
   assert!(is_muse_active_activity("working"));
   assert!(!is_muse_active_activity("idle"));
@@ -699,6 +724,132 @@ fn extract_daemon_payload_unwraps_plain_result() {
     "<html><body><h1>Clock</h1></body></html>"
   );
   assert_eq!(mime.as_deref(), Some("text/html"));
+}
+
+#[test]
+fn duplicate_completion_preserves_activity_and_pending_work_until_resolved() {
+  let mut h = json!({"session_id":"sid","messages":[
+    {"role":"user","node_id":"req"},
+    {"role":"assistant","message_id":"m1","content":"第一段"},
+    {"event":"agent.status","payload":{"activity_code":"rendering"}},
+    {"event":"delta.message_done","message_id":"m1","content":"第一段"}
+  ]});
+  assert!(matches!(
+    snapshot(&h, "sid", "req"),
+    Err("pending_verification")
+  ));
+  h["messages"][1]["content"] = "".into();
+  assert!(matches!(
+    snapshot(&h, "sid", "req"),
+    Err("pending_verification")
+  ));
+  h["messages"][2]["payload"]["activity_code"] = "idle".into();
+  assert_eq!(snapshot(&h, "sid", "req").unwrap().0, "第一段");
+  h["messages"][1]["content"] = "第一段".into();
+  h["messages"][1]["stop_reason"] = "tool_use".into();
+  assert!(matches!(
+    snapshot(&h, "sid", "req"),
+    Err("pending_verification")
+  ));
+  h["messages"][3]["message_id"] = "m2".into();
+  h["messages"][3]["content"] = "第二段".into();
+  assert_eq!(snapshot(&h, "sid", "req").unwrap().0, "第一段\n\n第二段");
+}
+
+#[test]
+fn task_approval_receipts_only_allow_delivery_on_unambiguous_terminal_status() {
+  for (part, pending) in [
+    (
+      json!({"type":"task_approval","status":"approved","pending":false}),
+      false,
+    ),
+    (json!({"type":"task_approval","status":"denied"}), false),
+    (
+      json!({"type":"task_approval","status":"approved","pending":true}),
+      true,
+    ),
+    (
+      json!({"type":"task_approval","status":"approved","pending":"false"}),
+      true,
+    ),
+    (
+      json!({"type":"task_approval","status":"pending","pending":false}),
+      true,
+    ),
+    (json!({"type":"task_approval","status":"unknown"}), true),
+    (json!({"type":"task_approval"}), true),
+  ] {
+    let h = json!({"session_id":"sid","messages":[
+      {"role":"user","node_id":"req"},
+      {"role":"assistant","content":"结果","transcript":{"messages":[{"role":"assistant","content":[part]}]}}
+    ]});
+    let result = snapshot(&h, "sid", "req");
+    if pending {
+      assert!(matches!(result, Err("pending_verification")), "{part}");
+    } else {
+      assert_eq!(result.unwrap().0, "结果", "{part}");
+    }
+  }
+  let mixed = json!({"transcript":{"messages":[{"role":"assistant","content":[
+    {"type":"task_approval","status":"approved","pending":false},
+    {"type":"task_approval","status":"pending"}
+  ]}]}});
+  assert!(muse_message_done_has_pending_work(&mixed));
+}
+
+#[test]
+fn review_and_video_notices_gate_history_delivery() {
+  let transcript =
+    |part: Value| json!({"transcript":{"messages":[{"role":"assistant","content":[part]}]}});
+  assert!(muse_message_done_has_pending_work(&transcript(
+    json!({"type":"review","status":"pending"})
+  )));
+  assert!(!muse_message_done_has_pending_work(&transcript(
+    json!({"type":"preview","status":"ready"})
+  )));
+  let mut h = json!({"session_id":"sid","messages":[{"role":"user","node_id":"req"},{"role":"assistant","content":"结果"}]});
+  for reason in [
+    "needs_review",
+    "pending_review",
+    "waiting_review",
+    "review_required",
+  ] {
+    for key in ["status", "stop_reason", "finish_reason"] {
+      h["messages"][1][key] = reason.into();
+      assert!(matches!(
+        snapshot(&h, "sid", "req"),
+        Err("pending_verification")
+      ));
+      h["messages"][1].as_object_mut().unwrap().remove(key);
+    }
+  }
+  for (text, pending) in [
+    (
+      "已开始参考附件图生成 5 秒竖屏视频，成片做好后我直接发你 MP4。",
+      true,
+    ),
+    ("已经停止生成，正在生成的视频已取消，不再生成。", false),
+    ("已取消上一条，正在生成新视频。", true),
+    ("已开始制作视频，稍后直接发你。", true),
+    ("已开始播放教学视频。", false),
+    ("如果需要，告诉我就可以开始生成视频。", false),
+    ("视频已取消，稍后发你取消凭证。", false),
+    ("已发你 MP4，请检查附件。", false),
+    ("这次已取消，不要再生成视频了。", false),
+    ("如果需要，成片做好后我直接发你 MP4。", false),
+    ("请解释「正在生成」这个词的意思。", false),
+    (
+      "The video was cancelled. I will not generate another one.",
+      false,
+    ),
+  ] {
+    h["messages"][1]["content"] = text.into();
+    assert_eq!(
+      matches!(snapshot(&h, "sid", "req"), Err("pending_verification")),
+      pending,
+      "{text}"
+    );
+  }
 }
 
 #[test]

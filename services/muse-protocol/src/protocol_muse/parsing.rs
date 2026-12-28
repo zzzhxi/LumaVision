@@ -454,6 +454,19 @@ pub(super) fn is_muse_waiting_activity(code: &str) -> bool {
       | "tool_use"
       | "tool_call"
       | "subagent_running"
+      | "thinking"
+      | "working"
+      | "processing"
+      | "planning"
+      | "rendering"
+      | "generating"
+      | "queued"
+      | "busy"
+      | "searching"
+      | "reading"
+      | "writing"
+      | "browsing"
+      | "running"
   )
 }
 
@@ -538,7 +551,20 @@ pub(super) fn parse_muse_transcript(raw: Option<&Value>) -> Option<Value> {
   }
 }
 
+pub(super) fn is_review_pending(code: &str) -> bool {
+  matches!(
+    code.trim().to_ascii_lowercase().as_str(),
+    "needs_review" | "pending_review" | "waiting_review" | "review_required"
+  )
+}
+
 pub(super) fn muse_message_done_has_pending_work(payload: &Value) -> bool {
+  if ["status", "stop_reason", "finish_reason"]
+    .iter()
+    .any(|key| payload[key].as_str().is_some_and(is_review_pending))
+  {
+    return true;
+  }
   let stop_reason = payload
     .get("stop_reason")
     .or_else(|| payload.get("finish_reason"))
@@ -619,10 +645,16 @@ pub(super) fn muse_message_done_has_pending_work(payload: &Value) -> bool {
               .unwrap_or("")
               .trim()
               .to_ascii_lowercase();
+            if ptype == "task_approval" {
+              return !crate::approval::is_terminal_status(&pstatus)
+                || p.get("pending").is_some_and(|v| v != false);
+            }
             if matches!(
               ptype.as_str(),
-              "approval" | "permission" | "egress_approval"
-            ) {
+              "approval" | "permission" | "egress_approval" | "pending_review"
+            ) || is_review_pending(&pstatus)
+              || (ptype == "review" && pstatus == "pending")
+            {
               return true;
             }
             if matches!(ptype.as_str(), "tool_use" | "tool_call" | "sub_agent") {
@@ -1874,6 +1906,11 @@ pub(super) fn muse_text_promises_async_media(text: &str) -> bool {
     "渲染完",
     "发到这里",
     "发到会话",
+    "开始生成",
+    "开始渲染",
+    "稍后发",
+  ];
+  const IN_PROGRESS: &[&str] = &[
     "这就生成",
     "这就去生成",
     "马上去生成",
@@ -1884,12 +1921,12 @@ pub(super) fn muse_text_promises_async_media(text: &str) -> bool {
     "正在给你生成",
     "正在渲染",
     "正在制作",
-    "开始生成",
-    "开始渲染",
+    "已开始制作视频",
+    "已开始生成",
+    "已开始渲染",
     "生成中",
     "渲染中",
     "排队中",
-    "稍后发",
   ];
   let status = lower.trim_start_matches([' ', '…', '⏳']);
   let english = ["generating", "rendering", "queued"].iter().any(|word| {
@@ -1932,15 +1969,42 @@ pub(super) fn muse_text_promises_async_media(text: &str) -> bool {
   ]
   .iter()
   .any(|w| lower.contains(w));
-  if english || (!quoted && STRONG_KEYWORDS.iter().any(|kw| lower.contains(kw))) {
+  if quoted {
+    return false;
+  }
+  // A cancellation can refer to an older request. Compare the last explicit
+  // action, so a later restart can still wait for its own output.
+  let latest = |words: &[&str]| words.iter().filter_map(|word| lower.rfind(word)).max();
+  let stopped = latest(&[
+    "停止生成",
+    "暂停生成",
+    "取消生成",
+    "不要生成",
+    "不要再生成",
+    "不再生成",
+    "先别生成",
+    "别再生成",
+    "已停止",
+    "已取消",
+    "喊停",
+    "先停",
+    "stop generating",
+    "stopped generating",
+    "cancelled",
+    "canceled",
+    "cancel generation",
+    "don't generate",
+    "do not generate",
+    "will not generate",
+  ]);
+  let active = latest(IN_PROGRESS);
+  if stopped.is_some() {
+    return active > stopped;
+  }
+  if english || active.is_some() {
     return true;
   }
-  const CONDITIONAL_OR_DONE_MARKERS: &[&str] = &[
-    "已为你",
-    "已给你",
-    "已经",
-    "已生成",
-    "已完成",
+  const CONDITIONAL: &[&str] = &[
     "如需",
     "如果需要",
     "如果你",
@@ -1956,13 +2020,35 @@ pub(super) fn muse_text_promises_async_media(text: &str) -> bool {
     "if you",
     "tell me",
   ];
-  if CONDITIONAL_OR_DONE_MARKERS
-    .iter()
-    .any(|marker| lower.contains(marker))
+  if latest(CONDITIONAL).is_some() {
+    return false;
+  }
+  if latest(STRONG_KEYWORDS).is_some() {
+    return true;
+  }
+  if latest(&[
+    "已发你",
+    "已发给你",
+    "已为你",
+    "已给你",
+    "已经",
+    "已生成",
+    "已完成",
+  ])
+  .is_some()
   {
     return false;
   }
   const SOFT_KEYWORDS: &[&str] = &[
+    "做好后我直接发",
+    "做好后直接发",
+    "生成好直接发",
+    "生成完发",
+    "稍后直接发",
+    "发你 mp4",
+    "发你mp4",
+    "发给你 mp4",
+    "发给你mp4",
     "直接生成",
     "给你生成",
     "为你生成",

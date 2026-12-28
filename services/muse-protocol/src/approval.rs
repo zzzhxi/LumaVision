@@ -101,7 +101,117 @@ pub fn classify<'a>(item: &'a Value, sid: &str, extra: &[String]) -> Result<&'a 
   choice.ok_or(BLOCK)
 }
 
-async fn pending(conn: &mut Noise) -> Result<Vec<Value>> {
+pub(crate) fn is_terminal_status(status: &str) -> bool {
+  matches!(
+    status,
+    "approved"
+      | "denied"
+      | "rejected"
+      | "resolved"
+      | "timed_out"
+      | "timeout"
+      | "cancelled"
+      | "canceled"
+      | "completed"
+      | "expired"
+      | "dismissed"
+      | "closed"
+      | "skipped"
+      | "ignored"
+      | "superseded"
+      | "stale"
+  )
+}
+
+// A response can contain several lists at once. Only legacy tool lists are
+// eligible for automatic decisions. Review records are always observation-only.
+fn collect_pending<'a>(
+  v: &'a Value,
+  out: &mut Vec<Value>,
+  ids: &mut HashSet<&'a str>,
+  receipts: &mut Vec<&'a Value>,
+  depth: usize,
+) -> Result<()> {
+  if depth > 2
+    || v.get("has_more").is_some_and(|more| more != false)
+    || !v["next_cursor"].is_null()
+    || !v["error"].is_null()
+    || v.get("ok").is_some_and(|ok| ok != true)
+  {
+    return Err(BLOCK);
+  }
+  let mut recognized = false;
+  for key in ["result", "data"] {
+    if let Some(nested) = v.get(key) {
+      collect_pending(nested, out, ids, receipts, depth + 1)?;
+      recognized = true;
+    }
+  }
+  let keys = [
+    "approvals",
+    "items",
+    "pending_approvals",
+    "pending",
+    "pending_reviews",
+    "reviews",
+    "task_approvals",
+    "tasks",
+  ];
+  let lists = keys
+    .into_iter()
+    .filter_map(|k| v.get(k).map(|list| (k, list)));
+  for (key, list) in lists.chain(v.is_array().then_some(("items", v))) {
+    recognized = true;
+    for item in list.as_array().ok_or(BLOCK)? {
+      if !item.is_object() || item.get("approval").is_some() || item.get("review").is_some() {
+        return Err(BLOCK);
+      }
+      let review = matches!(
+        key,
+        "pending_reviews" | "reviews" | "task_approvals" | "tasks"
+      );
+      let id = item
+        .get("approval_id")
+        .or_else(|| review.then(|| item.get("review_id").unwrap_or(&item["id"])))
+        .and_then(Value::as_str)
+        .filter(|id| valid_id(id))
+        .ok_or(BLOCK)?;
+      if !ids.insert(id) {
+        return Err(BLOCK);
+      }
+      if let Some(status) = item.get("status") {
+        match status.as_str().ok_or(BLOCK)? {
+          status
+            if is_terminal_status(status) && item.get("pending").is_none_or(|p| p == false) =>
+          {
+            receipts.push(item);
+            continue;
+          }
+          "pending" => (),
+          _ => return Err(BLOCK),
+        }
+      }
+      if review
+        || item.get("review_id").is_some()
+        || item.get("pending").is_some_and(|p| p != true)
+        || ["type", "kind"].iter().any(|key| {
+          item[key]
+            .as_str()
+            .is_some_and(|s| matches!(s, "review" | "pending_review" | "task_approval"))
+        })
+      {
+        return Err(BLOCK);
+      }
+      out.push(item.clone());
+    }
+  }
+  if !recognized {
+    return Err(BLOCK);
+  }
+  Ok(())
+}
+
+async fn pending(conn: &mut Noise, req: &Request, decisions: &mut Decisions) -> Result<Vec<Value>> {
   let debug = std::env::var_os("MUSE_PROTOCOL_DEBUG").is_some();
   let v = tokio::time::timeout(Duration::from_secs(2), conn.json(1, "/approvals", None))
     .await
@@ -122,24 +232,28 @@ async fn pending(conn: &mut Noise) -> Result<Vec<Value>> {
       v.is_array()
     );
   }
-  let list = v.get("result").unwrap_or(&v);
-  if [list, &v].iter().any(|obj| {
-    obj.get("has_more").is_some_and(|more| more != false)
-      || !obj["next_cursor"].is_null()
-      || !obj["error"].is_null()
-      || obj.get("ok").is_some_and(|ok| ok != true)
+  let mut arr = Vec::new();
+  let mut receipts = Vec::new();
+  collect_pending(&v, &mut arr, &mut HashSet::new(), &mut receipts, 0)?;
+  let mut closed_calls = HashSet::new();
+  for receipt in receipts {
+    if let Some(call) = receipt["call_id"].as_str().filter(|s| valid_id(s)) {
+      closed_calls.insert(call);
+      // Keep decisions for this turn even if the next poll drops its receipts.
+      if !req.request_node_id.is_empty() && receipt["request_node_id"] == req.request_node_id {
+        decisions.calls.insert(call.to_owned());
+      }
+    }
+  }
+  // A decision can be reissued under a different approval ID. Check the
+  // complete snapshot on every read, including the one just before /decide.
+  if arr.iter().any(|item| {
+    item["call_id"]
+      .as_str()
+      .is_some_and(|id| closed_calls.contains(id))
   }) {
     return Err(BLOCK);
   }
-  let arr = list
-    .get("approvals")
-    .or_else(|| list.get("items"))
-    .or_else(|| list.get("pending_approvals"))
-    .or_else(|| list.get("pending"))
-    .unwrap_or(list)
-    .as_array()
-    .cloned()
-    .ok_or(BLOCK)?;
   if debug {
     let statuses: Vec<&str> = arr
       .iter()
@@ -165,14 +279,14 @@ pub async fn check(
   allow: bool,
   decisions: &mut Decisions,
 ) -> Result<()> {
-  let items = pending(conn).await?;
+  let items = pending(conn, req, decisions).await?;
   if items.is_empty() {
     return Ok(());
   }
   if !allow || !req.auto_approve_safe_tools {
     return Err(BLOCK);
   }
-  if decisions.calls.len() + items.len() > 4 {
+  if decisions.approvals.len() + items.len() > 4 {
     return Err(BLOCK);
   }
   for item in &items {
@@ -181,14 +295,16 @@ pub async fn check(
       || item["request_node_id"] != req.request_node_id
       || item.get("status").is_some_and(|v| v != "pending")
       || !decisions.approvals.insert(item["approval_id"].to_string())
-      || !decisions.calls.insert(item["call_id"].to_string())
+      || !decisions
+        .calls
+        .insert(item["call_id"].as_str().ok_or(BLOCK)?.to_owned())
     {
       return Err(BLOCK);
     }
   }
   for (i, item) in items.iter().enumerate() {
     let decision = classify(item, &req.session_id, &req.extra_danger_keywords)?;
-    let current = pending(conn).await?;
+    let current = pending(conn, req, decisions).await?;
     if current != items[i..] {
       return Err(BLOCK);
     }
@@ -202,7 +318,7 @@ pub async fn check(
       return Err(BLOCK);
     }
   }
-  if !pending(conn).await?.is_empty() {
+  if !pending(conn, req, decisions).await?.is_empty() {
     return Err(BLOCK);
   }
   Ok(())
