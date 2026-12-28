@@ -4,11 +4,102 @@ use super::codec::*;
 use crate::protocol_client::{rate_limit_reason, status};
 use crate::types::*;
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 pub type Socket = WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+// Only a complete, explicit refusal on the matching first response can
+// establish that it is safe to replay a chat POST.
+fn startup_rejection(code: u64, ended: bool, bytes: &[u8]) -> bool {
+  if !ended || !matches!(code, 502 | 503) || bytes.len() > 8192 {
+    return false;
+  }
+  // Deserialize directly: Value collapses duplicate keys and can hide an ACK.
+  #[derive(Deserialize)]
+  #[serde(untagged, deny_unknown_fields)]
+  enum Detail {
+    // A named variant requires a map. A plain struct also accepts tuples.
+    Error {
+      code: String,
+      #[serde(default)]
+      message: String,
+    },
+  }
+  #[derive(Deserialize)]
+  #[serde(untagged, deny_unknown_fields)]
+  enum Refusal {
+    Direct {
+      code: String,
+      #[serde(default)]
+      ok: bool,
+      #[serde(default)]
+      message: String,
+    },
+    Nested {
+      error: Detail,
+      #[serde(default)]
+      ok: bool,
+      #[serde(default)]
+      message: String,
+    },
+  }
+  let startup_code = |s: &str| matches!(s, "startup_not_ready" | "daemon_starting");
+  let notice = |s: &str| startup_code(s) || s == "daemon starting";
+  let unambiguous = |s: &str| s.is_empty() || notice(s.trim());
+  match serde_json::from_slice(bytes) {
+    Ok(Refusal::Direct { code, ok, message }) => {
+      !ok && startup_code(&code) && unambiguous(&message)
+    }
+    Ok(Refusal::Nested {
+      error: Detail::Error {
+        code,
+        message: inner,
+      },
+      ok,
+      message,
+    }) => !ok && startup_code(&code) && unambiguous(&message) && unambiguous(&inner),
+    Err(_) => std::str::from_utf8(bytes).is_ok_and(|s| notice(s.trim())),
+  }
+}
+
+fn defer(queue: &mut std::collections::VecDeque<Vec<u8>>, frame: Vec<u8>) -> Result<()> {
+  if queue.len() >= 64 || queue.iter().map(Vec::len).sum::<usize>() + frame.len() > 1024 * 1024 {
+    return Err("pending_verification");
+  }
+  queue.push_back(frame);
+  Ok(())
+}
+
+fn only_heartbeats(bytes: &[u8]) -> bool {
+  #[derive(Deserialize)]
+  #[serde(deny_unknown_fields)]
+  struct Heartbeat {
+    event: String,
+    ts: Option<Value>,
+    timestamp: Option<Value>,
+  }
+  let Ok(text) = std::str::from_utf8(bytes) else {
+    return false;
+  };
+  text.ends_with('\n')
+    && text.lines().all(|line| {
+      let line = line.trim().strip_prefix("data:").unwrap_or(line).trim();
+      line.is_empty()
+        || line.starts_with(':')
+        || line.starts_with('{')
+          && serde_json::from_str::<Heartbeat>(line).is_ok_and(|msg| {
+            matches!(msg.event.as_str(), "heartbeat" | "ping")
+              && [msg.ts, msg.timestamp]
+                .iter()
+                .flatten()
+                .all(|v| v.is_number() || v.is_string())
+          })
+    })
+}
+
 pub struct Noise {
   socket: Socket,
   transport: snow::StatelessTransportState,
@@ -161,8 +252,11 @@ impl Noise {
       if code == 429 {
         return Err(rate_limit_reason(&String::from_utf8_lossy(bytes)));
       }
-      status(code)?;
       let ended = pb_get(&head, 4).and_then(|v| v.int) == Some(1);
+      if startup_rejection(code, ended, bytes) {
+        return Err("startup_not_ready");
+      }
+      status(code)?;
       if ended {
         self.sub_stream = None;
       } else {
@@ -211,6 +305,9 @@ impl Noise {
     let mut chat_first = true;
     let mut chat_submitted = false;
     let mut chat_ended = false;
+    // Subscribe can send progress before the POST response. Never announce
+    // submission from that channel until the matching chat response is accepted.
+    let mut early = std::collections::VecDeque::new();
     let interval = std::time::Duration::from_millis(1500);
     let hb_interval = std::time::Duration::from_secs(15);
     let mut next_poll = tokio::time::Instant::now() + interval;
@@ -254,6 +351,19 @@ impl Noise {
       let sr = pb_decode(&frame).map_err(|_| GATEWAY)?;
       let sf = nested(&sr, 1)?;
       let frame_stream = pb_get(&sf, 1).and_then(|f| f.int);
+      if chat_first && self.sub_stream.is_some() && frame_stream == self.sub_stream {
+        if let Ok(packet) = nested(&sf, 4) {
+          let bytes = pb_get(&packet, 1).and_then(|f| f.bytes).unwrap_or_default();
+          if early.is_empty()
+            && pb_get(&packet, 2).and_then(|f| f.int) != Some(1)
+            && only_heartbeats(bytes)
+          {
+            continue;
+          }
+        }
+        defer(&mut early, frame)?;
+        continue;
+      }
       if frame_stream == Some(chat_id) {
         let (done, ended) = if chat_first {
           let head = nested(&sf, 3)?;
@@ -266,8 +376,13 @@ impl Noise {
           if code == 429 {
             return Err(rate_limit_reason(&String::from_utf8_lossy(bytes)));
           }
+          if early.is_empty() && startup_rejection(code, ended, bytes) {
+            *submit = Submission::NotSubmitted;
+            return Err("startup_not_ready");
+          }
           status(code)?;
           *submit = Submission::Submitted;
+          self.deferred.append(&mut early);
           chat_submitted = true;
           chat_first = false;
           (on_chunk(false, bytes, ended)?, ended)
@@ -283,7 +398,11 @@ impl Noise {
         if ended {
           chat_ended = true;
         }
-        if done && chat_submitted && (chat_ended || self.sub_stream.is_some()) {
+        if done
+          && chat_submitted
+          && self.deferred.is_empty()
+          && (chat_ended || self.sub_stream.is_some())
+        {
           return Ok(());
         }
         if chat_ended && self.sub_stream.is_none() {
@@ -299,7 +418,7 @@ impl Noise {
             self.sub_stream = None;
           }
           let done = on_chunk(true, bytes, ended)?;
-          if done && chat_submitted {
+          if done && chat_submitted && self.deferred.is_empty() {
             return Ok(());
           }
           if chat_ended && self.sub_stream.is_none() {
@@ -411,12 +530,7 @@ impl Noise {
           && (frame_stream == self.polling_chat
             || self.sub_stream.is_some() && frame_stream == self.sub_stream)
         {
-          if self.deferred.len() >= 64
-            || self.deferred.iter().map(Vec::len).sum::<usize>() + frame.len() > 1024 * 1024
-          {
-            return Err("pending_verification");
-          }
-          self.deferred.push_back(frame);
+          defer(&mut self.deferred, frame)?;
           continue;
         }
         if self.sub_stream.is_some() && frame_stream == self.sub_stream {

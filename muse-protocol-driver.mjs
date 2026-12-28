@@ -355,6 +355,10 @@ function mapProtocolError(code, { submissionState, pendingVerification = false, 
     case 'quota_exhausted':
       err = new MuseQuotaExhaustedError('该 Muse 账号官网额度已用尽。');
       break;
+    case 'startup_not_ready':
+      err = new MuseGenerationError('Muse 工作区仍在启动，请稍后重试。');
+      err.code = code;
+      break;
     case 'protocol_busy':
       err = new MuseGenerationError('本地 Muse 协议服务并发已满，请稍后重试。');
       err.code = 'protocol_busy';

@@ -101,6 +101,8 @@
 ## 协议模式的恢复边界
 
 - 发送前检查待审批项。流中定期检查工具请求。仅当前会话和请求节点的白名单工具可按管理员设置批准一次，整轮最多 4 次。重复调用、选项冲突、版本变化与来源不明都会停止自动批准。
+- 当订阅或聊天首个完整响应以 502/503 明确拒绝工作区启动期间的请求时，按 2、3、4、5、6 秒退避并重新连接。两条路径共用重试次数和原回合超时，沿用会话、节点和已上传的附件。订阅心跳不能确认提交。聊天已接受、出现其他执行证据、普通网关错误或响应丢失时，不自动重发已写出的聊天请求。
+- 启动拒绝必须符合已知响应格式。重复字段、混入受理信息或无法辨认的错误说明均不能作为聊天重发依据。
 - 请求被接受后保留会话、请求节点、可用的 ACK、受理日和交付策略。停止等待会断开本站的流，无法保证终止远端运算。丢失删除响应后使用只读的 `POST /v1/sessions/verify-delete` 核对，无法确认时在管理记录中标为失败。
 - 每批最多核对 32 轮，历史窗口从 100 条扩至最多 1600 条。自动补拉还会检查 24 小时内最近 8 轮已完成回复。媒体清单标记仅用于跳过自动补拉时未变化的文件，原路径内容可能被覆盖，可手动同步重新读取。身份不明确时保留待核对记录。
 - 同步时，文件读取返回 404 或 410 会计入缺失附件，保留通过二次核验的文字与其他可交付内容。单轮触发媒体大小限制后，同批后续轮次重新建连，避免读取上一轮未消费的数据。多个轮次共用同一个 ACK 时，不用这个 ACK 认领回复。
@@ -110,7 +112,7 @@
 
 ## 模拟服务验证边界
 
-- `cargo test` 自行启动临时端口和目录。可用 `cargo test --locked protocol_muse::mock` 单独运行模拟测试。测试通过 HTTP/1.1 调用服务，模拟端独立完成 WebSocket Noise XX 握手，解析 Protobuf 请求并发送加密响应。服务按序处理有限长度的响应，不重发聊天请求。
+- `cargo test` 自行启动临时端口和目录。可用 `cargo test --locked protocol_muse::mock` 单独运行模拟测试。测试通过 HTTP/1.1 调用服务，模拟端独立完成 WebSocket Noise XX 握手，解析 Protobuf 请求并发送加密响应。模拟模式将启动退避的时间单位缩短为毫秒，保留重试次数、审批复核与提交判定。
 - 手工运行二进制需提供环境变量 `MUSE_PROTOCOL_TOKEN`（至少 32 个可见 ASCII 字符）以及 `--ipc-root`，默认监听 `127.0.0.1:18421`（仅限 IPv4 本机）。同时传入 `--mock-http 127.0.0.1:<端口>` 与 `--mock-noise 127.0.0.1:<端口>` 进入模拟模式（`mode=mock`）；两者均省略进入真实上游模式（`mode=live`）；不可只传其一。
 - 除 `GET /healthz` 外，接口（含 `GET /v1/healthz`）均要求常量时间 Bearer 鉴权；失败返回 `401` JSON（`error: "protocol_unauthorized"`）。除 `POST /v1/egress/probe` 外，每次操作使用新的 `turnId`，预先准备 `<ipc-root>/<turnId>/{input,output}`。已有 `cookies.ndjson` 的目录拒绝复用。每次轮换先以 0600 追加并同步日志，再发送事件。
 - `POST /v1/accounts/keepalive` 不做 Noise 握手，经 `ops_slots` 复用 `/api/session`（保留 Cookie 轮换与 WAF/429/401 检测），支持可选 `wakeVm`：已分配返回 `ok: true, assigned: true, vmState, wakeOk, setCookies`；未分配返回 `ok: false, assigned: false, vmState, setCookies`（非错误响应）；`vm_state == "DISABLED"` 返回 `vm_disabled`。

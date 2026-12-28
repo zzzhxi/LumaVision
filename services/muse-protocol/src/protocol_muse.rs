@@ -280,19 +280,14 @@ async fn upload_attachments(
 
 async fn stream(
   conn: &mut Noise,
-  out: &mut Output,
+  items: &[Value],
   req: &Request,
   state: &mut Submission,
   decisions: &mut approval::Decisions,
   events: &Events,
-) -> Result<(HashSet<String>, Option<String>)> {
+) -> Result<Option<String>> {
   let sid = &req.session_id;
   let debug = std::env::var_os("MUSE_PROTOCOL_DEBUG").is_some();
-  // Upload attachments before entering /chat/stream so failures keep NotSubmitted.
-  let (mut items, uploaded_paths) = upload_attachments(conn, out, req, events).await?;
-  if !req.text.trim().is_empty() {
-    items.insert(0, json!({"type":"text","text":req.text}));
-  }
   // Pending approvals predate this request and cannot be authorized by this turn.
   approval::check(conn, req, false, decisions).await?;
   let (sub_ack, sub_open) = conn
@@ -361,12 +356,6 @@ async fn stream(
         if is_sub { "sub" } else { "chat" }
       );
     }
-    if matches!(ev, "heartbeat" | "ping") {
-      let _ = events.try_send(Ok(
-        "{\"type\":\"progress\",\"stage\":\"working\",\"submissionState\":\"submitted\"}\n".into(),
-      ));
-      return Ok(());
-    }
     if let Some(ev_sid) = msg["session_id"]
       .as_str()
       .or_else(|| payload["session_id"].as_str())
@@ -388,6 +377,12 @@ async fn stream(
         return Ok(());
       }
       return Err("unmatched");
+    }
+    if matches!(ev, "heartbeat" | "ping") {
+      let _ = events.try_send(Ok(
+        "{\"type\":\"progress\",\"stage\":\"working\",\"submissionState\":\"submitted\"}\n".into(),
+      ));
+      return Ok(());
     }
     if !is_sub
       && ack_msg_id.is_none()
@@ -524,7 +519,7 @@ async fn stream(
   if !chat_line.is_empty() || !done {
     return Err("pending_verification");
   }
-  Ok((uploaded_paths, ack_message_id))
+  Ok(ack_message_id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1010,15 +1005,44 @@ pub async fn run(
     "sessions/delete" => deletion::delete_and_verify(&mut conn, &req.session_id, state).await?,
     "sessions/verify-delete" => deletion::verify_absence(&mut conn, &req.session_id).await?,
     "turns/stream" => {
-      let (uploaded, ack_message_id) =
-        match stream(&mut conn, out, &req, state, &mut decisions, events).await {
-          Ok(ok) => ok,
-          Err(GATEWAY) if was_reused && matches!(*state, Submission::NotSubmitted) => {
-            conn = Noise::handshake(client.connect().await?).await?;
-            stream(&mut conn, out, &req, state, &mut decisions, events).await?
+      let mut fresh = !was_reused;
+      let mut backoff = [2, 3, 4, 5, 6].into_iter();
+      // A stale pooled socket can fail during upload. Once prepared, reuse the
+      // exact same file references and request identity across startup retries.
+      let (mut items, uploaded) = match upload_attachments(&mut conn, out, &req, events).await {
+        Err(GATEWAY) if !fresh => {
+          fresh = true;
+          conn = Noise::handshake(client.connect().await?).await?;
+          upload_attachments(&mut conn, out, &req, events).await?
+        }
+        other => other?,
+      };
+      if !req.text.trim().is_empty() {
+        items.insert(0, json!({"type":"text","text":req.text}));
+      }
+      let ack_message_id = loop {
+        match stream(&mut conn, &items, &req, state, &mut decisions, events).await {
+          Ok(ok) => break ok,
+          Err("startup_not_ready") if matches!(*state, Submission::NotSubmitted) => {
+            let delay = backoff.next().ok_or("startup_not_ready")?;
+            emit(
+              events,
+              json!({"type":"progress","stage":"working","submissionState":"not_submitted"}),
+            )
+            .await?;
+            tokio::time::sleep(if cfg.is_mock() {
+              Duration::from_millis(delay)
+            } else {
+              Duration::from_secs(delay)
+            })
+            .await;
           }
+          Err(GATEWAY) if !fresh && matches!(*state, Submission::NotSubmitted) => (),
           Err(code) => return Err(code),
-        };
+        }
+        fresh = true;
+        conn = Noise::handshake(client.connect().await?).await?;
+      };
       let result = deliver(
         &mut conn,
         &mut client,

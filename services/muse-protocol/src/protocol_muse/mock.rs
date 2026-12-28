@@ -185,6 +185,7 @@ async fn upstream(listener: &TcpListener, case: &str, c: &Calls) {
     return;
   };
   let mut waiting = None;
+  let mut subscription = 0;
   while let Some((svc, id, path, body)) = peer.read().await {
     assert_eq!(svc, u64::from(path.starts_with("/approvals")));
     let mut status = 200;
@@ -283,6 +284,22 @@ async fn upstream(listener: &TcpListener, case: &str, c: &Calls) {
       }
       "/chat/subscribe" => {
         assert_eq!(body["session_id"], S);
+        if case == "startup_sub" && c.wake.load(SeqCst) == 1 {
+          peer.reply(id, Some(503), b"daemon starting", true).await;
+          return;
+        }
+        if case.starts_with("startup_chat") || case.starts_with("early_") {
+          subscription = id;
+          peer
+            .reply(
+              id,
+              Some(200),
+              json!({"session_id":S}).to_string().as_bytes(),
+              false,
+            )
+            .await;
+          continue;
+        }
         json!({"session_id":S})
       }
       "/chat/stream" => {
@@ -297,7 +314,72 @@ async fn upstream(listener: &TcpListener, case: &str, c: &Calls) {
                 .is_some_and(|p| p.starts_with("workspace/user/files/"))
           }));
         }
-        c.submit.fetch_add(1, SeqCst);
+        let attempt = c.submit.fetch_add(1, SeqCst);
+        if case.starts_with("early_") {
+          let msg = json!({"event":"delta.message_done","session_id":S,"request_node_id":N});
+          peer
+            .reply(subscription, None, format!("{msg}\n").as_bytes(), true)
+            .await;
+          if case == "early_conflict" {
+            peer
+              .reply(
+                id,
+                Some(502),
+                br#"{"error":{"code":"startup_not_ready"}}"#,
+                true,
+              )
+              .await;
+            return;
+          }
+          peer.reply(id, Some(200), b"{}", true).await;
+          continue;
+        }
+        if case.starts_with("startup_chat") && (attempt == 0 || case == "startup_chat_exhausted") {
+          let heartbeat = if case == "startup_chat_bad_heartbeat" {
+            "data: {\"event\":\"heartbeat\",\"ts\":{\"accepted\":true}}\n"
+          } else if case == "startup_chat_duplicate_event" {
+            "data: {\"event\":\"chat.ack\",\"event\":\"heartbeat\"}\n"
+          } else {
+            "data: {\"event\":\"heartbeat\"}\n"
+          };
+          peer
+            .reply(subscription, None, heartbeat.as_bytes(), false)
+            .await;
+          let refusal = match case {
+            "startup_chat_ack" => {
+              r#"{"code":"startup_not_ready","message":{"accepted":true,"message_id":"m1"}}"#
+            }
+            "startup_chat_nested" => {
+              r#"{"error":{"code":"daemon_starting","message":[{"execution_id":"e1"}]}}"#
+            }
+            "startup_chat_duplicate" => r#"{"ok":true,"ok":false,"code":"startup_not_ready"}"#,
+            "startup_chat_array" => r#"{"error":["startup_not_ready"]}"#,
+            "startup_chat_text" => {
+              r#"{"code":"daemon_starting","message":"request already accepted"}"#
+            }
+            "startup_chat_direct" => r#"{"code":"daemon_starting","message":"daemon starting"}"#,
+            _ => r#"{"error":{"code":"startup_not_ready"},"ok":false}"#,
+          };
+          peer.reply(id, Some(502), refusal.as_bytes(), true).await;
+          return;
+        }
+        if case == "accepted_502" {
+          peer
+            .reply(
+              id,
+              Some(502),
+              br#"{"error":{"code":"startup_not_ready"},"accepted":true}"#,
+              true,
+            )
+            .await;
+          return;
+        }
+        if case == "generic_502" {
+          peer
+            .reply(id, Some(502), b"gateway not available", true)
+            .await;
+          return;
+        }
         if case == "cut" {
           return;
         }
@@ -602,6 +684,11 @@ impl Fixture {
     let c = calls.clone();
     tokio::spawn(async move {
       upstream(&listener, case, &c).await;
+      if case.starts_with("startup_") {
+        for _ in 0..5 {
+          upstream(&listener, case, &c).await;
+        }
+      }
       if case == "batch_limit" {
         upstream(&listener, case, &c).await;
       }
@@ -737,7 +824,7 @@ impl Fixture {
         "/api/auth/check",
         post(move |headers: HeaderMap| {
           let reconnect =
-            matches!(case, "batch_limit" | "rename_fail") && auth_calls.wake.load(SeqCst) > 0;
+            (matches!(case, "batch_limit" | "rename_fail") || case.starts_with("startup_")) && auth_calls.wake.load(SeqCst) > 0;
           async move {
           let expected = if probe { "sid=fresh" } else if reconnect { "sid=next" } else { "sid=old" };
           assert_eq!(headers.get("cookie").unwrap(), expected);
@@ -796,7 +883,7 @@ impl Fixture {
               "sid=next; quota=private"
             } else if case == "keepalive_wake" {
               "sid=fresh"
-            } else if case == "batch_limit" && wake_number > 0 {
+            } else if (case == "batch_limit" || case.starts_with("startup_")) && wake_number > 0 {
               "sid=scoped; sid=next"
             } else {
               "sid=next"
@@ -1074,6 +1161,65 @@ async fn rejects_symlinks() {
         .status(),
       400
     )
+  }
+}
+
+#[tokio::test]
+async fn ambiguous_startup_responses_never_replay_chat() {
+  for case in [
+    "startup_chat_ack",
+    "startup_chat_nested",
+    "startup_chat_duplicate",
+    "startup_chat_text",
+    "startup_chat_bad_heartbeat",
+    "startup_chat_array",
+    "startup_chat_duplicate_event",
+  ] {
+    let f = Fixture::new(case).await;
+    let v = f.call("turns/stream", input()).await;
+    assert_eq!(f.calls.submit.load(SeqCst), 1, "{case}");
+    assert_eq!(v["submissionState"], "submission_unknown", "{case}: {v}");
+    assert_eq!(v["type"], "error");
+  }
+}
+
+#[tokio::test]
+async fn startup_retries_only_explicit_rejections_and_never_commits_a_heartbeat() {
+  for (case, sends, state) in [
+    ("startup_sub", 1, "submitted"),
+    ("startup_chat", 2, "submitted"),
+    ("startup_chat_direct", 2, "submitted"),
+    ("startup_chat_exhausted", 6, "not_submitted"),
+    ("generic_502", 1, "submission_unknown"),
+    ("accepted_502", 1, "submission_unknown"),
+    ("early_conflict", 1, "submission_unknown"),
+    ("early_complete", 1, "submitted"),
+  ] {
+    let f = Fixture::new(case).await;
+    let mut body = input();
+    fs::write(f.path("input").join("ref.png"), [42; 100]).unwrap();
+    body["attachments"] = json!([{"file":"ref.png","name":"ref.png","mime":"image/png"}]);
+    let raw = f
+      .post("turns/stream")
+      .json(&body)
+      .send()
+      .await
+      .unwrap()
+      .text()
+      .await
+      .unwrap();
+    let events: Vec<Value> = raw
+      .lines()
+      .map(|l| serde_json::from_str(l).unwrap())
+      .collect();
+    let v = events.last().unwrap();
+    assert_eq!(v["submissionState"], state, "{case}: {v}");
+    assert_eq!(v["type"] == "complete", state == "submitted", "{case}: {v}");
+    if state != "submitted" {
+      assert!(events.iter().all(|ev| ev["submissionState"] != "submitted"));
+    }
+    assert_eq!(f.calls.submit.load(SeqCst), sends);
+    assert_eq!(f.calls.uploads.load(SeqCst), 1);
   }
 }
 
