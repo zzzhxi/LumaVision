@@ -395,7 +395,7 @@ async fn stream(
       return Ok(());
     }
     if matches!(ev, "review.requested" | "task_review_required") {
-      return Err("pending_approval");
+      return Err("pending_review");
     }
     if !is_sub
       && ack_msg_id.is_none()
@@ -414,7 +414,7 @@ async fn stream(
       if !subagent {
         let code = apply_root_agent_status_update(stream_state, payload);
         if is_review_pending(&code) {
-          return Err("pending_approval");
+          return Err("pending_review");
         }
         if debug {
           eprintln!(
@@ -908,6 +908,11 @@ pub async fn run(
   )?;
   let mut client = Client::new(cfg, jar, events, req.proxy.as_deref(), timeout)?;
   match route {
+    "approvals/inspect" | "approvals/decide" => {
+      if !valid_id(&req.session_id) || !valid_id(&req.request_node_id) {
+        return Err("invalid_request");
+      }
+    }
     "sessions/delete" | "sessions/verify-delete" => {
       if !valid_id(&req.session_id) {
         return Err("invalid_request");
@@ -1017,6 +1022,9 @@ pub async fn run(
         }
       }
       json!({"sessionId":id,"threadUrlHint":format!("https://muse.ai/thread/{id}")})
+    }
+    "approvals/inspect" | "approvals/decide" => {
+      approval::manual(&mut conn, &req, route == "approvals/decide").await?
     }
     "sessions/delete" => deletion::delete_and_verify(&mut conn, &req.session_id, state).await?,
     "sessions/verify-delete" => deletion::verify_absence(&mut conn, &req.session_id).await?,

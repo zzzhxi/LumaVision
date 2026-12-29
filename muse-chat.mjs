@@ -1100,6 +1100,7 @@ export function createMuseChat(storageRoot, {
       try {
         result = await engine.syncThread({
           account, route: account.route, sessionId, pendingRequests: batch,
+          extraDangerKeywords: config.extraDangerKeywords || [],
           timeoutMs: config.turnTimeoutSec * 1000,
           turnId: 'msync-' + randomUUID(), signal, onCookies
         });
@@ -1193,6 +1194,15 @@ export function createMuseChat(storageRoot, {
       const resolvedNodes = new Set();
       let changed = false;
       const runsToRecord = [];
+      // The protocol checked all approvals before returning this snapshot.
+      for (const pending of t.musePendingTurns || []) {
+        if ((!pending.approval && !pending.upstreamReview) || !reqMap.has(pending.requestNodeId)) continue;
+        delete pending.approval;
+        delete pending.upstreamReview;
+        const msg = t.messages.find(m => m.id === pending.assistantMessageId);
+        if (msg) msg.error = '审批状态已更新，请稍后同步核对回复。';
+        changed = true;
+      }
       for (const { reply, staged } of stagedReplies) {
         const meta = reqMap.get(reply.requestNodeId);
         const origMsg = t.messages.find(m =>
@@ -1318,8 +1328,136 @@ export function createMuseChat(storageRoot, {
     return { savedThread, added, mediaCount, knownHashes };
   }
 
+  const approvalCodes = new Set(['pending_approval', 'pending_review', 'pending_network_review', 'approval_query_failed', 'approval_unrecognized', 'approval_uncertain']);
+  const approvalChanged = () => httpError(409, '审批已变化或已处理，请同步核对。', 'approval_changed');
+
+  function approvalRequest(account, pending, route) {
+    return {
+      account, route, sessionId: pending.sessionId, requestNodeId: pending.requestNodeId,
+      extraDangerKeywords: config.extraDangerKeywords || [],
+      onCookies: update => accounts.recordOutcome(account.id, update)
+    };
+  }
+
+  function matchesApprovalTurn(t, p, account, { reviewOnly = false } = {}) {
+    return p && (reviewOnly || !p.automaticApproval) && p.submissionState === 'submitted' &&
+      p.sessionId && p.sessionId === t.museProtocolSessionId && t.accountId === account.id &&
+      t.messages.some(m => m.role === 'assistant' && m.turnId === p.turnId &&
+        m.id === p.assistantMessageId && m.requestNodeId === p.requestNodeId &&
+        (p.sessionGen === undefined ? p.ackMessageId && m.ackMessageId === p.ackMessageId :
+          p.sessionGen === (account.session_gen || 0)));
+  }
+
+  async function refreshApproval(user, threadId, account, error, turnId) {
+    const initial = await readThreadRaw(user.id, threadId);
+    const pending = initial.musePendingTurns?.filter(p => (!turnId || p.turnId === turnId) &&
+      p.sessionId === initial.museProtocolSessionId) || [];
+    if (!pending.length) return error.message;
+    let message = error.message;
+    let card = null;
+    let upstreamReview = false;
+    const p = pending.at(-1);
+    // Legacy turns require a matching saved ACK before the live session/node check.
+    // Never mix manual and automatic decision budgets on the same turn.
+    if (error.code === 'pending_network_review') {
+      // Review-only fallback. Automatic turns must never acquire manual grants.
+      if (pending.length === 1 && matchesApprovalTurn(initial, p, account, { reviewOnly: true })) {
+        upstreamReview = 'network';
+      } else {
+        message = 'Muse 有待核对的联网授权，无法唯一关联本轮，请在官网查看。';
+      }
+    }
+    if ((['pending_approval', 'pending_review'].includes(error.code) ||
+        (upstreamReview === 'network' && !p.automaticApproval && error.networkApproval)) && typeof engine.approval === 'function') {
+      if (pending.length !== 1 || !matchesApprovalTurn(initial, p, account)) {
+        message = '无法唯一核实该轮授权，请在 Muse 官网核对后同步。';
+      } else {
+        try {
+          const fresh = await accounts.getInternal(account.id);
+          if (!matchesApprovalTurn(initial, p, fresh)) throw approvalChanged();
+          const result = error.code === 'pending_network_review'
+            ? error.networkApproval : await engine.approval(approvalRequest(fresh, p, account.route));
+          const { snapshot, call, tool, target, expiresAt } = result;
+          const network = tool === 'network' && error.code === 'pending_network_review' &&
+            result.sessionId === p.sessionId && result.requestNodeId === p.requestNodeId &&
+            Number.isSafeInteger(expiresAt) && expiresAt > now() &&
+            /^(GET|HEAD|POST) https:\/\/[a-z0-9.-]+\/[a-z0-9._\/-]*$/i.test(target);
+          if (![snapshot, call].every(v => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v)) ||
+              (error.code === 'pending_network_review' ? !network :
+                !['read_file', 'view_file', 'list_files', 'web_search', 'search_web'].includes(tool)) ||
+              typeof target !== 'string' || !target || target.length > 512 ||
+              p.decisions?.some(d => d.call === call) || p.decisions?.length >= 4) {
+            throw approvalChanged();
+          }
+          upstreamReview = false;
+          card = { snapshot, call, tool, target, ...(network ? { expiresAt } : {}), id: p.approval?.snapshot === snapshot ? p.approval.id : randomUUID() };
+          message = 'Muse 请求使用工具，请核对后决定。';
+        } catch (err) {
+          upstreamReview = err.code === 'pending_network_review' ? 'network' : err.code === 'pending_review';
+          message = approvalCodes.has(err.code) || err.code === 'approval_changed'
+            ? err.message : '暂时无法查询 Muse 审批状态，请稍后同步。';
+        }
+      }
+    }
+    await withThreadLock(threadId, async () => {
+      const t = await readThreadRaw(user.id, threadId);
+      const current = t.musePendingTurns?.find(item => item.turnId === p.turnId);
+      if (!current || current.requestNodeId !== p.requestNodeId || current.sessionId !== p.sessionId ||
+          t.accountId !== account.id || t.museProtocolSessionId !== p.sessionId) return;
+      const msg = t.messages.find(m => m.id === current.assistantMessageId);
+      if (!msg) return;
+      if (upstreamReview) current.upstreamReview = upstreamReview;
+      else delete current.upstreamReview;
+      if (card && matchesApprovalTurn(t, current, account)) {
+        current.sessionGen ??= account.session_gen || 0;
+        current.approval = card;
+      } else delete current.approval;
+      if (t.activeTurnId !== current.turnId) msg.error = message;
+      msg.updatedAt = t.updatedAt = now();
+      t.version++;
+      await writeThread(t);
+    });
+    return message;
+  }
+
+  async function submitApproval(user, threadId, account, input) {
+    const pending = await withThreadLock(threadId, async () => {
+      const t = await readThreadRaw(user.id, threadId);
+      const p = t.musePendingTurns?.find(item => item.approval?.id === input.id);
+      if (t.id !== threadId || t.authorId !== user.id || t.status !== 'idle' || !matchesApprovalTurn(t, p, account) ||
+          p.decisions?.some(d => d.call === p.approval.call) || p.decisions?.length >= 4) throw approvalChanged();
+      const { snapshot, call, expiresAt } = p.approval;
+      if (p.approval.tool === 'network' && (!Number.isSafeInteger(expiresAt) || expiresAt <= now())) throw approvalChanged();
+      // Consume before dispatch. A lost response must never lead to a second decision.
+      (p.decisions ??= []).push({ call, action: input.action, at: now() });
+      delete p.approval;
+      const msg = t.messages.find(m => m.id === p.assistantMessageId);
+      msg.error = '审批结果待核对，请同步查看后续回复。';
+      msg.updatedAt = t.updatedAt = now();
+      t.version++;
+      await writeThread(t);
+      return { ...p, snapshot };
+    });
+    try {
+      const result = await engine.approval({
+        ...approvalRequest(account, pending, account.route), action: input.action, snapshot: pending.snapshot
+      });
+      if (result.decided !== true) throw new Error('approval_uncertain');
+    } catch (err) {
+      if (err.code === 'approval_changed') throw approvalChanged();
+      throw httpError(502, '未确认审批结果，请同步或在官网核对，勿重复操作。', 'approval_uncertain');
+    }
+    return { decided: true, thread: creatorThreadView(await readThreadRaw(user.id, threadId)) };
+  }
+
+  // Publish the card in the same poll as the transition that triggers notifications.
+  function visibleApprovals(thread) {
+    return thread.status === 'idle' ? thread.musePendingTurns || [] : [];
+  }
+
   function creatorThreadView(thread) {
     if (!thread || typeof thread !== 'object') return thread;
+    const approvals = visibleApprovals(thread);
     const {
       museSyncCursor: _cursor,
       museCatchUpGaps: _gaps,
@@ -1330,6 +1468,8 @@ export function createMuseChat(storageRoot, {
     } = thread;
     return {
       ...rest,
+      pendingApproval: approvals.some(p => p.approval),
+      upstreamReview: approvals.some(p => p.upstreamReview),
       canSync: isThreadBound(thread),
       pendingVerification: Boolean(Array.isArray(thread.musePendingTurns) && thread.musePendingTurns.length),
       accountLabel: sanitizeCreatorAccountLabel(thread.accountLabel, thread.accountId),
@@ -1339,6 +1479,19 @@ export function createMuseChat(storageRoot, {
           hiddenMediaHashes: _hidden, pendingSettlements: _settlements, bundleHashes: _bundles,
           mediaKey: _key, deliveryPolicy: _policy, ackMessageId: _ack, submissionState: _state, ...msgRest
         } = msg;
+        if (msgRest.error === 'Muse 正在等待工具权限确认，当前未自动批准。') {
+          msgRest.error = '此前未能确认 Muse 审批状态，请点击「同步」核对。';
+        }
+        const pending = approvals.find(p => p.assistantMessageId === msg.id);
+        if (pending?.upstreamReview === 'network') {
+          const url = museSideThreadUrl(thread.museThreadUrl);
+          msgRest.networkReview = { url: url?.pathname === '/thread/' + pending.sessionId ? url.href : null };
+        }
+        const approval = pending?.approval;
+        if (approval) msgRest.approval = {
+          id: approval.id, tool: approval.tool, target: approval.target,
+          ...(approval.tool === 'network' ? { expiresAt: approval.expiresAt } : {})
+        };
         return Array.isArray(msgRest.skills) ? { ...msgRest, skills: msgRest.skills.map(skillBadge) } : msgRest;
       })
     };
@@ -1358,6 +1511,8 @@ export function createMuseChat(storageRoot, {
       accountLabel: sanitizeCreatorAccountLabel(thread.accountLabel, thread.accountId),
       bound: isThreadBound(thread),
       mediaCount,
+      pendingApproval: visibleApprovals(thread).some(p => p.approval),
+      upstreamReview: visibleApprovals(thread).some(p => p.upstreamReview),
       lastStage: messages.at(-1)?.stage || null,
       messageCount: messages.length,
       version: thread.version || 1,
@@ -2536,6 +2691,7 @@ export function createMuseChat(storageRoot, {
               throw cancelled;
             }
 
+            const automaticApproval = Boolean(config.autoApproveSafeTools);
             activeRequestNodeId = `mnode-${randomUUID()}`;
             await withThreadLock(threadId, async () => {
               const t = await readThreadRaw(user.id, threadId);
@@ -2551,6 +2707,8 @@ export function createMuseChat(storageRoot, {
                 assistantMessageId,
                 requestNodeId: activeRequestNodeId,
                 sessionId: boundSessionId,
+                sessionGen: currentAccount.session_gen || 0,
+                automaticApproval,
                 acceptedDate: quotaSnap.acceptedDate,
                 deliveryPolicy: t.messages.find(m => m.id === assistantMessageId)?.deliveryPolicy,
                 submissionState: 'submitting',
@@ -2581,7 +2739,7 @@ export function createMuseChat(storageRoot, {
                 prompt,
                 attachments: engineAttachments,
                 timeoutMs: config.turnTimeoutSec * 1000,
-                autoApproveSafeTools: Boolean(config.autoApproveSafeTools),
+                autoApproveSafeTools: automaticApproval,
                 ...(Array.isArray(config.extraDangerKeywords) ? { extraDangerKeywords: config.extraDangerKeywords } : {}),
                 signal: controller.signal,
                 onCookies,
@@ -2666,11 +2824,17 @@ export function createMuseChat(storageRoot, {
                 await accounts.recordVideoOutcome(currentAccount.id, {
                   ...VIDEO_LIMITS[err.code], route: frozenRoute, sessionGen: currentAccount.session_gen || 0
                 });
-              } else if (err?.code === 'pending_approval') {
-                accounts.markGatewayCooldown?.(currentAccount.id, 120);
-                await accounts.recordOutcome(currentAccount.id, {
-                  note: 'Muse 有待审批操作或暂时无法核实审批状态，账号已短暂冷却，请在官网核对。'
-                });
+              } else if (approvalCodes.has(err?.code)) {
+                if (submissionState === 'not_submitted') {
+                  if (isNewConversation) accounts.markGatewayCooldown?.(currentAccount.id, 120);
+                  else await refreshApproval(user, threadId, currentAccount, err);
+                  finalError.message = ['pending_approval', 'pending_network_review'].includes(err.code)
+                    ? '上游存在待审批请求，本轮尚未发送。请核对原会话。'
+                    : '未能确认上游审批状态，本轮尚未发送。请稍后重试。';
+                } else {
+                  finalError.message = await refreshApproval(user, threadId, currentAccount, err, turnId);
+                }
+                await accounts.recordOutcome(currentAccount.id, { note: finalError.message });
               } else if (err instanceof MuseAuthError) {
                 await accounts.recordOutcome(currentAccount.id, { ok: false, note: err.message });
               } else if (err instanceof MuseQuotaExhaustedError) {
@@ -2923,7 +3087,14 @@ export function createMuseChat(storageRoot, {
         schedulerLease?.();
       }
     },
-    async syncThread(user, threadId) {
+    async decideApproval(user, threadId, input) {
+      if (!input || typeof input.id !== 'string' || !/^[a-f0-9-]{36}$/.test(input.id) ||
+          !['allow_once', 'deny'].includes(input.action) || Object.keys(input).length !== 2) {
+        throw httpError(400, '无效的审批决定。', 'invalid_approval');
+      }
+      return this.syncThread(user, threadId, input);
+    },
+    async syncThread(user, threadId, decision = null) {
       await ready;
       requireEnabledFor(user);
       requireProtocol();
@@ -2933,6 +3104,9 @@ export function createMuseChat(storageRoot, {
         throw httpError(409, '该对话正在运行中，请等待当前回复完成。', 'thread_busy');
       }
       const binding = getThreadBinding(initial);
+      if (decision && (initial.authorId !== user.id || initial.id !== threadId ||
+          typeof engine.approval !== 'function' ||
+          !initial.musePendingTurns?.some(p => p.approval?.id === decision.id))) throw approvalChanged();
       if (!isThreadBound(initial) || !initial.accountId) {
         return {
           synced: false,
@@ -2981,6 +3155,7 @@ export function createMuseChat(storageRoot, {
           throw err;
         }
         const frozenRoute = account.route;
+        if (decision) return await submitApproval(user, threadId, account, decision);
         const { priorMediaHashes, priorUploadHashes, expectedMediaCount, expectedTotalMediaCount } = collectThreadMediaStats(initial);
         const qStatus = await quota.status(user.id);
         const quotaSnap = {
@@ -3033,12 +3208,15 @@ export function createMuseChat(storageRoot, {
               }).catch(() => {});
               throw httpError(503, PROXY_PUBLIC_MESSAGE, 'proxy_unavailable');
             }
-            if (err.pendingVerification || ['pending_approval', 'pending_verification', 'unmatched'].includes(err.code)) {
+            if (err.pendingVerification || approvalCodes.has(err.code) || ['pending_verification', 'unmatched'].includes(err.code)) {
+              const approvalNotice = approvalCodes.has(err.code) || initial.musePendingTurns?.some(p => p.approval || p.upstreamReview)
+                ? await refreshApproval(user, threadId, account, err) : null;
+              const current = creatorThreadView(await readThreadRaw(user.id, threadId));
               return {
                 synced: false, added: 0, mediaCount: 0, pendingVerification: true,
-                pendingApproval: err.code === 'pending_approval',
+                pendingApproval: current.pendingApproval, approvalNotice,
                 legacyUnmatched: binding.driver === 'browser' && err.code === 'unmatched',
-                thread: creatorThreadView(await readThreadRaw(user.id, threadId)), quota: await quota.status(user.id)
+                thread: current, quota: await quota.status(user.id)
               };
             }
             if (err instanceof HttpError || err instanceof MuseAuthError) throw err;

@@ -73,6 +73,9 @@ pub struct InputAttachment {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Request {
+  // Internal observation returned over authenticated IPC only, never accepted in JSON.
+  #[serde(skip)]
+  pub network_review: std::sync::Arc<std::sync::OnceLock<Value>>,
   #[serde(default)]
   pub turn_id: String,
   #[serde(default)]
@@ -93,6 +96,8 @@ pub struct Request {
   pub pending_requests: Vec<Pending>,
   #[serde(default)]
   pub auto_approve_safe_tools: bool,
+  pub approval_snapshot: Option<String>,
+  pub approval_action: Option<String>,
   #[serde(default)]
   pub extra_danger_keywords: Vec<String>,
   pub proxy: Option<String>,

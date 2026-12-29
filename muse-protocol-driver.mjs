@@ -387,8 +387,22 @@ function mapProtocolError(code, { submissionState, pendingVerification = false, 
       err = new MuseCancelledError();
       break;
     case 'pending_approval':
-      err = new MuseGenerationError('Muse 正在等待工具权限确认，当前未自动批准。');
-      err.code = 'pending_approval';
+    case 'pending_review':
+    case 'pending_network_review':
+    case 'approval_query_failed':
+    case 'approval_unrecognized':
+    case 'approval_uncertain':
+    case 'approval_changed':
+      err = new MuseGenerationError({
+        pending_approval: 'Muse 返回了待处理的授权请求，请同步核对该轮权限。',
+        pending_network_review: 'Muse 正在等待联网授权，请及时到 Muse 官网核对。处理后或请求超时后，点击「同步」获取回复。',
+        pending_review: 'Muse 上游有审核任务，请在官网核对后同步。',
+        approval_query_failed: '暂时无法查询 Muse 审批状态，请稍后同步，勿重复发送。',
+        approval_unrecognized: '无法核实 Muse 审批信息，已暂停处理。请同步或在官网核对。',
+        approval_uncertain: 'Muse 未确认审批结果，请在官网核对后同步，勿重复操作。',
+        approval_changed: 'Muse 审批请求已变化或失效，请重新同步。'
+      }[code]);
+      err.code = code;
       break;
     case 'pending_verification':
       err = new MuseGenerationError('Muse 本轮回复尚未确认完成，请稍后点击同步核对结果。');
@@ -426,7 +440,7 @@ function mapProtocolError(code, { submissionState, pendingVerification = false, 
   }
   err.submissionState = resolvedState;
   err.promptSent = resolvedState !== 'not_submitted';
-  err.pendingVerification = Boolean(pendingVerification || code === 'unmatched' || code === 'pending_verification' || code === 'pending_approval');
+  err.pendingVerification = Boolean(pendingVerification || code === 'unmatched' || code === 'pending_verification' || ['pending_approval', 'pending_review', 'pending_network_review', 'approval_query_failed', 'approval_unrecognized', 'approval_uncertain'].includes(code));
   return err;
 }
 
@@ -623,6 +637,7 @@ export function createMuseProtocolEngine(storageRoot, {
         route,
         fallbackState: errCode === 'protocol_unauthorized' ? 'not_submitted' : fallbackState
       });
+      if (err.code === 'pending_network_review') err.networkApproval = payload?.networkApproval;
       if (drained?.rotatedOps) {
         err.rotatedOps = drained.rotatedOps;
         err.expectedCookieRev = drained.expectedCookieRev;
@@ -925,6 +940,7 @@ export function createMuseProtocolEngine(storageRoot, {
             route,
             fallbackState: 'submission_unknown'
           });
+          if (err.code === 'pending_network_review') err.networkApproval = errorEvent.networkApproval;
           if (drained.rotatedOps) {
             err.rotatedOps = drained.rotatedOps;
             err.expectedCookieRev = drained.expectedCookieRev;
@@ -1031,11 +1047,28 @@ export function createMuseProtocolEngine(storageRoot, {
         }
       }
     },
+    async approval({ account, route, sessionId, requestNodeId, extraDangerKeywords = [], action, snapshot, onCookies }) {
+      const turnId = 'msync-' + randomUUID();
+      const expectedCookieRev = account.cookie_rev ?? 0;
+      const { turnDir } = await prepareTurnDir(turnId, { accountId: account.id, expectedCookieRev });
+      const tracker = { lastSeq: 0, ops: [], expectedCookieRev };
+      try {
+        const { payload } = await requestJson(action ? 'approvals/decide' : 'approvals/inspect', {
+          turnId, sessionId, requestNodeId, expectedCookieRev, extraDangerKeywords,
+          cookies: buildCookieEntriesForProtocol(account), proxy: routeToProxyUrl(route),
+          approvalAction: action, approvalSnapshot: snapshot, timeoutMs: 35000
+        }, { turnDir, tracker, onCookies, route, timeoutMs: 36000 });
+        return payload;
+      } finally {
+        if (!tracker.retainWal) await rm(turnDir, { recursive: true, force: true });
+      }
+    },
     async syncThread({
       account,
       route,
       sessionId,
       pendingRequests = [],
+      extraDangerKeywords = [],
       timeoutMs = 480_000,
       turnId = `msync-${randomUUID()}`,
       signal,
@@ -1053,6 +1086,7 @@ export function createMuseProtocolEngine(storageRoot, {
           expectedCookieRev,
           sessionId,
           timeoutMs: clampedTimeoutMs,
+          extraDangerKeywords,
           pendingRequests: pendingRequests.map(p => ({
             sessionId: p.sessionId || sessionId,
             requestNodeId: p.requestNodeId,

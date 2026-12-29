@@ -60,7 +60,22 @@ npm start
 
 「停止等待」会中断本站接收，本轮可能仍在上游执行。可以稍后点「同步」核对，避免重复提交。切换对话后，侧栏仍会更新其他运行中对话的状态。旧浏览器会话没有请求编号时，手动同步只能匹配完整历史中唯一对应的原文。重复提示词、附加指令或截断的历史可能无法匹配。
 
-遇到「仍在生成」或等待工具授权的提示，请等生成或授权流程结束后再同步。若历史消息尚未加载完整，系统会保留原进度，待上游历史恢复后可重试。
+遇到「仍在生成」的提示，请稍后再同步。若历史消息尚未加载完整，系统会保留原进度，待上游历史恢复后可重试。
+
+### 工具审批与通知
+
+只有对话本人能在站内处理审批。若发起本轮时关闭了自动批准，且 Muse 返回的请求和选项可以核实，原对话会显示审批卡片。
+
+| 请求 | 先核对 | 可选操作 |
+| --- | --- | --- |
+| 读取文件、列出目录、联网搜索 | 文件或目录路径、搜索内容 | 「仅允许本次」或「拒绝」 |
+| 访问指定的 HTTPS 地址 | 请求方法（GET、HEAD 或 POST）、目标地址、截止时间。访问可能向目标发送数据 | 「仅允许本次」或「拒绝本任务」 |
+
+每轮最多手动处理 **4 次**，普通工具和联网访问共用这个上限，允许和拒绝都计入。达到上限、需要官网审核或无法确认授权范围时，请用该对话绑定的 Muse 账号到官网核对。联网访问不会自动批准，站内也不提供长期授权。
+
+提交成功且仍在原对话时，页面会自动同步一次。若查询失败、结果未确认、请求超时或已在官网处理，请回到原对话点「同步」。无需重发消息，也不要重复提交同一个决定。
+
+在 Muse 页面开启「审批与完成通知」并允许浏览器通知后，标签页在后台时可以收到提醒。审批通知不显示工具参数。请保持页面打开，关闭后无法接收离线通知。
 
 ### 技能与快捷模板
 
@@ -93,7 +108,7 @@ npm start
 | 设置 | 默认值 | 作用与限制 |
 | --- | --- | --- |
 | 新会话首轮注入隔离提示 | 关闭 | 在新会话首轮有文本时，请求 Muse 避免把本次内容写入长期记忆。站内原文不变，提示无法保证上游的数据隔离。 |
-| 自动批准低风险单次工具授权 | 关闭 | 开启后仅处理能明确识别的搜索、文件读取和目录列表请求。工具标识冲突、未知请求或高风险操作不会自动批准。请先评估共享账号可访问的文件范围。 |
+| 自动批准低风险单次工具授权 | 关闭 | 每轮最多自动批准 4 次，仅限能明确识别的搜索、文件读取和目录列表请求。启用后，仍需授权的请求请到 Muse 官网核对。请先评估共享账号可访问的文件范围。 |
 
 账号池支持扩展的「复制完整 JSON」、标准 Cookie 数组、Netscape `cookies.txt` 和原始 Cookie 字符串。完整 JSON 可保留域、路径和有效期。仅导入有权使用的登录态，不要将导出内容发到聊天、日志或仓库。账号正在使用时请等待操作完成后再更新。
 
@@ -328,6 +343,14 @@ node server.mjs
 `npm run check` 检查模块语法，`npm test` 运行 Node 回归测试。Windows 下若并发文件写入导致测试不稳定，可用 `node --test --test-concurrency=1` 串行运行。管理后台和注册白名单的专项回归可用 `node --test --test-concurrency=1 tests/admin-users.test.mjs tests/account.test.mjs`。`tests/proxy-request.mjs` 模拟 Nginx 到 Node 的 HTTP 请求，以保留真实 Host 头；账号与邮件测试据此覆盖公网来源、Secure Cookie、名单管理员和演示验证码关闭行为，创作台测试覆盖卡片投稿来源。
 
 单独验证 Muse 可运行 `node --test --test-concurrency=1 "tests/muse-*.test.mjs"`。UI 回归通过 `tests/browser-fixture.mjs` 和 `tests/lib/test-cdp.mjs` 使用本机 Chromium、Chrome 或 Edge，必要时用 `LUMA_TEST_CHROMIUM` 指定路径。请检查跳过数。`tests/lib/local-chat-fixture.mjs` 只用于本地模拟页面。测试使用临时存储与模拟上游，无需真实账号。发布时排除整个 `tests/` 目录。
+
+修改 Muse 审批流程时，在项目根目录运行以下检查，覆盖协议请求校验、会话归属、重复决定、重启恢复和桌面与窄屏交互。
+
+```sh
+node --test --test-concurrency=1 tests/muse-protocol-driver.test.mjs tests/muse-protocol-e2e.test.mjs
+cargo test --locked --manifest-path services/muse-protocol/Cargo.toml
+cargo test --locked --manifest-path services/muse-protocol/Cargo.toml --features phase0b
+```
 
 单独验证通用生成额度可运行 `node --test --test-concurrency=1 tests/api-access.test.mjs tests/generation-access.test.mjs tests/generation-service.test.mjs tests/video-generation.test.mjs`。这些测试使用临时存储与模拟上游，覆盖跨版本共享、分类独立计数、旧任务恢复、并发编辑和额度面板交互。
 

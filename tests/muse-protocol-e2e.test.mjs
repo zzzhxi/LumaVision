@@ -631,3 +631,225 @@ test('协议模式桌面与窄屏同步后台会话和管理员健康状态', { 
     }
   });
 });
+
+test('人工审批仅推送给会话所有人，桌面与窄屏确认一次后同步原轮次', { skip: skipBrowser }, async t => {
+  let sent;
+  let release;
+  const actions = [];
+  let network = false;
+  let networkApproval;
+  let inspections = 0;
+  const mock = await startProtocolMock(async (url, body, res) => {
+    if (url === '/v1/sessions/create') return res.end(JSON.stringify({ type: 'complete', sessionId: randomUUID() }));
+    if (url === '/v1/turns/stream') {
+      sent = body;
+      res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+      res.write(JSON.stringify({ type: 'progress', stage: 'working', submissionState: 'submitted' }) + '\n');
+      await new Promise(resolve => { release = resolve; res.once('close', resolve); });
+      networkApproval = network ? { tool: 'network', target: 'POST https://example.invalid/api',
+        sessionId: body.sessionId, requestNodeId: body.requestNodeId, expiresAt: Date.now() + 600000,
+        snapshot: 'a'.repeat(64), call: 'b'.repeat(64) } : undefined;
+      return res.end(JSON.stringify({ type: 'error', error: network ? 'pending_network_review' : 'pending_approval', networkApproval, submissionState: 'submitted' }) + '\n');
+    }
+    if (url.startsWith('/v1/approvals/')) {
+      assert.equal(body.sessionId, sent.sessionId);
+      assert.equal(body.requestNodeId, sent.requestNodeId);
+      if (url === '/v1/approvals/inspect') {
+        inspections++;
+        return res.end(JSON.stringify({ tool: 'read_file', target: 'workspace/<img>' + 'a'.repeat(160),
+          snapshot: 'a'.repeat(64), call: 'b'.repeat(64) }));
+      }
+      assert.equal(url, '/v1/approvals/decide');
+      assert.equal(body.approvalSnapshot, 'a'.repeat(64));
+      actions.push(body.approvalAction);
+      networkApproval = undefined;
+      return res.end(JSON.stringify({ decided: true }));
+    }
+    if (url === '/v1/turns/sync') {
+      if (networkApproval) return res.end(JSON.stringify({ type: 'error', error: 'pending_network_review', networkApproval }));
+      return res.end(JSON.stringify({ replies: [{ requestNodeId: sent.requestNodeId, text: '原轮次已核对', media: [] }] }));
+    }
+    res.writeHead(404).end();
+  });
+  t.after(() => { release?.(); return mock.close(); });
+  const env = await setupProtocolApp(t, { protocolUrl: mock.url });
+  const chat = env.app.museChat;
+  await chat.saveConfig({ enabled: true });
+  await chat.accounts.importAccounts({ mode: 'single', label: 'review', cookieText: 'hatch_sess=review' });
+  await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
+    for (const [width, action, isNetwork] of [[1280, 'allow_once'], [375, 'deny'], [1280, 'deny', true], [375, 'allow_once', true]]) {
+      network = Boolean(isNetwork);
+      release = null;
+      const thread = await chat.createThread(env.users.member);
+      await chat.sendMessage(env.users.member, thread.id, { text: '工具权限测试' });
+      await until(() => Boolean(release), 'stream missing');
+      await page.send('Emulation.setDeviceMetricsOverride', { width, height: 820, deviceScaleFactor: 1, mobile: width < 500 });
+      await page.send('Page.navigate', { url: env.base() + '/?size=' + width + '#muse-chat/' + thread.id });
+      await until(() => page.js('!!document.querySelector(".mc-progress")').catch(() => false), 'missing in-flight turn');
+      await page.js('window.alerts=[]; window.Notification=class {static permission="granted"; constructor(title,opts){alerts.push([title,opts.body])}}; Object.defineProperty(document,"hidden",{value:true, configurable:true});');
+      await page.js('if(document.querySelector("[data-mc-notify-toggle]").getAttribute("aria-pressed")==="false")document.querySelector("[data-mc-notify-toggle]").click()');
+      release();
+      const done = await env.waitThread(thread.id);
+      assert.equal(done.pendingApproval, true, done.messages.at(-1).error);
+      const card = done.messages.at(-1).approval;
+      if (network) {
+        assert.deepEqual(Object.keys(card).sort(), ['expiresAt', 'id', 'target', 'tool']);
+        assert.equal(card.target, 'POST https://example.invalid/api');
+      } else {
+        assert.deepEqual(Object.keys(card).sort(), ['id', 'target', 'tool']);
+      }
+      assert.doesNotMatch(JSON.stringify(done), /"snapshot"|b{64}|approval_id/);
+      await until(() => page.js('!!document.querySelector("[data-mc-approval]")'), 'approval push missing');
+      assert.equal(await page.js('alerts[0]?.[0]'), 'Muse 工具请求待审批');
+      if (network) {
+        assert.ok(await page.js('document.querySelector("[data-mc-approval]").textContent.includes("拒绝本任务") && document.querySelector("[data-mc-approval]").textContent.includes("有效至")'));
+        assert.ok(await page.js('!JSON.stringify(alerts).includes("example.invalid")'));
+      }
+      assert.ok(await page.js('document.title.includes("待审批") && !document.querySelector("[data-mc-approval] img")'));
+      assert.ok(await page.js('document.documentElement.scrollWidth <= innerWidth && document.querySelector("[data-mc-approval]").getBoundingClientRect().right <= innerWidth'));
+      await page.js('Object.defineProperty(document,"hidden",{value:false}); document.dispatchEvent(new Event("visibilitychange"))');
+      assert.ok(await page.js('!document.title.includes("待审批")'));
+      const path = '/api/muse-chat/threads/' + thread.id + '/approval';
+      if (network) {
+        const sync = await env.http('/api/muse-chat/threads/' + thread.id + '/sync', { actor: 'member', method: 'POST', body: {} });
+        assert.deepEqual(sync.json.thread.messages.at(-1).approval, card);
+      }
+      const body = { id: card.id, action };
+      assert.equal((await env.http(path, { method: 'POST', body })).status, 404);
+      assert.equal((await env.http(path, { actor: 'member', method: 'POST', body: { ...body, action: 'always' } })).status, 400);
+      await page.js('const b=document.querySelector("[data-mc-decision=' + action + ']"); b.click(); b.click()');
+      await until(() => page.js('document.body.textContent.includes("原轮次已核对") && !document.querySelector("[data-mc-approval]")'), 'decision did not sync');
+      assert.equal((await env.http(path, { actor: 'member', method: 'POST', body })).status, 409);
+    }
+  });
+  assert.equal(inspections, 2);
+  assert.deepEqual(actions, ['allow_once', 'deny', 'deny', 'allow_once']);
+});
+
+test('人工审批跨重启保留，决定回执丢失后禁止重放，官网审核与查询失败分开提示', async t => {
+  let decisions = 0;
+  let cause = 'pending_approval';
+  let node;
+  const mock = await startProtocolMock(async (url, body, res) => {
+    const finish = payload => res.end(JSON.stringify(payload) + '\n');
+    if (url === '/v1/sessions/create') return finish({ type: 'complete', sessionId: randomUUID() });
+    if (url === '/v1/turns/stream') {
+      node = body.requestNodeId;
+      res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+      return finish({ type: 'error', error: cause, submissionState: 'submitted' });
+    }
+    if (url === '/v1/turns/sync') {
+      if (!cause) return finish({ replies: [{ requestNodeId: node, text: '补回结果', media: [] }] });
+      return finish({ type: 'error', error: cause });
+    }
+    if (url === '/v1/approvals/inspect') {
+      if (cause === 'pending_review') return finish({ type: 'error', error: cause });
+      return finish({ tool: 'search_web', target: '示例查询', snapshot: 'a'.repeat(64), call: 'b'.repeat(64) });
+    }
+    if (url === '/v1/approvals/decide') {
+      decisions++;
+      res.destroy();
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  t.after(() => mock.close());
+  let env = await setupProtocolApp(t, { protocolUrl: mock.url });
+  await env.app.museChat.saveConfig({ enabled: true });
+  await env.app.museChat.accounts.importAccounts({ mode: 'single', label: 'review', cookieText: 'hatch_sess=review' });
+  const thread = await env.app.museChat.createThread(env.users.member);
+  const base = '/api/muse-chat/threads/' + thread.id;
+  const post = (suffix, body) => env.http(base + suffix, { actor: 'member', method: 'POST', body });
+  const restart = async () => {
+    await new Promise(done => env.app.server.close(done));
+    await env.app.closeMuse();
+    env = await setupProtocolApp(t, { protocolUrl: mock.url, existingRoot: env.root });
+  };
+  await post('/messages', { text: '确认授权' });
+  const { id } = (await env.waitThread(thread.id)).messages.at(-1).approval;
+  const input = { id, action: 'allow_once' };
+  await restart();
+  assert.equal((await env.waitThread(thread.id)).messages.at(-1).approval.id, id);
+  const foreign = await env.http(base + '/approval', {
+    actor: 'member', method: 'POST', body: input, headers: { Origin: 'https://other.invalid' }
+  });
+  assert.equal(foreign.status, 403);
+  assert.equal(decisions, 0);
+  assert.equal((await post('/approval', input)).status, 502);
+  await restart();
+  assert.equal((await post('/approval', input)).status, 409);
+  assert.equal((await post('/sync')).json.pendingApproval, false);
+  assert.equal(decisions, 1);
+  for (const [code, message] of [['pending_review', /官网/], ['approval_query_failed', /暂时无法查询/], ['approval_unrecognized', /无法核实/]]) {
+    cause = code;
+    const result = (await post('/sync')).json;
+    assert.equal(result.pendingApproval, false);
+    assert.equal(result.thread.upstreamReview, code === 'pending_review');
+    assert.equal(result.thread.messages.at(-1).approval, undefined);
+    assert.match(result.approvalNotice, message);
+  }
+  cause = null;
+  const done = (await post('/sync')).json;
+  assert.equal(done.thread.pendingVerification, false);
+  assert.equal(done.thread.messages.at(-1).text, '补回结果');
+  assert.equal(decisions, 1);
+});
+
+test('联网审批只通知原会话并跳转官网，超时后同步原轮次，不产生授权决定', { skip: skipBrowser }, async t => {
+  let submitted, release, pending;
+  let decisions = 0;
+  const mock = await startProtocolMock(async (url, body, res) => {
+    const finish = value => res.end(JSON.stringify(value) + '\n');
+    if (url === '/v1/sessions/create') return finish({ type: 'complete', sessionId: randomUUID() });
+    if (url === '/v1/turns/stream') {
+      submitted = body;
+      res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+      res.write(JSON.stringify({ type: 'progress', stage: 'working', submissionState: 'submitted' }) + '\n');
+      await new Promise(resolve => { release = resolve; res.once('close', resolve); });
+      return finish({ type: 'error', error: 'pending_network_review', submissionState: 'submitted' });
+    }
+    if (url === '/v1/turns/sync') {
+      assert.equal(body.sessionId, submitted.sessionId);
+      if (pending) return finish({ type: 'error', error: 'pending_network_review' });
+      return finish({ replies: [{ requestNodeId: submitted.requestNodeId, text: '联网请求已超时', media: [] }] });
+    }
+    if (url === '/v1/approvals/inspect') return finish({ type: 'error', error: 'pending_network_review' });
+    if (url.startsWith('/v1/approvals/')) decisions++;
+    res.writeHead(404).end();
+  });
+  t.after(() => { release?.(); return mock.close(); });
+  const env = await setupProtocolApp(t, { protocolUrl: mock.url });
+  const chat = env.app.museChat;
+  await chat.accounts.importAccounts({ mode: 'single', label: 'network', cookieText: 'hatch_sess=network' });
+  await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
+    for (const width of [1280, 375]) {
+      await chat.saveConfig({ enabled: true, autoApproveSafeTools: width === 375 });
+      release = null;
+      pending = true;
+      const thread = await chat.createThread(env.users.member);
+      await chat.sendMessage(env.users.member, thread.id, { text: '联网请求测试' });
+      await until(() => Boolean(release), 'missing stream');
+      await page.send('Emulation.setDeviceMetricsOverride', { width, height: 820, deviceScaleFactor: 1, mobile: width < 500 });
+      await page.send('Page.navigate', { url: env.base() + '/?size=' + width + '#muse-chat/' + thread.id });
+      await until(() => page.js('!!document.querySelector(".mc-progress")').catch(() => false), 'missing turn');
+      await page.js('window.alerts=[]; window.Notification=class {static permission="granted"; constructor(title,opts){alerts.push([title,opts.body])}}; Object.defineProperty(document,"hidden",{value:true, configurable:true});');
+      await page.js('if(document.querySelector("[data-mc-notify-toggle]").getAttribute("aria-pressed")==="false")document.querySelector("[data-mc-notify-toggle]").click()');
+      release();
+      const done = await env.waitThread(thread.id);
+      assert.equal(done.upstreamReview, true, done.messages.at(-1).error);
+      assert.equal(done.pendingApproval, false);
+      assert.equal((await chat.threadActivity(env.users.admin, [thread.id])).threads.length, 0);
+      await until(() => page.js('!!document.querySelector("[data-mc-network-review] a")'), 'network review missing');
+      assert.equal(await page.js('alerts[0]?.[0]'), 'Muse 官网有审核任务');
+      assert.equal(await page.js('document.querySelector("[data-mc-network-review] a").href'), 'https://muse.ai/thread/' + submitted.sessionId);
+      assert.ok(await page.js('!document.querySelector("[data-mc-decision]") && document.documentElement.scrollWidth <= innerWidth'));
+      const check = await env.http('/api/muse-chat/threads/' + thread.id + '/sync', { actor: 'member', method: 'POST', body: {} });
+      assert.equal(check.json.thread.upstreamReview, true);
+      assert.match(check.json.approvalNotice, /联网授权/);
+      pending = false;
+      await page.js('document.querySelector("[data-mc-network-review] button").click()');
+      await until(() => page.js('document.body.textContent.includes("联网请求已超时") && !document.querySelector("[data-mc-network-review]")'), 'review still visible');
+    }
+  });
+  assert.equal(decisions, 0);
+});

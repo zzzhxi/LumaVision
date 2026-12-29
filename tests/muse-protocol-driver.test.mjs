@@ -1805,3 +1805,79 @@ test('媒体工具：PNG/GIF/WebP/JPEG/MP4/WebM 宽高解析与音频魔数验�
   assert.deepEqual(await readImageDimensions(badPath), { width: null, height: null });
   assert.deepEqual(await readVideoDimensions(badPath, 'video/mp4'), { width: null, height: null });
 });
+
+test('手动同步可为带 ACK 的旧轮次恢复审批，查询失败撤销卡片，过期决定不可重放', async t => {
+  const blocked = () => Object.assign(new Error('待核对审批'), { code: 'pending_approval', submissionState: 'submitted' });
+  let failure = null;
+  let decisions = 0;
+  const f = await protocolReviewFixture(t, {
+    async runTurn({ onProgress }) {
+      onProgress({ stage: 'working', submissionState: 'submitted', ackMessageId: 'ack-test' });
+      throw blocked();
+    },
+    async syncThread() { throw failure || blocked(); },
+    async approval({ action }) {
+      if (action) {
+        decisions++;
+        throw Object.assign(new Error('stale'), { code: 'approval_changed' });
+      }
+      return { snapshot: 'a'.repeat(64), call: 'b'.repeat(64), tool: 'read_file', target: 'workspace/a.txt' };
+    }
+  });
+  const first = await f.send();
+  assert.ok(first.messages.at(-1).approval);
+  const saved = await f.read();
+  const turn = saved.musePendingTurns[0];
+  delete turn.sessionGen;
+  delete turn.automaticApproval;
+  delete turn.approval;
+  saved.messages.at(-1).error = 'Muse 正在等待工具权限确认，当前未自动批准。';
+  await writeFile(f.path, JSON.stringify(saved));
+  assert.match((await f.chat.getThread(f.user, f.id)).thread.messages.at(-1).error, /此前未能确认/);
+  const sync = () => f.chat.syncThread(f.user, f.id);
+  const old = (await sync()).thread.messages.at(-1).approval;
+  assert.ok(old.id);
+  for (const code of ['approval_query_failed', 'approval_unrecognized']) {
+    failure = Object.assign(new Error('暂时无法核实'), { code });
+    const next = await sync();
+    assert.equal(next.pendingApproval, false);
+    assert.equal(next.pendingVerification, true);
+    assert.equal(next.thread.messages.at(-1).approval, undefined);
+  }
+  failure = null;
+  const card = (await sync()).thread.messages.at(-1).approval;
+  assert.notEqual(old.id, card.id);
+  const decide = id => f.chat.decideApproval(f.user, f.id, { id, action: 'allow_once' });
+  await assert.rejects(decide(old.id), { status: 409 });
+  assert.equal(decisions, 0);
+  await assert.rejects(decide(card.id), { status: 409 });
+  assert.equal((await sync()).pendingApproval, false);
+  await assert.rejects(decide(card.id), { status: 409 });
+  assert.equal(decisions, 1);
+});
+
+test('审批卡片只在会话结束运行时与通知状态一起发布', async t => {
+  const f = await protocolReviewFixture(t, {
+    async runTurn() {
+      throw Object.assign(new Error('待审批'), { code: 'pending_approval', submissionState: 'submitted' });
+    },
+    async approval() {
+      return { snapshot: 'a'.repeat(64), call: 'b'.repeat(64), tool: 'read_file', target: 'workspace/a.txt' };
+    }
+  });
+  const record = f.chat.accounts.recordOutcome;
+  let observed;
+  f.chat.accounts.recordOutcome = async (id, update) => {
+    if (update.note?.includes('核对后决定')) {
+      observed = (await f.chat.getThread(f.user, f.id)).thread;
+    }
+    return record(id, update);
+  };
+  const final = await f.send();
+  assert.equal(observed.status, 'running');
+  assert.equal(observed.pendingApproval, false);
+  assert.equal(observed.messages.at(-1).approval, undefined);
+  assert.equal(final.status, 'idle');
+  assert.equal(final.pendingApproval, true);
+  assert.equal(final.messages.at(-1).approval.tool, 'read_file');
+});

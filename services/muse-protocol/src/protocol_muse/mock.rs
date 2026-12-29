@@ -530,7 +530,83 @@ async fn upstream(listener: &TcpListener, case: &str, c: &Calls) {
         if case == "500" {
           status = 500
         }
-        if matches!(case, "denied_call" | "approved_call_recheck") && c.approve.load(SeqCst) == 0 {
+        if case.starts_with("network_") {
+          let trace = json!({"thread_id":S,"device_id":N});
+          let dest = json!({"scheme":"https","host":"example.invalid","port":443,"method":"POST","path":"/api"});
+          let mut raw = json!({"approval_id":"ap-a","message_revision":7,"tool_call_id":"call-a",
+            "runtime_request_trace":trace,"status":"pending"});
+          raw
+            .as_object_mut()
+            .unwrap()
+            .extend(dest.as_object().unwrap().clone());
+          let mut display = json!({"approval_id":"ap-a","status":"pending",
+            "scope":{"thread_id":S,"tool_call_id":"call-a","runtime_request_trace":trace},
+            "payload":{"type":"network","network_payload":dest}});
+          if case.starts_with("network_manual") {
+            for row in [&mut raw, &mut display] {
+              row["is_exclusive"] = true.into();
+              row["request_expires_at_ms"] = json!(4_000_000_000_000u64);
+              row["requested_at_ms"] = json!(1_700_000_000_000u64);
+            }
+            raw["notification_targets"] = json!(["ui"]);
+            raw["recipient_send_prepared"] = false.into();
+            raw["waiting_count"] = 1.into();
+            raw["message_id"] = "msg-a".into();
+            display["scope"]["message_id"] = "msg-a".into();
+            raw["decision_options"] = json!([
+              "allow_once",
+              "allow_session",
+              "allow_today",
+              "allow_always",
+              "deny_always",
+              "deny"
+            ]);
+            display["decision_options"] = json!([
+              {"kind":"allow_once","label":{"kind":"allow_once"}},
+              {"kind":"allow_always","label":{"kind":"allow_always_scoped","scope":"destination_domain"}},
+              {"kind":"deny","label":{"kind":"deny_for_this_task"}}
+            ]);
+            match case {
+              "network_manual_changed" if n > 0 => {
+                raw["path"] = "/changed".into();
+                display["payload"]["network_payload"]["path"] = "/changed".into();
+              }
+              "network_manual_many" => raw["waiting_count"] = 2.into(),
+              "network_manual_expired" => {
+                raw["request_expires_at_ms"] = 1.into();
+                display["request_expires_at_ms"] = 1.into();
+              }
+              "network_manual_disabled" => display["decision_options"][0]["disabled"] = true.into(),
+              "network_manual_bad_label" => {
+                display["decision_options"][0]["label"]["scope"] = "domain".into()
+              }
+              "network_manual_ambiguous" => raw["decision_options"][1] = "allow_once".into(),
+              _ => (),
+            }
+          }
+          match case {
+            "network_mismatch" => display["scope"]["tool_call_id"] = "call-b".into(),
+            "network_revision" => display["message_revision"] = 8.into(),
+            "network_dest" => {
+              display["payload"]["network_payload"]["host"] = "other.invalid".into()
+            }
+            "network_other" => display["scope"]["thread_id"] = "foreign".into(),
+            "network_status" => raw["status"] = "timed_out".into(),
+            _ => (),
+          }
+          let mut result = json!({"schema_version":1,"pending":[raw],"pending_approvals":[display],"recent":[],"recent_approvals":[]});
+          if case == "network_single" {
+            result["pending"] = json!([]);
+          }
+          if case == "network_recent" {
+            raw["status"] = "timed_out".into();
+            display["status"] = "timed_out".into();
+            result = json!({"pending":[],"pending_approvals":[],"recent":[raw],"recent_approvals":[display]});
+          }
+          json!({"ok":true,"result":result})
+        } else if matches!(case, "denied_call" | "approved_call_recheck")
+          && c.approve.load(SeqCst) == 0
+        {
           let mut open = approval_item();
           open["status"] = "pending".into();
           let mut past = open.clone();
@@ -610,7 +686,14 @@ async fn upstream(listener: &TcpListener, case: &str, c: &Calls) {
           }
         }
         assert_eq!(body["expected_message_revision"], 7);
-        assert_eq!(body["decision"], "allow_once");
+        assert_eq!(
+          body["decision"],
+          if matches!(case, "approval" | "network_manual_deny") {
+            "deny"
+          } else {
+            "allow_once"
+          }
+        );
         if case == "conflict" {
           status = 409
         }
@@ -782,7 +865,9 @@ impl Fixture {
           upstream(&listener, case, &c).await;
         }
       }
-      if case == "batch_limit" {
+      if matches!(case, "batch_limit" | "safe" | "approval" | "mutation")
+        || case.starts_with("network_manual")
+      {
         upstream(&listener, case, &c).await;
       }
     });
@@ -1260,12 +1345,12 @@ async fn rejects_symlinks() {
 #[tokio::test]
 async fn review_lists_and_activity_do_not_bypass_completion_checks() {
   for (case, expected) in [
-    ("mixed_review", "pending_approval"),
-    ("approval_conflict", "pending_approval"),
-    ("review_more", "pending_approval"),
+    ("mixed_review", "pending_review"),
+    ("approval_conflict", "approval_unrecognized"),
+    ("review_more", "approval_unrecognized"),
     ("video_message", "video_weekly_limit"),
-    ("review_event", "pending_approval"),
-    ("nested_review", "pending_approval"),
+    ("review_event", "pending_review"),
+    ("nested_review", "pending_review"),
     ("closed_review", "complete"),
     ("activity_tool", "complete"),
     ("activity_generating", "complete"),
@@ -1294,7 +1379,7 @@ async fn conflicting_call_receipts_block_even_on_the_final_approval_read() {
     body["autoApproveSafeTools"] = true.into();
     let v = f.call("turns/stream", body).await;
     assert_eq!(f.calls.approve.load(SeqCst), 0, "{case}");
-    assert_eq!(v["error"], "pending_approval", "{case}: {v}");
+    assert_eq!(v["error"], "approval_unrecognized", "{case}: {v}");
     assert!(v.get("text").is_none());
   }
 }
@@ -1539,7 +1624,13 @@ async fn approval_queries_fail_closed_and_revision_never_downgrades() {
     if case == "safe" {
       assert_eq!(v["type"], "complete", "{v}")
     } else {
-      assert_eq!(v["error"], "pending_approval", "{case}: {v}");
+      let expected = match case {
+        "500" | "slow" => "approval_query_failed",
+        "approval" | "preexisting" => "pending_approval",
+        "conflict" => "approval_uncertain",
+        _ => "approval_unrecognized",
+      };
+      assert_eq!(v["error"], expected, "{case}: {v}");
       assert!(v.get("text").is_none())
     }
     assert_eq!(
@@ -2280,4 +2371,171 @@ async fn legacy_anchor_fallbacks_and_deep_subscription_depth() {
   }
   let (_, rem, _) = find_muse_sub_in_value(&nested, 0).expect("depth 10 should parse");
   assert_eq!(rem, Some(80));
+}
+
+#[tokio::test]
+async fn network_approval_views_are_one_review_never_a_tool_grant() {
+  for (case, expected) in [
+    ("network_pair", "pending_network_review"),
+    ("network_manual", "pending_network_review"),
+    ("network_single", "pending_network_review"),
+    ("network_mismatch", "approval_unrecognized"),
+    ("network_revision", "approval_unrecognized"),
+    ("network_dest", "approval_unrecognized"),
+    ("network_other", "approval_unrecognized"),
+    ("network_status", "approval_unrecognized"),
+    ("network_recent", "complete"),
+  ] {
+    let f = Fixture::new(case).await;
+    let mut body = input();
+    body["autoApproveSafeTools"] = true.into();
+    let v = f.call("turns/stream", body).await;
+    assert_eq!(
+      v.get("error").unwrap_or(&v["type"]),
+      expected,
+      "{case}: {v}"
+    );
+    assert_eq!(f.calls.approve.load(SeqCst), 0, "{case}");
+  }
+  for route in ["turns/stream", "turns/sync"] {
+    let f = Fixture::new("network_manual").await;
+    let mut body = input();
+    body["autoApproveSafeTools"] = false.into();
+    if route == "turns/sync" {
+      f.calls.submit.store(1, SeqCst);
+      body["requestNodeId"] = "".into();
+      body["pendingRequests"] = json!([{"sessionId":S,"requestNodeId":N}]);
+    }
+    let v = f.call(route, body).await;
+    assert_eq!(v["error"], "pending_network_review");
+    assert_eq!(
+      v["networkApproval"]["target"], "POST https://example.invalid/api",
+      "{v}"
+    );
+    assert_eq!(v["networkApproval"]["requestNodeId"], N);
+    assert_eq!(v["networkApproval"]["sessionId"], S);
+    assert!(v["networkApproval"].get("raw").is_none());
+    assert_eq!(f.calls.approve.load(SeqCst), 0);
+  }
+  {
+    let f = Fixture::new("network_manual").await;
+    f.calls.submit.store(1, SeqCst);
+    let mut body = input();
+    body["autoApproveSafeTools"] = false.into();
+    body["requestNodeId"] = "".into();
+    body["pendingRequests"] = json!([
+      {"sessionId":S,"requestNodeId":"mnode-history-1"},
+      {"sessionId":S,"requestNodeId":N},
+      {"sessionId":S,"requestNodeId":"mnode-history-2"}
+    ]);
+    let v = f.call("turns/sync", body).await;
+    assert_eq!(v["error"], "pending_network_review");
+    assert_eq!(
+      v["networkApproval"]["target"], "POST https://example.invalid/api",
+      "{v}"
+    );
+    assert_eq!(v["networkApproval"]["requestNodeId"], N);
+    assert_eq!(v["networkApproval"]["sessionId"], S);
+    assert!(v["networkApproval"].get("raw").is_none());
+    assert_eq!(f.calls.approve.load(SeqCst), 0);
+  }
+  {
+    let f = Fixture::new("network_manual").await;
+    f.calls.submit.store(1, SeqCst);
+    let mut body = input();
+    body["autoApproveSafeTools"] = false.into();
+    body["requestNodeId"] = "".into();
+    body["pendingRequests"] = json!([
+      {"sessionId":S,"requestNodeId":"mnode-history-1"},
+      {"sessionId":S,"requestNodeId":"mnode-history-2"}
+    ]);
+    let v = f.call("turns/sync", body).await;
+    assert_eq!(v["error"], "pending_review");
+    assert!(v.get("networkApproval").is_none());
+    assert_eq!(f.calls.approve.load(SeqCst), 0);
+  }
+  for case in [
+    "network_manual_many",
+    "network_manual_disabled",
+    "network_manual_ambiguous",
+    "network_manual_bad_label",
+    "network_manual_expired",
+  ] {
+    let f = Fixture::new(case).await;
+    f.calls.submit.store(1, SeqCst);
+    let v = f.call("approvals/inspect", input()).await;
+    assert_eq!(v["error"], "pending_network_review", "{case}: {v}");
+    assert_eq!(f.calls.approve.load(SeqCst), 0);
+  }
+  for route in ["approvals/inspect", "approvals/decide", "turns/sync"] {
+    let f = Fixture::new("network_pair").await;
+    f.calls.submit.store(1, SeqCst);
+    let mut body = input();
+    if route == "approvals/decide" {
+      body["approvalAction"] = "allow_once".into();
+      body["approvalSnapshot"] = "a".repeat(64).into();
+    }
+    if route == "turns/sync" {
+      body["requestNodeId"] = "".into();
+      body["pendingRequests"] = json!([{"sessionId":S,"requestNodeId":N}]);
+    }
+    let v = f.call(route, body).await;
+    assert_eq!(v["error"], "pending_network_review", "{route}: {v}");
+    assert_eq!(f.calls.approve.load(SeqCst), 0);
+  }
+}
+
+#[tokio::test]
+async fn manual_approval_requires_matching_unchanged_snapshot_and_single_use_action() {
+  for (case, action, expected) in [
+    ("safe", "allow_once", "complete"),
+    ("approval", "deny", "complete"),
+    ("mutation", "allow_once", "approval_changed"),
+    ("safe", "always", "invalid_request"),
+    ("network_manual", "allow_once", "complete"),
+    ("network_manual_deny", "deny", "complete"),
+    ("network_manual_changed", "allow_once", "approval_changed"),
+    ("network_manual", "allow_always", "invalid_request"),
+  ] {
+    let f = Fixture::new(case).await;
+    f.calls.submit.store(1, SeqCst);
+    let mut body = input();
+    let card = f.call("approvals/inspect", body.clone()).await;
+    if case.starts_with("network_manual") {
+      assert_eq!(card["target"], "POST https://example.invalid/api", "{card}");
+      assert_eq!(card["tool"], "network");
+      assert!(card["expiresAt"].is_u64());
+      assert!(card.get("raw").is_none());
+    } else {
+      assert_eq!(card["target"], "workspace/image.png", "{card}");
+    }
+    assert!(card.get("approval_id").is_none());
+    assert_eq!(f.calls.approve.load(SeqCst), 0);
+    let tid = "msync-22222222-2222-4222-8222-222222222222";
+    for dir in ["input", "output"] {
+      fs::create_dir_all(f.root.path().join(tid).join(dir)).unwrap();
+    }
+    body["turnId"] = tid.into();
+    body["approvalAction"] = action.into();
+    body["approvalSnapshot"] = card["snapshot"].clone();
+    let v = f.call("approvals/decide", body).await;
+    assert_eq!(v.get("error").unwrap_or(&v["type"]), expected, "{case} {v}");
+    assert_eq!(
+      f.calls.approve.load(SeqCst),
+      usize::from(expected == "complete")
+    );
+  }
+  for case in [
+    "duplicate_call",
+    "old_node",
+    "no_node",
+    "denied_call",
+    "too_many",
+  ] {
+    let f = Fixture::new(case).await;
+    f.calls.submit.store(1, SeqCst);
+    let v = f.call("approvals/inspect", input()).await;
+    assert_eq!(v["error"], "approval_unrecognized", "{case} {v}");
+    assert_eq!(f.calls.approve.load(SeqCst), 0);
+  }
 }

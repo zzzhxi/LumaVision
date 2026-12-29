@@ -581,6 +581,13 @@ export async function serveMuseChat(req, res, {
     return;
   }
 
+  const approvalMatch = /^\/api\/muse-chat\/threads\/(mchat-[0-9a-f-]{36})\/approval$/.exec(path);
+  if (approvalMatch && req.method === 'POST') {
+    const input = await readJson(req, 1024);
+    sendJson(res, 200, await museChat.decideApproval(user, approvalMatch[1], input));
+    return;
+  }
+
   const syncMatch = THREAD_SYNC_RE.exec(path);
   if (syncMatch && req.method === 'POST') {
     sendJson(res, 200, await museChat.syncThread(user, syncMatch[1]));

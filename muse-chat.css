@@ -70,6 +70,11 @@
 .mc-user-text{white-space:pre-wrap;overflow-wrap:anywhere}
 
 .mc-progress{display:flex;align-items:center;gap:8px;font-size:12px;color:#39489f;font-weight:500}
+.mc-approval{max-width:100%;padding:12px 14px;background:#fffaf0;border:1px solid #e9cd91;border-radius:12px;color:#63440c}
+.mc-approval code{display:block;white-space:pre-wrap;overflow-wrap:anywhere;padding:8px 10px;margin:8px 0;background:white;border-radius:6px;color:#232b3b}
+.mc-approval p{margin:0 0 10px;font-size:12px}
+.mc-approval div{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end}
+.mc-approval button{min-height:40px}
 .mc-msg-error{padding:10px 12px;border-radius:10px;background:#fbeceb;color:#9f3b34;font-size:12px;line-height:1.6}
 .mc-msg-error.is-cancelled{background:#f3f4f8;color:#5a657a}
 .mc-markdown{overflow-wrap:anywhere}

@@ -500,21 +500,26 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
 
   function notifyCompletionIfHidden(thread) {
     if (typeof document === 'undefined' || !document.hidden) return;
-    if (!hasUnreadTitle) {
-      baseDocTitle = document.title.replace(/^\[Muse 已完成\]\s*/, '');
-      document.title = `[Muse 已完成] ${baseDocTitle}`;
+    const review = thread.pendingApproval || thread.upstreamReview;
+    const ok = (thread.messages?.at(-1)?.stage || thread.lastStage) === 'completed';
+    if (!hasUnreadTitle) baseDocTitle = document.title;
+    if (!hasUnreadTitle || review) {
+      const label = thread.pendingApproval ? '待审批' : thread.upstreamReview ? '待审核' : ok ? '已完成' : '状态更新';
+      document.title = `[Muse ${label}] ${baseDocTitle}`;
       hasUnreadTitle = true;
     }
     if (!notifyEnabled || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
     try {
-      const last = thread?.messages?.at(-1);
-      const ok = (last?.stage || thread.lastStage) === 'completed';
-      const n = new Notification(ok ? 'Muse 对话已完成' : 'Muse 对话状态更新', {
-        body: thread?.title || (ok ? '生成结果已就绪' : '请返回查看'),
+      const epoch = session().epoch;
+      const n = new Notification(thread.pendingApproval ? 'Muse 工具请求待审批' : thread.upstreamReview ? 'Muse 官网有审核任务' : ok ? 'Muse 对话已完成' : 'Muse 对话状态更新', {
+        body: review ? '请返回原对话查看详情。' : thread?.title || (ok ? '生成结果已就绪' : '请返回查看'),
         tag: `luma-muse-${thread?.id || 'chat'}`
       });
       n.onclick = () => {
         window.focus();
+        if (mounted && epoch === session().epoch && review && thread.id !== activeThread?.id) {
+          void selectThread(thread.id, { resetScroll: true });
+        }
         clearUnreadTitle();
         n.close();
       };
@@ -646,6 +651,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       status: thread.status,
       unavailableReason: thread.unavailableReason || '',
       accountLabel: thread.accountLabel || null,
+      pendingApproval: Boolean(thread.pendingApproval),
+      upstreamReview: Boolean(thread.upstreamReview),
       bound: Boolean(thread.canSync ?? thread.museThreadUrl),
       mediaCount,
       messageCount: (thread.messages || []).length,
@@ -839,7 +846,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
             if (!prev || prev.id === activeThread?.id || prev.version >= next.version) continue;
             if (prev.status === 'running' && next.status !== 'running') {
               notifyCompletionIfHidden(next);
-              if (!document.hidden) toast(next.title + (next.lastStage === 'completed' ? ' 已完成' : ' 的状态已更新'));
+              if (!document.hidden) toast(next.title + (next.pendingApproval ? ' 有工具请求待审批' : next.upstreamReview ? ' 有官网审核任务' : next.lastStage === 'completed' ? ' 已完成' : ' 的状态已更新'));
             }
             Object.assign(prev, next);
             changed = true;
@@ -886,7 +893,9 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       const isUnavailable = item.status === 'account_unavailable';
       const badge = isRunning
         ? '<span class="mc-badge running">生成中</span>'
-        : isUnavailable
+        : item.pendingApproval || item.upstreamReview
+          ? `<span class="mc-badge warn">${item.pendingApproval ? '待审批' : '官网审核'}</span>`
+          : isUnavailable
           ? '<span class="mc-badge warn">账号不可用</span>'
           : (item.mediaCount > 0 ? `<span class="mc-badge">${item.mediaCount} 媒体</span>` : '');
       if (renamingThreadId === item.id) {
@@ -929,6 +938,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       const last = activeThread.messages?.[activeThread.messages.length - 1];
       const stageText = STAGE_LABELS[last?.stage] || '正在生成…';
       stateChip = `<span class="mc-chip running"><span class="mc-pulse"></span>${esc(stageText)}</span>`;
+    } else if (activeThread?.pendingApproval || activeThread?.upstreamReview) {
+      stateChip = `<span class="mc-chip warn">${activeThread.pendingApproval ? '待审批' : '官网审核'}</span>`;
     } else if (activeThread?.status === 'account_unavailable') {
       stateChip = '<span class="mc-chip warn">原账号已不可用</span>';
     }
@@ -939,7 +950,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       hasSyncTarget ? `<button type="button" class="button soft mc-head-btn" data-mc-sync ${!canSync || syncing ? 'disabled' : ''} title="从 Muse 同步最新消息与生成的图片/视频" aria-label="同步 Muse 最新消息">${mcIcon('refresh')}<span>${syncing ? '同步中…' : '同步'}</span></button>` : '',
       hasMsgs ? `<button type="button" class="button soft mc-head-btn" data-mc-handoff title="将最近上下文带到新对话">${mcIcon('arrowRight')}<span>续聊</span></button>` : '',
       hasMsgs ? `<button type="button" class="button soft mc-head-btn ${msgSearchOpen ? 'is-active' : ''}" data-mc-msg-search-toggle aria-pressed="${msgSearchOpen}">${mcIcon('search')}<span>查找</span></button>` : '',
-      `<button type="button" class="button soft mc-head-btn ${notifyEnabled ? 'is-active' : ''}" data-mc-notify-toggle aria-pressed="${notifyEnabled}" title="后台完成时提醒">${mcIcon('bell')}<span>${notifyEnabled ? '通知已开' : '完成通知'}</span></button>`
+      `<button type="button" class="button soft mc-head-btn ${notifyEnabled ? 'is-active' : ''}" data-mc-notify-toggle aria-pressed="${notifyEnabled}" title="后台有审批请求或对话结束时提醒">${mcIcon('bell')}<span>${notifyEnabled ? '通知已开' : '审批与完成通知'}</span></button>`
     ].filter(Boolean).join('');
     const adminBtns = user?.role === 'admin'
       ? `<button type="button" class="button soft mc-head-btn" data-mc-admin-settings>${mcIcon('sliders')}<span>服务与额度</span></button>
@@ -1081,7 +1092,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   function messageFingerprint(msg, canReuse) {
     const atts = (msg.attachments || []).map(a => `${a.id}:${a.savedGenerationId || ''}:${a.type || ''}`).join(',');
     const u = msg.usage ? `${msg.usage.images || 0},${msg.usage.videos || 0},${msg.usage.hiddenImages || 0},${msg.usage.hiddenVideos || 0}` : '';
-    return `${msg.role}|${msg.stage || ''}|${msg.updatedAt || msg.createdAt || ''}|${msg.text || ''}|${msg.error || ''}|${u}|${atts}|${JSON.stringify(msg.skills || [])}|${canReuse ? 1 : 0}`;
+    return `${msg.role}|${msg.stage || ''}|${msg.updatedAt || msg.createdAt || ''}|${msg.text || ''}|${msg.error || ''}|${msg.approval?.id || ''}|${JSON.stringify(msg.networkReview || null)}|${u}|${atts}|${JSON.stringify(msg.skills || [])}|${canReuse ? 1 : 0}`;
   }
 
   function buildMessageNode(msg, canReuse) {
@@ -1132,7 +1143,32 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         prog.innerHTML = `<span class="mc-pulse"></span><span>${esc(msg.progressText || STAGE_LABELS[msg.stage] || '正在处理…')}</span>`;
         bubble.append(prog);
       }
-      if (msg.error) {
+      if (msg.approval) {
+        const { id, tool, target, expiresAt } = msg.approval;
+        const network = tool === 'network';
+        const card = document.createElement('section');
+        card.className = 'mc-approval';
+        card.dataset.mcApproval = id;
+        card.setAttribute('aria-label', '工具权限确认');
+        const labels = { network: '联网访问', read_file: '读取文件', view_file: '查看文件', list_files: '列出文件', web_search: '联网搜索', search_web: '联网搜索' };
+        card.innerHTML = `<strong role="status">工具权限确认 · ${esc(labels[tool] || tool)}</strong>
+          <code dir="auto">${esc(target)}</code>
+          <p>${network ? `仅限本次访问，可能向该地址发送数据。请核对目标和用途。有效至 ${esc(new Date(expiresAt).toLocaleTimeString('zh-CN'))}，超时后请同步。` : '仅限本次调用。请确认请求符合你的意图。'}</p>
+          <div><button type="button" class="button soft" data-mc-decision="deny">${network ? '拒绝本任务' : '拒绝'}</button>
+          <button type="button" class="button primary" data-mc-decision="allow_once">仅允许本次</button></div>`;
+        bubble.append(card);
+      } else if (msg.networkReview) {
+        const card = document.createElement('section');
+        card.className = 'mc-approval';
+        card.dataset.mcNetworkReview = '';
+        const url = msg.networkReview.url;
+        const link = /^https:\/\/muse\.ai\/thread\/[a-f0-9-]{36}$/i.test(url)
+          ? `<a class="button primary" href="${esc(url)}" target="_blank" rel="noopener noreferrer">前往 Muse 审批</a>` : '';
+        card.innerHTML = `<strong role="status">联网访问待审批</strong>
+          <p>请使用该会话绑定的 Muse 账号，在官网核对访问目标并决定是否允许。处理后或请求超时后，点「同步」获取回复。</p>
+          <div><button type="button" class="button soft" data-mc-sync>同步</button>${link}</div>`;
+        bubble.append(card);
+      } else if (msg.error) {
         const errBox = document.createElement('div');
         errBox.className = `mc-msg-error${msg.stage === 'cancelled' ? ' is-cancelled' : ''}`;
         errBox.textContent = msg.error;
@@ -2059,6 +2095,46 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     }
   }
 
+  async function handleDecision(btn) {
+    const card = btn.closest('[data-mc-approval]');
+    const id = card?.dataset.mcApproval;
+    if (!id || sending || syncing || activeThread?.status !== 'idle' ||
+        !activeThread.messages.some(m => m.approval?.id === id)) return;
+    const action = btn.dataset.mcDecision;
+    const threadId = activeThread.id;
+    const epoch = session().epoch;
+    const current = () => mounted && session().epoch === epoch && activeThread?.id === threadId;
+    syncing = true;
+    card.querySelectorAll('button').forEach(button => { button.disabled = true; });
+    renderHeader();
+    updateComposerControls();
+    try {
+      const data = await apiJson(`api/muse-chat/threads/${threadId}/approval`, { method: 'POST', body: { id, action } });
+      if (!mounted || session().epoch !== epoch) return;
+      upsertThreadSummary(data.thread);
+      renderThreadList();
+      if (current()) {
+        activeThread = data.thread;
+        renderMessages();
+        toast(action === 'deny' ? '已拒绝本次调用，正在同步' : '已允许本次调用，正在同步');
+      }
+    } catch (err) {
+      if (current()) {
+        toast(err.message || '决定未确认，请同步核对。');
+        await selectThread(threadId);
+      }
+      return;
+    } finally {
+      syncing = false;
+      if (mounted) {
+        card.querySelectorAll('button').forEach(button => { button.disabled = false; });
+        renderHeader();
+        updateComposerControls();
+      }
+    }
+    if (current()) await handleSync();
+  }
+
   async function handleSync() {
     const hasSyncTarget = Boolean(activeThread?.canSync ?? activeThread?.museThreadUrl);
     if (statusData?.protocolConfigured === false || syncing || sending || !hasSyncTarget || activeThread.status === 'running') return;
@@ -2084,8 +2160,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       }
       if (data.added > 0) {
         toast(data.mediaCount > 0 ? `已同步新消息（含 ${data.mediaCount} 个附件）` : '已同步 Muse 最新消息');
-      } else if (data.pendingApproval) {
-        toast('Muse 正在等待工具权限确认，暂未同步未完成内容');
+      } else if (data.pendingApproval || data.approvalNotice) {
+        toast(data.approvalNotice || '请核对本轮工具授权请求');
       } else if (data.legacyUnmatched) {
         toast('旧对话没有唯一可核对的历史记录，请在 Muse 官网确认。');
       } else if (data.pendingVerification) {
@@ -2639,7 +2715,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           }
           notifyEnabled = false;
           renderHeader();
-          toast('已关闭后台完成通知');
+          toast('已关闭审批与完成通知');
         } else if (typeof Notification === 'undefined') {
           toast('当前浏览器不支持桌面通知，仍会在标签页标题提示。');
         } else {
@@ -2651,8 +2727,12 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           }
           notifyEnabled = nextNotify;
           renderHeader();
-          toast(notifyEnabled ? '已开启后台生成完成桌面通知' : '未获得浏览器通知权限，将仅在标签页标题提示');
+          toast(notifyEnabled ? '已开启审批与完成桌面通知' : '未获得浏览器通知权限，将仅在标签页标题提示');
         }
+        return;
+      }
+      if (btn.matches('[data-mc-decision]')) {
+        void handleDecision(btn);
         return;
       }
       if (btn.matches('[data-mc-sync]')) {

@@ -76,6 +76,8 @@ async fn execute(
       | "sessions/create"
       | "sessions/delete"
       | "sessions/verify-delete"
+      | "approvals/inspect"
+      | "approvals/decide"
       | "turns/stream"
       | "turns/sync"
       | "egress/probe"
@@ -148,6 +150,7 @@ async fn execute(
   tokio::spawn(async move {
     let _permit = permit;
     let mut state = Submission::NotSubmitted;
+    let network_review = request.network_review.clone();
     let task = protocol_muse::run(
       &route,
       request,
@@ -173,9 +176,29 @@ async fn execute(
         drop(out);
         let pending = matches!(
           code,
-          "unmatched" | "pending_verification" | "pending_approval"
+          "unmatched"
+            | "pending_verification"
+            | "pending_approval"
+            | "approval_unrecognized"
+            | "approval_query_failed"
+            | "approval_uncertain"
+            | "pending_review"
+            | "pending_network_review"
         );
-        let error = json!({"type":"error","error":code,"submissionState":state,"pendingVerification":pending});
+        if code.starts_with("approval_")
+          || matches!(
+            code,
+            "pending_approval" | "pending_review" | "pending_network_review"
+          )
+        {
+          eprintln!("muse approval route={route} outcome={code}");
+        }
+        let mut error = json!({"type":"error","error":code,"submissionState":state,"pendingVerification":pending});
+        if code == "pending_network_review"
+          && let Some(card) = network_review.get()
+        {
+          error["networkApproval"] = card.clone();
+        }
         let _ = emit(&tx, error).await;
         return;
       }
