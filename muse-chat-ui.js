@@ -1164,8 +1164,11 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         const url = msg.networkReview.url;
         const link = /^https:\/\/muse\.ai\/thread\/[a-f0-9-]{36}$/i.test(url)
           ? `<a class="button primary" href="${esc(url)}" target="_blank" rel="noopener noreferrer">前往 Muse 审批</a>` : '';
+        const hint = msg.networkReview.limitReached
+          ? '本轮手动审批已达上限。请使用该会话绑定的 Muse 账号，在官网核对访问目标并决定是否允许。处理后或请求超时后，点「同步」获取回复。'
+          : '请使用该会话绑定的 Muse 账号，在官网核对访问目标并决定是否允许。处理后或请求超时后，点「同步」获取回复。';
         card.innerHTML = `<strong role="status">联网访问待审批</strong>
-          <p>请使用该会话绑定的 Muse 账号，在官网核对访问目标并决定是否允许。处理后或请求超时后，点「同步」获取回复。</p>
+          <p>${hint}</p>
           <div><button type="button" class="button soft" data-mc-sync>同步</button>${link}</div>`;
         bubble.append(card);
       } else if (msg.error) {

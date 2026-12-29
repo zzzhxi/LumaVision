@@ -853,3 +853,92 @@ test('联网审批只通知原会话并跳转官网，超时后同步原轮次�
   });
   assert.equal(decisions, 0);
 });
+
+test('单轮联网手动审批达10次上限后展示官网核对卡片，桌面与窄屏无溢出且处理后可同步完成', { skip: skipBrowser }, async t => {
+  const hex = n => n.toString(16).padStart(64, '0');
+  let submitted;
+  let step = 1;
+  let resolved = false;
+  let decisions = 0;
+  const makeNetworkApproval = (sessionId, requestNodeId, n) => ({
+    tool: 'network',
+    target: `POST https://mcp.example.invalid/rpc/${n}`,
+    sessionId,
+    requestNodeId,
+    expiresAt: Date.now() + 600_000,
+    snapshot: hex(n * 2 - 1),
+    call: hex(n * 2)
+  });
+  const mock = await startProtocolMock(async (url, body, res) => {
+    const finish = value => res.end(JSON.stringify(value) + '\n');
+    if (url === '/v1/sessions/create') return finish({ type: 'complete', sessionId: randomUUID() });
+    if (url === '/v1/turns/stream') {
+      submitted = body;
+      res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+      return finish({
+        type: 'error',
+        error: 'pending_network_review',
+        networkApproval: makeNetworkApproval(body.sessionId, body.requestNodeId, step),
+        submissionState: 'submitted'
+      });
+    }
+    if (url === '/v1/approvals/decide') {
+      decisions++;
+      assert.equal(body.approvalSnapshot, hex(step * 2 - 1));
+      step++;
+      return finish({ decided: true });
+    }
+    if (url === '/v1/turns/sync') {
+      if (resolved) {
+        return finish({ replies: [{ requestNodeId: submitted.requestNodeId, text: '超限后官网核对完成', media: [] }] });
+      }
+      return finish({
+        type: 'error',
+        error: 'pending_network_review',
+        networkApproval: makeNetworkApproval(submitted.sessionId, submitted.requestNodeId, step)
+      });
+    }
+    res.writeHead(404).end();
+  });
+  t.after(() => mock.close());
+  const env = await setupProtocolApp(t, { protocolUrl: mock.url });
+  const chat = env.app.museChat;
+  await chat.saveConfig({ enabled: true });
+  await chat.accounts.importAccounts({ mode: 'single', label: 'netcap', cookieText: 'hatch_sess=netcap' });
+  const thread = await chat.createThread(env.users.member);
+  const base = '/api/muse-chat/threads/' + thread.id;
+  await env.http(base + '/messages', { actor: 'member', method: 'POST', body: { text: '远程 MCP 接入测试' } });
+  let current = await env.waitThread(thread.id);
+  for (let i = 1; i <= 10; i++) {
+    const card = current.messages.at(-1).approval;
+    assert.ok(card, `missing approval card #${i}`);
+    const decideRes = await env.http(base + '/approval', {
+      actor: 'member', method: 'POST', body: { id: card.id, action: 'allow_once' }
+    });
+    assert.equal(decideRes.status, 200);
+    const syncRes = await env.http(base + '/sync', { actor: 'member', method: 'POST', body: {} });
+    assert.equal(syncRes.status, 200);
+    current = syncRes.json.thread;
+    if (i === 10) {
+      assert.equal(syncRes.json.pendingApproval, false);
+      assert.equal(current.upstreamReview, true);
+      assert.equal(current.messages.at(-1).networkReview?.limitReached, true);
+      assert.match(syncRes.json.approvalNotice, /已达上限/);
+    }
+  }
+  assert.equal(decisions, 10);
+
+  await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
+    for (const width of [1280, 375]) {
+      await page.send('Emulation.setDeviceMetricsOverride', { width, height: 820, deviceScaleFactor: 1, mobile: width < 500 });
+      await page.send('Page.navigate', { url: env.base() + '/?cap=' + width + '#muse-chat/' + thread.id });
+      await until(() => page.js('!!document.querySelector("[data-mc-network-review] a")'), 'limit network review card missing');
+      assert.ok(await page.js('document.querySelector("[data-mc-network-review]").textContent.includes("本轮手动审批已达上限")'));
+      assert.equal(await page.js('document.querySelector("[data-mc-network-review] a").href'), 'https://muse.ai/thread/' + submitted.sessionId);
+      assert.ok(await page.js('!document.querySelector("[data-mc-decision]") && document.documentElement.scrollWidth <= innerWidth'));
+    }
+    resolved = true;
+    await page.js('document.querySelector("[data-mc-network-review] button").click()');
+    await until(() => page.js('document.body.textContent.includes("超限后官网核对完成") && !document.querySelector("[data-mc-network-review]")'), 'sync after upstream approval failed');
+  });
+});

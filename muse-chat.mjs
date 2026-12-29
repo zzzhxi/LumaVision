@@ -1330,6 +1330,7 @@ export function createMuseChat(storageRoot, {
 
   const approvalCodes = new Set(['pending_approval', 'pending_review', 'pending_network_review', 'approval_query_failed', 'approval_unrecognized', 'approval_uncertain']);
   const approvalChanged = () => httpError(409, '审批已变化或已处理，请同步核对。', 'approval_changed');
+  const MAX_MANUAL_APPROVAL_DECISIONS = 10;
 
   function approvalRequest(account, pending, route) {
     return {
@@ -1375,23 +1376,28 @@ export function createMuseChat(storageRoot, {
         try {
           const fresh = await accounts.getInternal(account.id);
           if (!matchesApprovalTurn(initial, p, fresh)) throw approvalChanged();
-          const result = error.code === 'pending_network_review'
-            ? error.networkApproval : await engine.approval(approvalRequest(fresh, p, account.route));
-          const { snapshot, call, tool, target, expiresAt } = result;
-          const network = tool === 'network' && error.code === 'pending_network_review' &&
-            result.sessionId === p.sessionId && result.requestNodeId === p.requestNodeId &&
-            Number.isSafeInteger(expiresAt) && expiresAt > now() &&
-            /^(GET|HEAD|POST) https:\/\/[a-z0-9.-]+\/[a-z0-9._\/-]*$/i.test(target);
-          if (![snapshot, call].every(v => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v)) ||
-              (error.code === 'pending_network_review' ? !network :
-                !['read_file', 'view_file', 'list_files', 'web_search', 'search_web'].includes(tool)) ||
-              typeof target !== 'string' || !target || target.length > 512 ||
-              p.decisions?.some(d => d.call === call) || p.decisions?.length >= 4) {
-            throw approvalChanged();
+          if ((p.decisions?.length || 0) >= MAX_MANUAL_APPROVAL_DECISIONS) {
+            upstreamReview = error.code === 'pending_network_review' ? 'network' : true;
+            message = '本轮手动审批已达上限，请在 Muse 官网核对后同步。';
+          } else {
+            const result = error.code === 'pending_network_review'
+              ? error.networkApproval : await engine.approval(approvalRequest(fresh, p, account.route));
+            const { snapshot, call, tool, target, expiresAt } = result;
+            const network = tool === 'network' && error.code === 'pending_network_review' &&
+              result.sessionId === p.sessionId && result.requestNodeId === p.requestNodeId &&
+              Number.isSafeInteger(expiresAt) && expiresAt > now() &&
+              /^(GET|HEAD|POST) https:\/\/[a-z0-9.-]+\/[a-z0-9._\/-]*$/i.test(target);
+            if (![snapshot, call].every(v => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v)) ||
+                (error.code === 'pending_network_review' ? !network :
+                  !['read_file', 'view_file', 'list_files', 'web_search', 'search_web'].includes(tool)) ||
+                typeof target !== 'string' || !target || target.length > 512 ||
+                p.decisions?.some(d => d.call === call)) {
+              throw approvalChanged();
+            }
+            upstreamReview = false;
+            card = { snapshot, call, tool, target, ...(network ? { expiresAt } : {}), id: p.approval?.snapshot === snapshot ? p.approval.id : randomUUID() };
+            message = 'Muse 请求使用工具，请核对后决定。';
           }
-          upstreamReview = false;
-          card = { snapshot, call, tool, target, ...(network ? { expiresAt } : {}), id: p.approval?.snapshot === snapshot ? p.approval.id : randomUUID() };
-          message = 'Muse 请求使用工具，请核对后决定。';
         } catch (err) {
           upstreamReview = err.code === 'pending_network_review' ? 'network' : err.code === 'pending_review';
           message = approvalCodes.has(err.code) || err.code === 'approval_changed'
@@ -1408,7 +1414,7 @@ export function createMuseChat(storageRoot, {
       if (!msg) return;
       if (upstreamReview) current.upstreamReview = upstreamReview;
       else delete current.upstreamReview;
-      if (card && matchesApprovalTurn(t, current, account)) {
+      if (card && matchesApprovalTurn(t, current, account) && (current.decisions?.length || 0) < MAX_MANUAL_APPROVAL_DECISIONS) {
         current.sessionGen ??= account.session_gen || 0;
         current.approval = card;
       } else delete current.approval;
@@ -1425,7 +1431,7 @@ export function createMuseChat(storageRoot, {
       const t = await readThreadRaw(user.id, threadId);
       const p = t.musePendingTurns?.find(item => item.approval?.id === input.id);
       if (t.id !== threadId || t.authorId !== user.id || t.status !== 'idle' || !matchesApprovalTurn(t, p, account) ||
-          p.decisions?.some(d => d.call === p.approval.call) || p.decisions?.length >= 4) throw approvalChanged();
+          p.decisions?.some(d => d.call === p.approval.call) || p.decisions?.length >= MAX_MANUAL_APPROVAL_DECISIONS) throw approvalChanged();
       const { snapshot, call, expiresAt } = p.approval;
       if (p.approval.tool === 'network' && (!Number.isSafeInteger(expiresAt) || expiresAt <= now())) throw approvalChanged();
       // Consume before dispatch. A lost response must never lead to a second decision.
@@ -1485,7 +1491,11 @@ export function createMuseChat(storageRoot, {
         const pending = approvals.find(p => p.assistantMessageId === msg.id);
         if (pending?.upstreamReview === 'network') {
           const url = museSideThreadUrl(thread.museThreadUrl);
-          msgRest.networkReview = { url: url?.pathname === '/thread/' + pending.sessionId ? url.href : null };
+          const limitReached = (pending.decisions?.length || 0) >= MAX_MANUAL_APPROVAL_DECISIONS;
+          msgRest.networkReview = {
+            url: url?.pathname === '/thread/' + pending.sessionId ? url.href : null,
+            ...(limitReached ? { limitReached: true } : {})
+          };
         }
         const approval = pending?.approval;
         if (approval) msgRest.approval = {

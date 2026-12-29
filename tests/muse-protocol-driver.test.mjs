@@ -1881,3 +1881,175 @@ test('审批卡片只在会话结束运行时与通知状态一起发布', async
   assert.equal(final.pendingApproval, true);
   assert.equal(final.messages.at(-1).approval.tool, 'read_file');
 });
+
+test('单轮联网手动审批支持10次，超限后保留官网核对入口并明确提示，不再误报审批已变化', async t => {
+  const sessionId = randomUUID();
+  const hex = n => n.toString(16).padStart(64, '0');
+  const expiresAt = Date.parse('2026-12-24T16:15:00Z');
+  let step = 1;
+  let requestNodeId = null;
+  let resolved = false;
+  let decidedCalls = 0;
+  let inspectCalls = 0;
+  const makeNetworkError = n => Object.assign(new Error('Muse 正在等待联网授权，请及时到 Muse 官网核对。'), {
+    code: 'pending_network_review',
+    submissionState: 'submitted',
+    networkApproval: {
+      tool: 'network',
+      target: `POST https://mcp.example.invalid/step/${n}`,
+      sessionId,
+      requestNodeId,
+      expiresAt,
+      snapshot: hex(n * 2 - 1),
+      call: hex(n * 2)
+    }
+  });
+  const f = await protocolReviewFixture(t, {
+    async createSession() { return { sessionId }; },
+    async runTurn({ requestNodeId: nodeId, onProgress }) {
+      requestNodeId = nodeId;
+      onProgress({ stage: 'working', submissionState: 'submitted', ackMessageId: 'ack-net-cap' });
+      throw makeNetworkError(step);
+    },
+    async syncThread({ pendingRequests }) {
+      if (resolved) {
+        return { replies: pendingRequests.map(p => ({ requestNodeId: p.requestNodeId, text: '官网审批后已完成', media: [] })) };
+      }
+      throw makeNetworkError(step);
+    },
+    async approval({ action, snapshot }) {
+      if (!action) {
+        inspectCalls++;
+        throw new Error('unexpected inspect');
+      }
+      assert.equal(snapshot, hex(step * 2 - 1));
+      decidedCalls++;
+      return { decided: true };
+    }
+  });
+
+  let thread = await f.send();
+  assert.equal(thread.pendingApproval, true);
+  assert.equal(thread.upstreamReview, false);
+
+  for (let i = 1; i <= 10; i++) {
+    const card = thread.messages.at(-1).approval;
+    assert.ok(card, `missing approval card at step ${i}`);
+    assert.equal(card.tool, 'network');
+    assert.equal(card.target, `POST https://mcp.example.invalid/step/${i}`);
+    const decided = await f.chat.decideApproval(f.user, f.id, { id: card.id, action: 'allow_once' });
+    assert.equal(decided.decided, true);
+
+    if (i === 2) {
+      // 未达上限前若上游仍返回同一 call，保持防重放语义（approval_changed）
+      const replay = await f.chat.syncThread(f.user, f.id);
+      assert.equal(replay.pendingApproval, false);
+      assert.match(replay.approvalNotice, /审批已变化或已处理/);
+    }
+
+    step = i + 1;
+    const synced = await f.chat.syncThread(f.user, f.id);
+    thread = synced.thread;
+    if (i < 10) {
+      assert.equal(synced.pendingApproval, true, `step ${i + 1} should still produce local approval card`);
+      assert.equal(thread.upstreamReview, false);
+      assert.equal(thread.messages.at(-1).networkReview, undefined);
+    } else {
+      assert.equal(synced.pendingApproval, false);
+      assert.equal(thread.upstreamReview, true);
+      assert.equal(thread.messages.at(-1).approval, undefined);
+      assert.deepEqual(thread.messages.at(-1).networkReview, {
+        url: `https://muse.ai/thread/${sessionId}`,
+        limitReached: true
+      });
+      assert.match(synced.approvalNotice, /已达上限.*官网核对/);
+      assert.doesNotMatch(synced.approvalNotice, /审批已变化或已处理/);
+      assert.equal(thread.messages.at(-1).error, synced.approvalNotice);
+    }
+  }
+
+  assert.equal(decidedCalls, 10);
+  assert.equal(inspectCalls, 0);
+
+  // 重复点击同步仍保持超限官网核对状态，不会回退为审批已变化
+  const repeat = await f.chat.syncThread(f.user, f.id);
+  assert.equal(repeat.pendingApproval, false);
+  assert.equal(repeat.thread.upstreamReview, true);
+  assert.deepEqual(repeat.thread.messages.at(-1).networkReview, {
+    url: `https://muse.ai/thread/${sessionId}`,
+    limitReached: true
+  });
+  assert.match(repeat.approvalNotice, /已达上限.*官网核对/);
+
+  // 在官网处理完后再次同步，清除核对入口并补回回复
+  resolved = true;
+  const done = await f.chat.syncThread(f.user, f.id);
+  assert.equal(done.synced, true);
+  assert.equal(done.pendingVerification, false);
+  assert.equal(done.thread.upstreamReview, false);
+  assert.equal(done.thread.messages.at(-1).networkReview, undefined);
+  assert.equal(done.thread.messages.at(-1).text, '官网审批后已完成');
+});
+
+test('普通工具手动审批达10次上限后不再查询上游，保留待核对状态并引导去官网处理', async t => {
+  const hex = n => n.toString(16).padStart(64, '0');
+  let step = 1;
+  let resolved = false;
+  let inspectCalls = 0;
+  let decideCalls = 0;
+  const blocked = () => Object.assign(new Error('待核对审批'), { code: 'pending_approval', submissionState: 'submitted' });
+  const f = await protocolReviewFixture(t, {
+    async runTurn({ onProgress }) {
+      onProgress({ stage: 'working', submissionState: 'submitted', ackMessageId: 'ack-tool-cap' });
+      throw blocked();
+    },
+    async syncThread({ pendingRequests }) {
+      if (resolved) {
+        return { replies: pendingRequests.map(p => ({ requestNodeId: p.requestNodeId, text: '工具审批后完成', media: [] })) };
+      }
+      throw blocked();
+    },
+    async approval({ action }) {
+      if (action) {
+        decideCalls++;
+        return { decided: true };
+      }
+      inspectCalls++;
+      return {
+        snapshot: hex(step * 2 - 1),
+        call: hex(step * 2),
+        tool: 'read_file',
+        target: `workspace/file-${step}.txt`
+      };
+    }
+  });
+
+  let thread = await f.send();
+  for (let i = 1; i <= 10; i++) {
+    const card = thread.messages.at(-1).approval;
+    assert.ok(card, `missing tool approval card at step ${i}`);
+    await f.chat.decideApproval(f.user, f.id, { id: card.id, action: 'allow_once' });
+    step = i + 1;
+    const synced = await f.chat.syncThread(f.user, f.id);
+    thread = synced.thread;
+    if (i < 10) {
+      assert.equal(synced.pendingApproval, true);
+      assert.equal(thread.upstreamReview, false);
+    } else {
+      assert.equal(synced.pendingApproval, false);
+      assert.equal(thread.upstreamReview, true);
+      assert.equal(thread.messages.at(-1).approval, undefined);
+      assert.equal(thread.messages.at(-1).networkReview, undefined);
+      assert.match(synced.approvalNotice, /已达上限.*官网核对/);
+      assert.equal(thread.messages.at(-1).error, synced.approvalNotice);
+    }
+  }
+  assert.equal(decideCalls, 10);
+  assert.equal(inspectCalls, 10);
+
+  resolved = true;
+  const done = await f.chat.syncThread(f.user, f.id);
+  assert.equal(done.synced, true);
+  assert.equal(done.thread.upstreamReview, false);
+  assert.equal(done.thread.messages.at(-1).text, '工具审批后完成');
+});
