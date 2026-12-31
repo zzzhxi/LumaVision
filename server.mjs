@@ -255,6 +255,10 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
     assert(user.role==='admin','仅管理员可以访问管理后台。',403);
     return user;
   };
+  const writeAsAdmin=(actor,operation)=>auth.withAuthLock(async()=>{
+    await auth.assertActiveAdmin(actor.id);
+    return operation();
+  });
   const metrics=()=>({uploads:{active:activeUploads,reservedBytes:uploadBytes},storage:store.metrics(),derivatives:derivatives.metrics(),memory:process.memoryUsage()});
   // 作者本人可管理；无归属的历史作品保持原有本地行为，仅限登录用户。
   async function requireWorkOwner(req,id){
@@ -360,24 +364,24 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
       }
       if(path==='/api/admin/generation-sources'&&req.method==='POST'){
         sameOrigin(req);const actor=await requireAdmin(req),input=await readJson(req,65536);
-        await auth.assertActiveAdmin(actor.id);
-        json(res,201,{source:await sources.save(input)});return;
+        json(res,201,{source:await writeAsAdmin(actor,()=>sources.save(input))});return;
       }
       const generationSource=/^\/api\/admin\/generation-sources\/([0-9a-f-]{36})$/.exec(path);
       if(generationSource&&req.method==='PUT'){
         sameOrigin(req);const actor=await requireAdmin(req),input=await readJson(req,65536);
-        await auth.assertActiveAdmin(actor.id);
-        json(res,200,{source:await sources.save(input,generationSource[1])});return;
+        json(res,200,{source:await writeAsAdmin(actor,()=>sources.save(input,generationSource[1]))});return;
       }
       if(generationSource&&req.method==='DELETE'){
         sameOrigin(req);const actor=await requireAdmin(req),input=await readJson(req,4096);
-        await auth.assertActiveAdmin(actor.id);
         assert(input.confirm===true,'删除来源需要二次确认。');
-        const source=await sources.get(generationSource[1]);
-        assert(source,'生成来源不存在。',404);
-        if(source.kind==='image')await generationService.removeSource(source.id);
-        else await videos.removeSource(source.id);
-        json(res,200,{deleted:source.id});return;
+        const deleted=await writeAsAdmin(actor,async()=>{
+          const source=await sources.get(generationSource[1]);
+          assert(source,'生成来源不存在。',404);
+          if(source.kind==='image')await generationService.removeSource(source.id);
+          else await videos.removeSource(source.id);
+          return source.id;
+        });
+        json(res,200,{deleted});return;
       }
       if(path==='/api/admin/generation-source-test'&&req.method==='POST'){
         sameOrigin(req);const actor=await requireAdmin(req),input=await readJson(req,65536);
@@ -390,8 +394,7 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
       }
       if(path==='/api/admin/generation-config'&&req.method==='PUT'){
         sameOrigin(req);const actor=await requireAdmin(req),input=await readJson(req,32768);
-        await auth.assertActiveAdmin(actor.id);
-        json(res,200,await generationService.save(input));return;
+        json(res,200,await writeAsAdmin(actor,()=>generationService.save(input)));return;
       }
       if(path==='/api/admin/generation-models'&&req.method==='POST'){
         sameOrigin(req);const actor=await requireAdmin(req),input=await readJson(req,32768);

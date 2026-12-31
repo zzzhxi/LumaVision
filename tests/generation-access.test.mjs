@@ -65,6 +65,32 @@ async function setup(t) {
     async restart() { await stop(); app = await createApp({ storageRoot: root, videoPollMs: 10, imagePollMs: 10, videoFetch }); await start(); } };
 }
 
+test('来源写入和旧配置接口在认证锁内复核管理员，排队时被降权不会修改配置', async t => {
+  const env = await setup(t);
+  const { auth } = env.app;
+  const source = await env.addSource();
+  const initial = (await env.http(sourcesPath)).body;
+  const lock = auth.withAuthLock;
+  const changeRole = role => auth.adminUpdateUser(env.users.admin.id, env.users.other.id, { role });
+  let demotions = 0;
+  auth.withAuthLock = async operation => {
+    await changeRole('user');
+    demotions++;
+    return lock(operation);
+  };
+  for (const [method, path, body] of [
+    ['POST', sourcesPath, { ...source, apiKey: key, name: '新来源' }],
+    ['PUT', sourcesPath + '/' + source.id, { ...source, name: '修改来源' }],
+    ['DELETE', sourcesPath + '/' + source.id, { confirm: true }],
+    ['PUT', '/api/admin/generation-config', {}]
+  ]) {
+    await changeRole('admin');
+    assert.equal((await env.http(path, { actor: 'other', method, body })).status, 403);
+    assert.deepEqual((await env.http(sourcesPath)).body, initial);
+  }
+  assert.equal(demotions, 4);
+});
+
 test('个人 Key 已移除，额度由管理员接口设置并可恢复默认', async t => {
   const env = await setup(t);
   assert.equal((await env.http('/api/access', { actor: null })).status, 401);
