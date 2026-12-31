@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../server.mjs';
 import { createApiAccess } from '../api-access.mjs';
 import { modelKey } from '../generation-sources.mjs';
+import { skipBrowser, withBrowser } from './browser-fixture.mjs';
 
 const key = 'offline-video-key';
 const sourcesPath = '/api/admin/generation-sources';
@@ -81,6 +82,105 @@ async function setup(t, handler, { waitMs = 2000 } = {}) {
   const modelId = source => modelKey(source.id, source.models[0].id);
   return { storageRoot, get app() { return app; }, http, submit, until, addSource, modelId, calls, users, cookies, async restart(downtime = 0) { await stop(); await delay(downtime); await start(); } };
 }
+
+test('恢复未派发视频只允许原任务的有效预占，失败历史不会挤掉活动任务', async t => {
+  const env = await setup(t, async url => url.endsWith('/videos')
+    ? Response.json({ id: 'reserved' }) : Response.json({ status: 'queued' }));
+  const author = env.users.member;
+  const directory = join(env.storageRoot, 'video-jobs');
+  const save = async (status, created, quotaSettled = true) => {
+    const id = 'video-' + randomUUID();
+    const job = {
+      ...metadata(), id, status, created, authorId: author.id, generationId: 'generation-' + randomUUID(),
+      quotaEnforced: true, quotaSettled, quotaJobId: id, model: 'Kling', modelId: 'generic-video',
+      sourceSnapshot: { baseUrl: 'http://generic.test/v1', type: 'openai', apiKey: key },
+      references: [], progress: 0
+    };
+    await writeFile(join(directory, id + '.json'), JSON.stringify(job));
+    return id;
+  };
+  const invalid = [];
+  for (const state of ['released', 'settled', 'missing', 'missing-legacy']) {
+    const id = await save('accepted', 1, state !== 'missing-legacy');
+    if (!state.startsWith('missing')) {
+      await env.app.access.reserve(author.id, 'video', 1, id, { category: 'Kling' });
+      await env.app.access.settle(author.id, 'video', id, state === 'released' ? 0 : 1);
+    }
+    invalid.push(id);
+  }
+  for (let i = 0; i < 21; i++) await save('failed', i + 10);
+  await env.restart();
+  for (const id of invalid) {
+    const job = await env.until(id, 'failed', 'member');
+    assert.match(job.error, /预占/);
+  }
+  assert.equal(env.calls.length, 0);
+  assert.equal((await env.app.access.pending(author.id)).length, 0);
+  const valid = await save('accepted', 2);
+  await env.app.access.reserve(author.id, 'video', 1, valid, { category: 'Kling' });
+  await env.restart();
+  await env.until(valid, 'queued', 'member');
+  const { jobs: listed } = await (await env.http(jobs, { actor: 'member' })).json();
+  assert.equal(listed.filter(job => job.status === 'failed').length, 20);
+  assert.equal(listed.find(job => job.id === valid)?.status, 'queued');
+  const second = await (await env.http(jobs + '?historyPage=2', { actor: 'member' })).json();
+  assert.equal(second.historyPages, 2);
+  assert.equal(second.historyPage, 2);
+  assert.equal(second.jobs.find(job => job.id === valid)?.status, 'queued');
+  assert.equal(second.jobs.filter(job => job.status === 'failed').length, 5);
+  assert.equal(new Set([...listed, ...second.jobs].map(job => job.id)).size, 26);
+  assert.equal((await env.http(jobs + '?historyPage=0')).status, 400);
+  assert.deepEqual((await (await env.http(jobs)).json()).jobs, []);
+  await env.restart();
+  await env.until(valid, 'queued', 'member');
+  assert.equal(env.calls.filter(url => url.endsWith('/videos')).length, 1);
+});
+
+test('桌面和窄屏翻阅视频历史时保留活动进度，删除最后一项后回到有效页', { skip: skipBrowser }, async t => {
+  const env = await setup(t, async url => url.endsWith('/videos')
+    ? Response.json({ id: 'running' }) : Response.json({ status: 'queued' }), { waitMs: 60000 });
+  await env.app.auth.completeOnboarding(env.users.member.id, { accountType: 'personal' });
+  const source = await env.addSource();
+  const { job } = await env.submit(metadata({ modelId: env.modelId(source) }), false, 'member');
+  await env.until(job.id, 'queued', 'member');
+  const directory = join(env.storageRoot, 'video-jobs');
+  for (let i = 0; i < 21; i++) {
+    const id = 'video-' + randomUUID();
+    await writeFile(join(directory, id + '.json'), JSON.stringify({
+      ...metadata(), id, authorId: env.users.member.id, created: job.created + i + 1, references: [],
+      status: i === 0 ? 'submission_unknown' : 'failed'
+    }));
+  }
+  await env.restart();
+  const base = 'http://127.0.0.1:' + env.app.server.address().port;
+  await withBrowser(env.storageRoot, base, env.cookies.member, async (page, until) => {
+    const wait = expr => until(() => page.js(expr).catch(() => false), expr);
+    const progress = `!!document.querySelector('[data-id="${job.id}"] progress')`;
+    for (const width of [1280, 390]) {
+      await page.send('Emulation.setDeviceMetricsOverride', { width, height: 850, deviceScaleFactor: 1, mobile: width < 500 });
+      await page.send('Page.navigate', { url: base + '/?width=' + width + '#drafts' });
+      await wait(`document.querySelector('[data-view="drafts"].active') && location.search === '?width=${width}'`);
+      await page.js(`document.querySelector('[data-studio-tab="generations"]').click()`);
+      await wait('document.querySelectorAll(".video-job.is-stopped").length === 20');
+      assert.equal(await page.js(progress), true);
+      await page.js(`document.querySelector('[data-action="video-history-next"]').click()`);
+      await wait('document.querySelectorAll(".video-job.is-stopped").length === 1');
+      assert.equal(await page.js(progress), true);
+      assert.ok(await page.js('document.querySelector(".is-stopped").textContent.includes("提交结果待确认")'));
+      assert.ok(await page.js('document.documentElement.scrollWidth <= innerWidth'));
+      if (width === 1280) {
+        await page.js(`document.querySelector('[data-action="video-history-prev"]').click()`);
+        await wait('document.querySelectorAll(".video-job.is-stopped").length === 20');
+      } else {
+        await page.js('document.querySelector("[data-video-job-delete]").click()');
+        await wait('document.querySelector("#confirm").open');
+        await page.js('document.querySelector("#confirm button[type=submit]").click()');
+        await wait('document.querySelector("#gallery-pager").hidden && document.querySelectorAll(".video-job.is-stopped").length === 20');
+        assert.equal(await page.js(progress), true);
+      }
+    }
+  });
+});
 
 test('视频来源由管理员维护，参考图和特殊比例送往指定来源，成片私有且可投稿', async t => {
   let submission;

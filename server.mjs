@@ -402,7 +402,11 @@ export async function createApp({storageRoot=resolve(root,'data'),publicOrigin,s
         json(res,200,await generationService.models(input));return;
       }
       if(path==='/api/video-jobs'&&req.method==='GET'){
-        const user=await requireUser(req);json(res,200,{jobs:videos.list(user.id)});return;
+        const user=await requireUser(req);
+        const page=new URL(req.url,'http://localhost').searchParams.get('historyPage');
+        if(page===null){json(res,200,{jobs:videos.list(user.id)});return;}
+        assert(/^[1-9]\d*$/.test(page)&&Number.isSafeInteger(Number(page)),'视频任务历史页码不正确。');
+        json(res,200,videos.listPage(user.id,Number(page)));return;
       }
       const videoJob=/^\/api\/video-jobs\/(video-[0-9a-f-]{36})$/.exec(path);
       if(videoJob&&req.method==='GET'){

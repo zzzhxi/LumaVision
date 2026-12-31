@@ -156,13 +156,7 @@ export function createVideoGeneration(storageRoot, generations, { fetchImpl = fe
         const record = await generations.get(job.generationId);
         if (record) { await finish(job, 'succeeded'); continue; }
         else if (!active.has(job.status) && job.status !== 'submission_unknown') await finish(job, job.status, job.error || '');
-        else if (active.has(job.status) && job.status !== 'submitting' && access) {
-          const reserved = await access.lookupJob(job.authorId, job.quotaJobId || job.id);
-          if (!reserved) {
-            try { await access.reserve(job.authorId, 'video', 1, job.quotaJobId || job.id, { category: job.model }); job.quotaJobId = job.quotaJobId || job.id; job.quotaSettled = true; }
-            catch (error) { await finish(job, 'failed', error.message); continue; }
-          } else job.quotaSettled = true;
-        }
+        else if (active.has(job.status) && access) job.quotaJobId ??= job.id;
       }
       if (['queued', 'processing', 'saving'].includes(job.status) && !leases.has(job.id) && scheduler) {
         const lease = scheduler.restore('video', job.id, job.authorId);
@@ -234,6 +228,19 @@ export function createVideoGeneration(storageRoot, generations, { fetchImpl = fe
       if (!['16:9', '9:16'].includes(job.ratio)) payload.extra = '画面宽高比为 ' + job.ratio;
       if (job.references.length) payload.images = await Promise.all(job.references.map(async (mime, index) =>
         'data:' + mime + ';base64,' + (await readFile(refPath(job, index))).toString('base64')));
+      // A restored task file alone cannot authorize a new upstream submission.
+      if (access || job.quotaEnforced) {
+        const reserved = await access?.lookupJob(job.authorId, job.id);
+        if (reserved?.status !== 'pending' || reserved.kind !== 'video' || reserved.amount !== 1 ||
+            reserved.userId !== job.authorId || reserved.jobId !== job.id ||
+            (job.quotaJobId && job.quotaJobId !== job.id) ||
+            (reserved.category && reserved.category !== job.model)) {
+          job.quotaJobId = null; // Never settle a different reservation during terminal cleanup.
+          await finish(job, 'failed', '视频预占已结束或与任务不一致，请核对额度后重新生成。');
+          return;
+        }
+        job.quotaJobId = job.id;
+      }
       job = await update(job, { status: 'submitting', deadline: Date.now() + waitMs });
       try {
         const result = await json('/videos', snapshot, 60_000, payload);
@@ -323,6 +330,23 @@ export function createVideoGeneration(storageRoot, generations, { fetchImpl = fe
       }
     }
   }
+  function listPage(authorId, requestedPage = 1) {
+    const running = [], history = [];
+    for (const job of jobs.values()) {
+      if (job.authorId !== authorId || ['succeeded', 'deleted'].includes(job.status)) continue;
+      (active.has(job.status) ? running : history).push(job);
+    }
+    const newest = (a, b) => b.created - a.created || b.id.localeCompare(a.id);
+    const size = 20;
+    const historyPages = Math.max(1, Math.ceil(history.length / size));
+    const historyPage = Math.min(requestedPage, historyPages);
+    const start = (historyPage - 1) * size;
+    return {
+      jobs: running.concat(history.sort(newest).slice(start, start + size)).sort(newest).map(view),
+      historyPage, historyPages
+    };
+  }
+
   return {
     ready,
     async catalogue() { return sources.public('video'); },
@@ -406,10 +430,8 @@ export function createVideoGeneration(storageRoot, generations, { fetchImpl = fe
         return view(job);
       });
     },
-    list(authorId) {
-      return [...jobs.values()].filter(job => job.authorId === authorId && job.status !== 'succeeded' && job.status !== 'deleted')
-        .sort((a, b) => b.created - a.created).slice(0, 20).map(view);
-    },
+    listPage,
+    list(authorId) { return listPage(authorId).jobs; },
     get(id, authorId) {
       return view(ownedJob(id, authorId));
     },

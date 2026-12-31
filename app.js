@@ -577,6 +577,7 @@ function clearPrivateSession(){
   state.myWorks=[];state.generations=[];state.reviewPending=[];state.reviewRejected=[];state.reviewWithdrawn=[];state.creatorPending=[];
   for(const {id} of videoJobs){cardNodes.get(id)?.remove();cardNodes.delete(id);cardMarks.delete(id);}
   videoJobs=[];videoJobsError=false;videoJobsSeq++;clearTimeout(videoJobsTimer);
+  videoHistoryPage=videoHistoryPages=1;
   state.adminUsers=[];state.adminUserTotal=0;state.adminUserPages=1;state.adminUserCounts=null;state.adminUserError='';
   state.adminUserFilters={q:'',role:'all',status:'all',creatorStatus:'all',kind:'all',page:1};state.adminTab='users';
   state.userWorks=[];state.viewUser=null;state.userViewId=null;state.generationError=false;
@@ -666,17 +667,20 @@ const videoJobLabels={accepted:'等待提交',submitting:'正在提交',queued:'
 const videoJobActive=job=>job.status!=='failed'&&job.status!=='submission_unknown';
 const isVideoJobView=()=>state.view==='drafts'&&state.studioTab==='generations'&&Boolean(state.user);
 let videoJobs=[],videoJobsTimer,videoJobsSeq=0,videoJobsError=false;
-async function loadVideoJobs(){
+let videoHistoryPage=1,videoHistoryPages=1;
+async function loadVideoJobs(page=videoHistoryPage){
   clearTimeout(videoJobsTimer);
   const epoch=sessionEpoch,seq=++videoJobsSeq;
   if(!state.user)return;
   const current=()=>sessionEpoch===epoch&&seq===videoJobsSeq;
   try{
-    const data=await requestJson('/api/video-jobs');
+    const data=await requestJson('/api/video-jobs?historyPage='+page);
     if(!current())return;
     const next=data.jobs,ids=new Set(next.map(job=>job.id));
     const completed=videoJobs.some(job=>videoJobActive(job)&&!ids.has(job.id));
     videoJobs=next;videoJobsError=false;
+    videoHistoryPage=data.historyPage||1;
+    videoHistoryPages=data.historyPages||1;
     if(completed)await loadGenerations(false);
   }catch{
     if(!current())return;
@@ -1967,6 +1971,10 @@ function render({ animateGallery = true } = {}) {
   renderGallery(items,{animate:animateGallery});
   let pager=$('#gallery-pager');if(!pager){pager=document.createElement('div');pager.id='gallery-pager';pager.className='gallery-pager';$('#cards').after(pager);}
   pager.hidden=!galleryEndpoint()||(state.view==='creations'&&!state.user);pager.innerHTML=!pager.hidden?`<button class="button soft" data-action="gallery-prev" ${!galleryHistory.length||galleryLoading?'disabled':''}>上一页</button><span>${galleryLoading?'正在加载…':`第 ${galleryHistory.length+1} 页 · ${galleryTotal} 件上传作品`}</span><button class="button soft" data-action="gallery-next" ${!galleryCursor||galleryLoading?'disabled':''}>下一页</button>`:'';
+  if(isVideoJobView()&&videoHistoryPages>1){
+    pager.hidden=false;
+    pager.innerHTML=`<button class="button soft" data-action="video-history-prev" ${videoHistoryPage<=1?'disabled':''}>上一页</button><span>失败与待确认的视频任务 · ${videoHistoryPage} / ${videoHistoryPages}</span><button class="button soft" data-action="video-history-next" ${videoHistoryPage>=videoHistoryPages?'disabled':''}>下一页</button>`;
+  }
   $('#result-count').textContent=state.view==='drafts'?`${items.length} ${ {drafts:'份草稿',generations:'条生成记录',submissions:'件投稿'}[state.studioTab]}`:`${items.length} 个灵感`;
   announceGallery(items);
   $('#saved-count').textContent=state.saved.size||'';
@@ -2643,6 +2651,8 @@ document.addEventListener('click',event=>{
   switch(button.dataset.action){
     case 'user-next':if(userCursor){userHistory.push(userCurrentCursor);openUserPage(state.userViewId,userCursor);}break;
     case 'user-prev':if(userHistory.length)openUserPage(state.userViewId,userHistory.pop());break;
+    case 'video-history-prev':if(isVideoJobView()&&videoHistoryPage>1)void loadVideoJobs(videoHistoryPage-1);break;
+    case 'video-history-next':if(isVideoJobView()&&videoHistoryPage<videoHistoryPages)void loadVideoJobs(videoHistoryPage+1);break;
     case 'gallery-next':if(galleryCursor&&!galleryLoading){galleryHistory.push(galleryCurrentCursor);loadGalleryPage(galleryCursor);$('#cards').scrollIntoView({block:'start'});}break;
     case 'gallery-prev':if(galleryHistory.length&&!galleryLoading){loadGalleryPage(galleryHistory.pop());$('#cards').scrollIntoView({block:'start'});}break;
     case 'create':openCreator();break;
