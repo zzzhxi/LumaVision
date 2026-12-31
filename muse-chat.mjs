@@ -1811,6 +1811,7 @@ export function createMuseChat(storageRoot, {
           const jobId = `mdelete-${thread.id.slice('mchat-'.length)}`;
           remoteJob = await operations.queueDeletion(jobId, thread, now()).catch(error => {
             console.error('Muse 官网删除记录写入失败', jobId, error.code || error.name);
+            throw httpError(503, '暂时无法保存官网删除任务，站内对话已保留，请稍后重试。', 'deletion_queue_failed');
           });
         }
         try {

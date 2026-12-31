@@ -1085,6 +1085,24 @@ async function protocolReviewFixture(t, overrides = {}) {
   };
 }
 
+test('官网删除任务持久化失败保留原对话，恢复后可重新删除', async t => {
+  let calls = 0;
+  const f = await protocolReviewFixture(t, {
+    async createSession() { return { sessionId: randomUUID() }; },
+    async deleteThread() { calls++; return { deleted: true }; }
+  });
+  await f.send();
+  const job = join(f.root, 'muse-chat', 'operations', 'mdelete-' + f.id.slice(6) + '.json');
+  await mkdir(job);
+  await assert.rejects(f.chat.deleteThread(f.user, f.id), { status: 503, code: 'deletion_queue_failed' });
+  assert.equal((await f.chat.getThread(f.user, f.id)).thread.id, f.id);
+  assert.equal(calls, 0);
+  await rm(job, { recursive: true });
+  assert.equal((await f.chat.deleteThread(f.user, f.id)).deleted, f.id);
+  for (let i = 0; i < 100 && !calls; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(calls, 1);
+});
+
 test('视频同步及发送前补拉修正原轮次交付状态，不覆盖新结果或重复计费', async t => {
   for (const mode of ['manual', 'automatic', 'newer']) {
     let first = true;
