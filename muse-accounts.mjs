@@ -1128,7 +1128,8 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
     const routeSig = typeof raw.routeSig === 'string' ? raw.routeSig.slice(0, 160) : '';
     const sessionGen = Number.isSafeInteger(Number(raw.sessionGen)) && Number(raw.sessionGen) >= 0 ? Number(raw.sessionGen) : 0;
     const note = typeof raw.note === 'string' ? raw.note.trim().slice(0, 200) : '';
-    return { state: raw.state, checkedAt, routeSig, sessionGen, note };
+    const turnId = typeof raw.turnId === 'string' ? raw.turnId : null;
+    return { state: raw.state, checkedAt, routeSig, sessionGen, note, turnId };
   }
 
   function serial(action) {
@@ -2725,7 +2726,7 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
         return updateFieldsLocked(aid, patch);
       });
     },
-    async recordVideoOutcome(aid, { state: videoState, note = '', route = null, sessionGen = undefined } = {}) {
+    async recordVideoOutcome(aid, { state: videoState, note = '', route = null, sessionGen = undefined, turnId = null, fromSync = false } = {}) {
       if (!VALID_VIDEO_STATES.has(videoState)) return null;
       return serial(async () => {
         const acc = state.accounts.find(a => a.id === aid);
@@ -2733,9 +2734,15 @@ export function createMuseAccounts(storageRoot, { fetchImpl = fetch, proxyStore 
         const nowSec = Math.floor(now() / 1000);
         const resolvedRoute = route || resolveRouteSync(acc);
         const gen = sessionGen !== undefined ? Number(sessionGen) : Number(acc.session_gen || 0);
+        // A delayed attachment may correct its original sample, never a newer turn's result.
+        const previous = acc.video_status;
+        if (fromSync && (!turnId || gen !== (acc.session_gen || 0) ||
+            (previous && (previous.turnId !== turnId || previous.sessionGen !== gen ||
+              previous.routeSig !== routeSignature(resolvedRoute))))) return null;
         return updateFieldsLocked(aid, {
           video_status: {
             state: videoState,
+            turnId,
             checkedAt: nowSec,
             routeSig: routeSignature(resolvedRoute),
             sessionGen: gen,

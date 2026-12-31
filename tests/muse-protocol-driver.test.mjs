@@ -1071,7 +1071,7 @@ async function protocolReviewFixture(t, overrides = {}) {
   const { id } = await chat.createThread(user);
   const path = join(root, 'muse-chat', 'threads', user.id, id + '.json');
   return {
-    chat, user, admin, id, driver, path, read: async () => JSON.parse(await readFile(path, 'utf8')),
+    chat, user, admin, id, driver, root, path, read: async () => JSON.parse(await readFile(path, 'utf8')),
     send: async () => {
       await chat.sendMessage(user, id, { text: '测试' });
       return waitForThreadIdle(chat, user, id);
@@ -1084,6 +1084,42 @@ async function protocolReviewFixture(t, overrides = {}) {
     }
   };
 }
+
+test('视频同步及发送前补拉修正原轮次交付状态，不覆盖新结果或重复计费', async t => {
+  for (const mode of ['manual', 'automatic', 'newer']) {
+    let first = true;
+    const f = await protocolReviewFixture(t, {
+      async runTurn({ sessionId, requestNodeId }) {
+        const missing = first ? 1 : 0;
+        first = false;
+        return { sessionId, requestNodeId, text: '回复', media: [], missing, missingVideo: missing };
+      },
+      async syncThread({ pendingRequests }) {
+        const tempPath = join(f.root, randomUUID() + '.webm');
+        const bytes = await readFile(new URL('./fixtures/flower.webm', import.meta.url));
+        await writeFile(tempPath, bytes);
+        const media = [{ tempPath, type: 'video', mime: 'video/webm', sha256: createHash('sha256').update(bytes).digest('hex') }];
+        return { replies: [{ requestNodeId: pendingRequests[0].requestNodeId, text: '回复', media }] };
+      }
+    });
+    await f.send();
+    const { accountId } = await f.read();
+    const status = async () => (await f.chat.accounts.getPublic(accountId)).videoStatus.state;
+    assert.equal(await status(), 'delivery_error');
+    if (mode === 'newer') await f.chat.accounts.recordVideoOutcome(accountId, { state: 'weekly_limit' });
+    if (mode === 'automatic') await f.send();
+    else assert.equal((await f.chat.syncThread(f.user, f.id)).mediaCount, 1);
+    assert.equal(await status(), mode === 'newer' ? 'weekly_limit' : 'delivered');
+    assert.equal((await f.chat.getThread(f.user, f.id)).quota.video.used, 1);
+    if (mode === 'manual') {
+      await f.chat.accounts.recordVideoOutcome(accountId, { state: 'weekly_limit' });
+      const replay = await f.chat.syncThread(f.user, f.id);
+      assert.equal(replay.mediaCount, 0);
+      assert.equal(replay.quota.video.used, 1);
+      assert.equal(await status(), 'weekly_limit');
+    }
+  }
+});
 
 test('视频限额与地区错误只更新视频状态，保留账号、文字对话与原有会话', async t => {
   const root = await mkdtemp(join(tmpdir(), 'luma-video-status-'));

@@ -248,7 +248,7 @@ export function createMuseChat(storageRoot, {
   const turnSkillsRoot = join(chatDir, 'turn-skills');
 
   const proxyStore = createMuseProxyStore(storageRoot, { ...(proxyOptions || {}), now });
-  async function recordVideoStatus(account, delivered, missing, hidden, text) {
+  async function recordVideoStatus(account, delivered, missing, hidden, text, turnId, fromSync = false) {
     const outcome = delivered
       ? { state: 'delivered', note: hidden > 0 ? '上游已交付视频（因本地额度已隐藏）' : '本轮已交付有效视频' }
       : missing
@@ -256,7 +256,7 @@ export function createMuseChat(storageRoot, {
         : videoLimitNotice(text);
     if (!outcome) return;
     await accounts.recordVideoOutcome(account.id, {
-      ...outcome, route: account.route, sessionGen: account.session_gen || 0
+      ...outcome, route: account.route, sessionGen: account.session_gen || 0, turnId, fromSync
     }).catch(error => console.error('Muse 视频状态保存失败', error.code || error.name));
   }
 
@@ -1144,6 +1144,9 @@ export function createMuseChat(storageRoot, {
           quotaSnap, priorMediaHashes: known, committedFiles, allowRunning: automatic
         });
         savedThread = applied.savedThread;
+        for (const video of applied.videoDeliveries) {
+          await recordVideoStatus(account, true, false, video.hidden, '', video.turnId, true);
+        }
         added += applied.added;
         mediaCount += applied.mediaCount;
         for (const hash of applied.knownHashes) known.add(hash);
@@ -1173,6 +1176,7 @@ export function createMuseChat(storageRoot, {
     let mediaCount = 0;
     const knownHashes = new Set(priorMediaHashes || []);
     const stagedReplies = [];
+    const videoDeliveries = [];
     for (const reply of replies || []) {
       const newMediaItems = (reply.media || []).filter(item => !item.sha256 || !knownHashes.has(item.sha256));
       const meta = reqMap.get(reply.requestNodeId);
@@ -1215,6 +1219,9 @@ export function createMuseChat(storageRoot, {
           throw httpError(409, 'Muse 会话或轮次已变化。', 'unmatched');
         }
         const missing = Math.max(reply.missing || 0, reply.missingVideo || 0) + staged.extraMissing;
+        if (staged.deliveredVideos || staged.hiddenVideos) {
+          videoDeliveries.push({ turnId: origMsg.turnId, hidden: staged.hiddenVideos });
+        }
         const hasContent = Boolean(reply.text?.trim() || staged.deliveredAttachments.length ||
           staged.hiddenImages || staged.hiddenVideos || origMsg.attachments?.length || origMsg.hiddenMediaHashes?.length);
         if (meta.legacyAnchor && reply.matchedNodeId) {
@@ -1325,7 +1332,7 @@ export function createMuseChat(storageRoot, {
       }
       return t;
     });
-    return { savedThread, added, mediaCount, knownHashes };
+    return { savedThread, added, mediaCount, knownHashes, videoDeliveries };
   }
 
   const approvalCodes = new Set(['pending_approval', 'pending_review', 'pending_network_review', 'approval_query_failed', 'approval_unrecognized', 'approval_uncertain']);
@@ -2491,7 +2498,7 @@ export function createMuseChat(storageRoot, {
         }
         const hasVideoDelivered = deliveredAttachments.some(a => a.type === 'video') || hiddenVideos > 0;
         const hasVideoError = (result.missingVideo || 0) > 0 || extraMissingVideo > 0 || (result.missingByStage?.video_preview || 0) > 0;
-        await recordVideoStatus(currentAccount, hasVideoDelivered, hasVideoError, hiddenVideos, result.text);
+        await recordVideoStatus(currentAccount, hasVideoDelivered, hasVideoError, hiddenVideos, result.text, turnId);
       } finally {
         await clearTurnSkills(turnSkillDir);
         if (result?.downloadDir) {
@@ -3069,7 +3076,7 @@ export function createMuseChat(storageRoot, {
 
         const hasVideoDelivered = deliveredAttachments.some(a => a.type === 'video') || hiddenVideos > 0;
         const hasVideoError = (result.missingVideo || 0) > 0 || extraMissingVideo > 0;
-        await recordVideoStatus(currentAccount, hasVideoDelivered, hasVideoError, hiddenVideos, result.text);
+        await recordVideoStatus(currentAccount, hasVideoDelivered, hasVideoError, hiddenVideos, result.text, turnId);
       } finally {
         if (!threadFinalized) {
           await withThreadLock(threadId, async () => {
