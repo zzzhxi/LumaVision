@@ -546,6 +546,8 @@ function galleryEndpoint(){
 }
 async function loadGalleryPage(cursor=null){
   const endpoint=galleryEndpoint();if(!endpoint||endpoint==='/api/user/works'&&!state.user)return;
+  // A full list requested on another view must not overwrite this filtered page.
+  if(endpoint==='/api/user/works')myWorksSeq++;
   const params=galleryParams(),key=endpoint+'?'+params,seq=++gallerySeq,epoch=sessionEpoch;
   galleryKey=key;galleryLoading=true;if(cursor)params.set('cursor',cursor);
   try{
@@ -630,6 +632,9 @@ async function loadMyWorks({silent=false}={}){
   const userId = state.user?.id;
   if (!userId) return;
   if(state.view==='creations'){await loadGalleryPage();if(location.hash.startsWith('#prompt/'))route();return;}
+  if(galleryKey.startsWith('/api/user/works?')){
+    gallerySeq++;galleryKey='';galleryLoading=false;
+  }
   const seq=++myWorksSeq;
   const fetchAll=async(retry=true)=>{
     let cursor=null;
@@ -1727,8 +1732,8 @@ function results() {
   const matches=p=>(state.type==='all'||(p.mediaTypes?p.mediaTypes.includes(state.type):p.media?.length?p.media.some(m=>m.type===state.type):p.type===state.type))&&(state.category==='全部灵感'||p.category===state.category||p.tags.includes(state.category))&&(state.model==='all'||p.model===state.model);
   if(state.view==='creations'){
     // 我的作品：本人全部审核状态 + 无归属的历史上传作品；筛选条件与探索视图共用。
-    const works=state.user?[...state.myWorks,...state.works.filter(p=>p.uploaded&&!p.authorId)]:[];
-    items=[...new Map(works.map(p=>[p.id,p])).values()].filter(p=>matches(p)&&(state.workStatus==='all'?p.status!=='withdrawn':p.status===state.workStatus));
+    const works=state.user?state.myWorks:[];
+    items=works.filter(p=>matches(p)&&(state.workStatus==='all'?p.status!=='withdrawn':p.status===state.workStatus));
   }else if(state.view==='drafts'){
     items=studioItems({tab:state.studioTab,drafts:state.drafts,generations:state.generations,works:state.myWorks,userId:state.user?.id});
     if(isVideoJobView())items=items.concat(videoJobs.map(job=>({...job,type:'video',tags:[],videoJob:true})));

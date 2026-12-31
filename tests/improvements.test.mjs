@@ -292,6 +292,51 @@ test('大收藏列表使用请求体，保持公开过滤、全局排序、游�
   assert.equal((await page(['invalid'])).status,400);
 });
 
+test('我的作品按服务端搜索无作者历史作品，不混入探索页缓存', { skip: skipBrowser }, async t => {
+  const env = await setup(t);
+  await env.auth.completeOnboarding(env.author.id, { accountType: 'personal' });
+  const work = await env.store.save(meta({ title: '历史原稿', media: [] }), [], null);
+  await env.store.review(work.id, { decision: 'approve', expectedRevision: work.revision });
+  await withBrowser(env.dir, env.url, env.cookies[env.author.id], async (page, until) => {
+    const wait = expr => until(() => page.js(expr).catch(() => false), expr);
+    const visible = `!!document.querySelector('#cards [data-id="${work.id}"]')`;
+    await page.send('Page.enable');
+    await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `
+      const original = window.fetch;
+      window.fetch = async (url, options) => {
+        const response = await original(url, options);
+        if (String(url).includes('/api/user/works?limit=100')) {
+          const data = await response.json();
+          response.json = () => new Promise(resolve => {
+            window.completeFullList = () => resolve(data);
+          });
+        }
+        return response;
+      };
+    ` });
+    for (const width of [1280, 390]) {
+      await page.send('Emulation.setDeviceMetricsOverride', { width, height: 850, deviceScaleFactor: 1, mobile: width < 500 });
+      await page.send('Page.navigate', { url: env.url + '/?width=' + width + '#explore' });
+      await wait(visible);
+      await wait('!!window.completeFullList');
+      await page.js('location.hash = "#creations"');
+      await wait('document.querySelector("[data-view=creations].active") && document.querySelector("#gallery-pager").textContent.includes("1 件上传作品")');
+      await page.js(`window.searchWorks = value => {
+        const field = document.querySelector('#search');
+        field.value = value;
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      }; searchWorks("不存在的标题")`);
+      await wait('document.querySelector("#gallery-pager").textContent.includes("0 件上传作品")');
+      assert.equal(await page.js(visible), false);
+      await page.js('completeFullList()');
+      assert.equal(await page.js(visible), false);
+      await page.js('searchWorks("历史原稿")');
+      await wait(visible);
+      assert.equal(await page.js('document.querySelectorAll("#cards .card-open").length'), 1);
+    }
+  });
+});
+
 test('桌面与窄屏下的大收藏、最近更新和管理员生图对账', { skip:skipBrowser,timeout:30000 },async t=>{
   const env=await setup(t,{generationFetch:async()=>{throw new Error('offline');}});
   const cookie=env.cookies[env.admin.id];
