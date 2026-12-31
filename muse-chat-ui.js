@@ -428,6 +428,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     referenceDownloads.clear();
   }
   let pollTimer = null;
+  let approvalTimer = null;
   let backgroundTimer = null;
   let backgroundBusy = false;
   let statusData = null;
@@ -450,6 +451,12 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   const renderedMsgNodes = new Map();
   let activeStorageUid = null;
   let draftVersion = 0;
+  let textVersion = 0;
+  function updateDraftText(value) {
+    draftText = value;
+    textVersion++;
+    draftVersion++;
+  }
   let quickPrompts = DEFAULT_QUICK_PROMPTS.map(item => ({ ...item }));
   const attachedSkillIds = new Set();
   let serverSkills = [];
@@ -471,8 +478,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     msgSearchIdx = -1;
     slashItems = [];
     slashActiveIdx = 0;
-    draftText = '';
-    draftVersion++;
+    updateDraftText('');
     clearPendingFiles();
   }
 
@@ -495,7 +501,10 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   }
 
   function handleVisibilityRestore() {
-    if (typeof document !== 'undefined' && !document.hidden) clearUnreadTitle();
+    if (typeof document !== 'undefined' && !document.hidden) {
+      clearUnreadTitle();
+      if (mounted && activeThread?.pendingApproval) renderMessages();
+    }
   }
 
   function notifyCompletionIfHidden(thread) {
@@ -1164,10 +1173,12 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         const url = msg.networkReview.url;
         const link = /^https:\/\/muse\.ai\/thread\/[a-f0-9-]{36}$/i.test(url)
           ? `<a class="button primary" href="${esc(url)}" target="_blank" rel="noopener noreferrer">前往 Muse 审批</a>` : '';
-        const hint = msg.networkReview.limitReached
+        const hint = msg.networkReview.expired
+          ? '本次联网审批已过期，请点「同步」核对最新状态。'
+          : msg.networkReview.limitReached
           ? '本轮手动审批已达上限。请使用该会话绑定的 Muse 账号，在官网核对访问目标并决定是否允许。处理后或请求超时后，点「同步」获取回复。'
           : '请使用该会话绑定的 Muse 账号，在官网核对访问目标并决定是否允许。处理后或请求超时后，点「同步」获取回复。';
-        card.innerHTML = `<strong role="status">联网访问待审批</strong>
+        card.innerHTML = `<strong role="status">${msg.networkReview.expired ? '联网审批已过期' : '联网访问待审批'}</strong>
           <p>${hint}</p>
           <div><button type="button" class="button soft" data-mc-sync>同步</button>${link}</div>`;
         bubble.append(card);
@@ -1291,12 +1302,42 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     }
   }
 
+  function scheduleApprovalExpiry(messages) {
+    clearTimeout(approvalTimer);
+    const now = Date.now();
+    let next = Infinity;
+    let changed = false;
+    for (const msg of messages) {
+      if (msg.approval?.tool !== 'network') continue;
+      const { expiresAt } = msg.approval;
+      if (Number.isSafeInteger(expiresAt) && expiresAt > now) {
+        next = Math.min(next, expiresAt);
+        continue;
+      }
+      delete msg.approval;
+      msg.networkReview = { expired: true };
+      changed = true;
+    }
+    if (changed) {
+      activeThread.pendingApproval = messages.some(m => m.approval);
+      upsertThreadSummary(activeThread);
+      renderThreadList();
+      renderHeader();
+    }
+    if (next !== Infinity) {
+      approvalTimer = setTimeout(() => {
+        if (mounted) renderMessages();
+      }, Math.min(next - now, 2147483647));
+    }
+  }
+
   function renderMessages({ preserveScroll = true } = {}) {
     if (!hostEl) return;
     const box = hostEl.querySelector('[data-mc-messages]');
     if (!box) return;
     const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
     const msgs = activeThread?.messages || [];
+    scheduleApprovalExpiry(msgs);
 
     if (!msgs.length) {
       renderedThreadId = activeThread?.id || null;
@@ -1512,8 +1553,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     if (!item || !ta) return false;
     if (item.kind === 'skill' && !attachSkill(item.id)) return false;
     ta.value = item.kind === 'skill' ? '' : item.content;
-    draftText = ta.value;
-    draftVersion++;
+    updateDraftText(ta.value);
     ta.style.height = 'auto';
     ta.style.height = `${Math.min(180, ta.scrollHeight)}px`;
     closeSlashMenu();
@@ -2087,8 +2127,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     const ta = hostEl?.querySelector('[data-mc-input]');
     if (ta && !(ta.value || '').trim()) {
       ta.value = handoffText;
-      draftText = handoffText;
-      draftVersion++;
+      updateDraftText(handoffText);
       closeSlashMenu();
       ta.style.height = 'auto';
       ta.style.height = `${Math.min(180, ta.scrollHeight)}px`;
@@ -2101,8 +2140,13 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   async function handleDecision(btn) {
     const card = btn.closest('[data-mc-approval]');
     const id = card?.dataset.mcApproval;
-    if (!id || sending || syncing || activeThread?.status !== 'idle' ||
-        !activeThread.messages.some(m => m.approval?.id === id)) return;
+    if (!id || sending || syncing || activeThread?.status !== 'idle') return;
+    const approval = activeThread.messages.find(m => m.approval?.id === id)?.approval;
+    if (!approval) return;
+    if (approval.tool === 'network' && !(approval.expiresAt > Date.now())) {
+      renderMessages();
+      return;
+    }
     const action = btn.dataset.mcDecision;
     const threadId = activeThread.id;
     const epoch = session().epoch;
@@ -2333,7 +2377,6 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   async function selectThread(threadId, { resetScroll = false } = {}) {
     cancelReferenceDownloads();
     const seq = ++mountSeq;
-    clearPoll();
     try {
       const data = await apiJson(`api/muse-chat/threads/${threadId}`);
       if (!mounted || seq !== mountSeq) return;
@@ -2415,6 +2458,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     }
 
     sending = true;
+    const epoch = session().epoch;
+    const sentTextVersion = textVersion;
     const filesSnapshot = pendingFiles.slice();
     let selection = mountSeq;
     updateComposerControls();
@@ -2424,7 +2469,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         const creation = createNewThread({ switchTo: true, clearCards: false });
         selection = mountSeq;
         targetThread = await creation;
-        if (!targetThread) return;
+        if (!targetThread || session().epoch !== epoch) return;
       }
       if (targetThread.status === 'running') {
         toast('上一轮回复尚未完成，请稍候或先停止。');
@@ -2446,23 +2491,28 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         });
       }
 
+      // The shared composer may now be showing another thread. Consume only the sent snapshot.
+      if (session().epoch !== epoch) return;
+      const input = mounted && hostEl?.querySelector('[data-mc-input]');
+      if (sentTextVersion === textVersion && (input ? input.value : draftText) === rawText) {
+        updateDraftText('');
+        if (input) {
+          input.value = '';
+          input.style.height = 'auto';
+          closeSlashMenu();
+        }
+      }
+      pendingFiles = pendingFiles.filter(item => {
+        if (!filesSnapshot.includes(item)) return true;
+        if (item.url) URL.revokeObjectURL(item.url);
+        return false;
+      });
       if (!mounted) return;
+      renderPendingFiles();
       upsertThreadSummary(resp.thread);
       renderThreadList();
       if (activeThread?.id !== targetThread.id) return;
       if (selection === mountSeq) {
-        if (textarea?.value === rawText) {
-          draftText = '';
-          textarea.value = '';
-          textarea.style.height = 'auto';
-          closeSlashMenu();
-        }
-        pendingFiles = pendingFiles.filter(item => {
-          if (!filesSnapshot.includes(item)) return true;
-          if (item.url) URL.revokeObjectURL(item.url);
-          return false;
-        });
-        renderPendingFiles();
         for (const sid of usedSkillIds) attachedSkillIds.delete(sid);
         renderAttachedCards();
         renderQuickStrip();
@@ -2596,8 +2646,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     });
 
     textarea?.addEventListener('input', () => {
-      draftText = textarea.value;
-      draftVersion++;
+      updateDraftText(textarea.value);
       textarea.style.height = 'auto';
       textarea.style.height = `${Math.min(180, textarea.scrollHeight)}px`;
       updateSlashMenu();
@@ -2766,8 +2815,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         const item = quickPrompts.find(q => q.id === btn.dataset.mcQuickId);
         if (!item) return;
         textarea.value = item.content;
-        draftText = item.content;
-        draftVersion++;
+        updateDraftText(item.content);
         closeSlashMenu();
         textarea.style.height = 'auto';
         taResize(textarea);
@@ -2796,8 +2844,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           for (const id of restoredSkillIds) attachedSkillIds.add(id);
           refreshSkillControls();
           textarea.value = sourceText;
-          draftText = sourceText;
-          draftVersion++;
+          updateDraftText(sourceText);
           closeSlashMenu();
           taResize(textarea);
           textarea.focus();
@@ -2834,8 +2881,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       }
       if (btn.matches('[data-mc-suggest]') && textarea) {
         textarea.value = btn.dataset.mcSuggest || '';
-        draftText = textarea.value;
-        draftVersion++;
+        updateDraftText(textarea.value);
         closeSlashMenu();
         textarea.focus();
         return;
@@ -2979,6 +3025,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
 
   function unmount() {
     mounted = false;
+    clearTimeout(approvalTimer);
     clearTimeout(backgroundTimer);
     backgroundTimer = null;
     cancelReferenceDownloads();

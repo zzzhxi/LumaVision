@@ -632,6 +632,84 @@ test('协议模式桌面与窄屏同步后台会话和管理员健康状态', { 
   });
 });
 
+test('发送后切换仅清理原稿，切换失败继续轮询原对话，过期卡片移除操作', { skip: skipBrowser }, async t => {
+  let release;
+  const mock = await startProtocolMock(async (url, body, res) => {
+    if (url === '/v1/sessions/create') return res.end(JSON.stringify({ type: 'complete', sessionId: randomUUID() }));
+    if (url !== '/v1/turns/stream') return res.writeHead(404).end();
+    res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+    res.write(JSON.stringify({ type: 'progress', stage: 'working', submissionState: 'submitted' }) + '\n');
+    await new Promise(resolve => { release = resolve; res.once('close', resolve); });
+    const networkApproval = { tool: 'network', target: 'GET https://example.invalid/test', sessionId: body.sessionId,
+      requestNodeId: body.requestNodeId, expiresAt: Date.now() + 60000, snapshot: 'a'.repeat(64), call: 'b'.repeat(64) };
+    res.end(JSON.stringify({ type: 'error', error: 'pending_network_review', networkApproval, submissionState: 'submitted' }) + '\n');
+  });
+  t.after(() => { release?.(); return mock.close(); });
+  const env = await setupProtocolApp(t, { protocolUrl: mock.url });
+  const chat = env.app.museChat;
+  await chat.saveConfig({ enabled: true });
+  await chat.accounts.importAccounts({ mode: 'single', label: 'review', cookieText: 'hatch_sess=review' });
+  await withBrowser(env.root, env.base(), env.cookies.member, async (page, until) => {
+    const wait = expr => until(() => page.js(expr).catch(() => false), expr);
+    for (const [width, nextText] of [[1280, ''], [850, '发送原稿'], [390, '新内容']]) {
+      release = null;
+      const a = await chat.createThread(env.users.member);
+      const b = await chat.createThread(env.users.member);
+      await page.send('Emulation.setDeviceMetricsOverride', { width, height: 820, deviceScaleFactor: 1, mobile: width < 500 });
+      await page.send('Page.navigate', { url: env.base() + '/?width=' + width + '#muse-chat/' + a.id });
+      await wait(`document.querySelector('[data-mc-select="${b.id}"]') && document.querySelector('[data-mc-send]')?.disabled === false`);
+      await page.js(`{
+        const original = window.fetch;
+        window.fetch = async (url, options) => {
+          if (window.failSwitch && String(url).endsWith('/${b.id}')) {
+            window.failed = true;
+            return Response.json({ error: '加载失败' }, { status: 503 });
+          }
+          const result = await original(url, options);
+          if (String(url).endsWith('/${a.id}/messages')) {
+            window.accepted = result.status;
+            await new Promise(resolve => { window.resumeSend = resolve; });
+          }
+          return result;
+        };
+        window.edit = (text, name) => {
+          const input = document.querySelector('[data-mc-input]');
+          input.value = text;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          const dt = new DataTransfer();
+          dt.items.add(new File(['example'], name, { type: 'text/plain' }));
+          const field = document.querySelector('[data-mc-file-input]');
+          field.files = dt.files;
+          field.dispatchEvent(new Event('change', { bubbles: true }));
+        };
+        edit('发送原稿', 'original.txt');
+        document.querySelector('[data-mc-send]').click();
+      }`);
+      await wait('window.accepted === 202');
+      await until(() => !!release, 'missing stream');
+      await page.js(`document.querySelector('[data-mc-select="${b.id}"]').click()`);
+      await wait(`location.hash.endsWith('${b.id}')`);
+      if (nextText) await page.js(`edit(${JSON.stringify(nextText)}, "new.txt")`);
+      await page.js('resumeSend()');
+      await wait('!document.querySelector("[data-mc-send]").disabled');
+      assert.equal(await page.js('document.querySelector("[data-mc-input]").value'), nextText);
+      const pending = await page.js('document.querySelector("[data-mc-pending]").textContent');
+      assert.doesNotMatch(pending, /original\.txt/);
+      if (nextText) assert.match(pending, /new\.txt/);
+      await page.js(`document.querySelector('[data-mc-select="${a.id}"]').click()`);
+      await wait('!!document.querySelector(".mc-progress")');
+      await page.js(`window.failSwitch = true; document.querySelector('[data-mc-select="${b.id}"]').click()`);
+      await wait('window.failed');
+      release();
+      await wait('!!document.querySelector("[data-mc-approval]")');
+      assert.equal(await page.js('document.querySelectorAll("[data-mc-decision]").length'), 2);
+      await page.js('Date.now = () => new Date().getTime() + 120000; document.dispatchEvent(new Event("visibilitychange"))');
+      await wait('document.querySelector("[data-mc-network-review]")?.textContent.includes("已过期")');
+      assert.equal(await page.js('document.querySelectorAll("[data-mc-decision]").length'), 0);
+    }
+  });
+});
+
 test('人工审批仅推送给会话所有人，桌面与窄屏确认一次后同步原轮次', { skip: skipBrowser }, async t => {
   let sent;
   let release;

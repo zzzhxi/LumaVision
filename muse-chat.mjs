@@ -1358,18 +1358,25 @@ export function createMuseChat(storageRoot, {
 
   async function refreshApproval(user, threadId, account, error, turnId) {
     const initial = await readThreadRaw(user.id, threadId);
-    const pending = initial.musePendingTurns?.filter(p => (!turnId || p.turnId === turnId) &&
+    let pending = initial.musePendingTurns?.filter(p => (!turnId || p.turnId === turnId) &&
       p.sessionId === initial.museProtocolSessionId) || [];
     if (!pending.length) return error.message;
+    // Older turns awaiting media can share the session. Never attach a review to an arbitrary turn.
+    if (pending.length > 1) {
+      const preview = error.code === 'pending_network_review' && error.networkApproval;
+      pending = pending.filter(p => preview && p.sessionId === preview.sessionId &&
+        p.requestNodeId && p.requestNodeId === preview.requestNodeId);
+      if (pending.length !== 1) return '无法唯一核实该轮授权，请在 Muse 官网核对后同步。';
+    }
     let message = error.message;
     let card = null;
     let upstreamReview = false;
-    const p = pending.at(-1);
+    const [p] = pending;
     // Legacy turns require a matching saved ACK before the live session/node check.
     // Never mix manual and automatic decision budgets on the same turn.
     if (error.code === 'pending_network_review') {
       // Review-only fallback. Automatic turns must never acquire manual grants.
-      if (pending.length === 1 && matchesApprovalTurn(initial, p, account, { reviewOnly: true })) {
+      if (matchesApprovalTurn(initial, p, account, { reviewOnly: true })) {
         upstreamReview = 'network';
       } else {
         message = 'Muse 有待核对的联网授权，无法唯一关联本轮，请在官网查看。';
@@ -1377,7 +1384,7 @@ export function createMuseChat(storageRoot, {
     }
     if ((['pending_approval', 'pending_review'].includes(error.code) ||
         (upstreamReview === 'network' && !p.automaticApproval && error.networkApproval)) && typeof engine.approval === 'function') {
-      if (pending.length !== 1 || !matchesApprovalTurn(initial, p, account)) {
+      if (!matchesApprovalTurn(initial, p, account)) {
         message = '无法唯一核实该轮授权，请在 Muse 官网核对后同步。';
       } else {
         try {
@@ -1439,8 +1446,8 @@ export function createMuseChat(storageRoot, {
       const p = t.musePendingTurns?.find(item => item.approval?.id === input.id);
       if (t.id !== threadId || t.authorId !== user.id || t.status !== 'idle' || !matchesApprovalTurn(t, p, account) ||
           p.decisions?.some(d => d.call === p.approval.call) || p.decisions?.length >= MAX_MANUAL_APPROVAL_DECISIONS) throw approvalChanged();
-      const { snapshot, call, expiresAt } = p.approval;
-      if (p.approval.tool === 'network' && (!Number.isSafeInteger(expiresAt) || expiresAt <= now())) throw approvalChanged();
+      const { snapshot, call } = p.approval;
+      if (expiredApproval(p.approval)) throw approvalChanged();
       // Consume before dispatch. A lost response must never lead to a second decision.
       (p.decisions ??= []).push({ call, action: input.action, at: now() });
       delete p.approval;
@@ -1463,9 +1470,15 @@ export function createMuseChat(storageRoot, {
     return { decided: true, thread: creatorThreadView(await readThreadRaw(user.id, threadId)) };
   }
 
+  function expiredApproval(card) {
+    return card?.tool === 'network' && (!Number.isSafeInteger(card.expiresAt) || card.expiresAt <= now());
+  }
+
   // Publish the card in the same poll as the transition that triggers notifications.
   function visibleApprovals(thread) {
-    return thread.status === 'idle' ? thread.musePendingTurns || [] : [];
+    if (thread.status !== 'idle') return [];
+    return (thread.musePendingTurns || []).map(p => expiredApproval(p.approval)
+      ? { ...p, approval: null, expired: true } : p);
   }
 
   function creatorThreadView(thread) {
@@ -1496,7 +1509,9 @@ export function createMuseChat(storageRoot, {
           msgRest.error = '此前未能确认 Muse 审批状态，请点击「同步」核对。';
         }
         const pending = approvals.find(p => p.assistantMessageId === msg.id);
-        if (pending?.upstreamReview === 'network') {
+        if (pending?.expired) {
+          msgRest.networkReview = { expired: true };
+        } else if (pending?.upstreamReview === 'network') {
           const url = museSideThreadUrl(thread.museThreadUrl);
           const limitReached = (pending.decisions?.length || 0) >= MAX_MANUAL_APPROVAL_DECISIONS;
           msgRest.networkReview = {
@@ -1516,6 +1531,7 @@ export function createMuseChat(storageRoot, {
 
   function threadSummary(thread) {
     const messages = thread.messages || [];
+    const approvals = visibleApprovals(thread);
     let mediaCount = 0;
     for (const msg of messages) {
       if (msg.role === 'assistant') mediaCount += (msg.attachments || []).length;
@@ -1528,8 +1544,8 @@ export function createMuseChat(storageRoot, {
       accountLabel: sanitizeCreatorAccountLabel(thread.accountLabel, thread.accountId),
       bound: isThreadBound(thread),
       mediaCount,
-      pendingApproval: visibleApprovals(thread).some(p => p.approval),
-      upstreamReview: visibleApprovals(thread).some(p => p.upstreamReview),
+      pendingApproval: approvals.some(p => p.approval),
+      upstreamReview: approvals.some(p => p.upstreamReview),
       lastStage: messages.at(-1)?.stage || null,
       messageCount: messages.length,
       version: thread.version || 1,
@@ -1761,7 +1777,8 @@ export function createMuseChat(storageRoot, {
         thread = await readThreadRaw(user.id, threadId);
       }
       const quotaStatus = await quota.status(user.id);
-      if (version !== undefined && Number(version) === thread.version) {
+      if (version !== undefined && Number(version) === thread.version &&
+          !(thread.status === 'idle' && thread.musePendingTurns?.some(p => expiredApproval(p.approval)))) {
         return { unchanged: true, version: thread.version, quota: quotaStatus };
       }
       // 生成记录可独立删除。只修正本次读取的副本，避免覆盖并发写入的对话。

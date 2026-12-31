@@ -1085,6 +1085,53 @@ async function protocolReviewFixture(t, overrides = {}) {
   };
 }
 
+test('多轮补拉按会话和节点匹配联网审批，过期后仅保留同步提示', async t => {
+  let preview;
+  let decisions = 0;
+  const pending = () => Object.assign(new Error('待审批'), {
+    code: 'pending_network_review', submissionState: 'submitted', networkApproval: preview
+  });
+  const f = await protocolReviewFixture(t, {
+    async runTurn({ sessionId, requestNodeId, onProgress }) {
+      onProgress({ stage: 'working', submissionState: 'submitted', ackMessageId: randomUUID() });
+      if (preview === undefined) {
+        preview = null;
+        return { sessionId, requestNodeId, text: '部分回复', missing: 1, media: [] };
+      }
+      preview = { sessionId, requestNodeId, tool: 'network', target: 'GET https://example.invalid/test',
+        expiresAt: Date.parse('2026-12-24T16:00:00Z'), snapshot: 'a'.repeat(64), call: 'b'.repeat(64) };
+      throw pending();
+    },
+    async syncThread({ pendingRequests }) {
+      if (preview) throw pending();
+      return { replies: pendingRequests.map(p => ({ requestNodeId: p.requestNodeId, text: '部分回复', missing: 1, media: [] })) };
+    },
+    async approval() { decisions++; return { decided: true }; }
+  });
+  await f.send();
+  const second = await f.send();
+  const card = second.messages.at(-1).approval;
+  assert.equal(card.tool, 'network');
+  const before = (await f.read()).musePendingTurns;
+  assert.equal(before.length, 2);
+  const sync = () => f.chat.syncThread(f.user, f.id);
+  const result = await sync();
+  assert.equal(result.pendingApproval, true);
+  assert.deepEqual(result.thread.messages.at(-1).approval, card);
+  assert.deepEqual((await f.read()).musePendingTurns[0], before[0]);
+  preview = { ...preview, requestNodeId: randomUUID(), snapshot: 'c'.repeat(64) };
+  assert.match((await sync()).approvalNotice, /无法唯一/);
+  assert.deepEqual((await f.read()).musePendingTurns, before);
+  f.advance();
+  const { thread } = await f.chat.getThread(f.user, f.id, { version: result.thread.version });
+  assert.equal(thread.pendingApproval, false);
+  assert.equal(thread.messages.at(-1).approval, undefined);
+  assert.equal(thread.messages.at(-1).networkReview.expired, true);
+  assert.equal((await f.chat.listThreads(f.user))[0].pendingApproval, false);
+  await assert.rejects(f.chat.decideApproval(f.user, f.id, { id: card.id, action: 'deny' }), { status: 409 });
+  assert.equal(decisions, 0);
+});
+
 test('官网删除任务持久化失败保留原对话，恢复后可重新删除', async t => {
   let calls = 0;
   const f = await protocolReviewFixture(t, {
